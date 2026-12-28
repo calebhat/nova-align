@@ -58,6 +58,15 @@ enum class TrackMode : int32_t {
     BassMono = 2,    // Extended low-freq 38Hz YIN + pick-transient + sub-sample phase lock
 };
 
+struct ChordNote {
+    float orig_midi = 60.0f;      // exact detected polyphonic partial fundamental (with sub-semitone cents!)
+    float energy = 1.0f;          // relative harmonic salience 0..1
+    float pitch_offset_st = 0.0f; // per-note pitch adjustment (semitones/cents, e.g. fix flat string or Maj3->Min3!)
+    float gain_db = 0.0f;         // -18..+12 dB individual note level inside the chord
+    bool muted = false;           // remove/mute this single note from the chord
+    bool selected = false;
+};
+
 struct ChordBlob {
     int start_frame = 0;
     int end_frame = 0;       // exclusive
@@ -68,9 +77,12 @@ struct ChordBlob {
     int strum_count = 0;
 
     // Non-destructive per-chord user edits
-    float pitch_shift_st = 0.0f; // -12..+12 semitones polyphonic pitch shift
-    float gain_db = 0.0f;        // -18..+12 dB per-chord gain riding
+    float pitch_shift_st = 0.0f; // -12..+12 semitones whole-chord transpose
+    float gain_db = 0.0f;        // -18..+12 dB whole-chord gain riding
     bool selected = false;
+
+    // Individual editable polyphonic notes inside this chord / vocal stack!
+    std::vector<ChordNote> notes;
 };
 
 struct CompSlice {

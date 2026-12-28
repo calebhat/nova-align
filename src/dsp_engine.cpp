@@ -7,6 +7,7 @@
 #include <sndfile.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -639,6 +640,320 @@ TrackMode infer_track_mode(const std::string& name) {
     return TrackMode::VocalMono;
 }
 
+// High-resolution 4096-point STFT polyphonic note extractor for a single ChordBlob.
+// Projects chord sustain frames onto a 240-bin quarter-semitone log-frequency spectrum (MIDI 36..95)
+// and calls Blood `nova_align_extract_chord_notes` to find up to 6 individual notes with ~1-cent precision!
+static void extract_notes_for_chord(const std::vector<float>& audio, ChordBlob& cb) {
+    cb.notes.clear();
+    int s0 = std::max(0, cb.start_frame * HOP_SAMPLES);
+    int s1 = std::min(static_cast<int>(audio.size()), cb.end_frame * HOP_SAMPLES + FFT_SIZE / 2);
+    int len = s1 - s0;
+    if (len < 1024) return;
+
+    constexpr int N = 16384;
+    constexpr int HOP = 2048;
+    constexpr int POLY_SPEC_LEN = 240;
+    const float bin_hz = static_cast<float>(SAMPLE_RATE) / static_cast<float>(N);
+
+    float* in = fftwf_alloc_real(N);
+    fftwf_complex* out = fftwf_alloc_complex(N / 2 + 1);
+    fftwf_plan plan;
+    {
+        std::lock_guard<std::mutex> lk(g_fftw_plan_mutex);
+        plan = fftwf_plan_dft_r2c_1d(N, in, out, FFTW_ESTIMATE);
+    }
+
+    std::vector<float> avg_mag(N / 2 + 1, 0.0f);
+    int frames = 0;
+    int start_off = (len > 4096) ? 960 : 0;
+    int win_len = std::min(N, std::max(512, len - start_off));
+    std::vector<float> win(win_len);
+    for (int i = 0; i < win_len; ++i) {
+        win[i] = 0.5f * (1.0f - std::cos(2.0f * PI_F * i / static_cast<float>(std::max(1, win_len - 1))));
+    }
+
+    for (int pos = start_off; pos < len; pos += HOP) {
+        std::memset(in, 0, sizeof(float) * N);
+        int avail = std::min(win_len, len - pos);
+        if (avail < 512) break;
+        for (int i = 0; i < avail; ++i) {
+            float w = (avail == win_len)
+                ? win[i]
+                : 0.5f * (1.0f - std::cos(2.0f * PI_F * i / static_cast<float>(avail - 1)));
+            in[i] = audio[s0 + pos + i] * w;
+        }
+        fftwf_execute(plan);
+        for (int k = 1; k <= N / 2; ++k) {
+            float re = out[k][0], im = out[k][1];
+            avg_mag[k] += std::sqrt(re * re + im * im);
+        }
+        ++frames;
+        if (pos + win_len >= len) break;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_fftw_plan_mutex);
+        fftwf_destroy_plan(plan);
+    }
+    fftwf_free(in);
+    fftwf_free(out);
+
+    if (frames <= 0) return;
+    float inv_f = 1.0f / static_cast<float>(frames);
+    for (float& m : avg_mag) m *= inv_f;
+
+    // Project only genuine log-parabolic FFT spectral peaks onto the 240-bin quarter-semitone spectrum.
+    // Eliminates Hann main-lobe skirt leakage so close notes (minor 2nds / major 3rds) resolve to ~1 cent!
+    std::vector<float> log_spec(POLY_SPEC_LEN, 0.0f);
+    const int k_min = std::max(2, static_cast<int>(std::floor(60.0f / bin_hz)));
+    const int k_max = std::min(N / 2 - 2, static_cast<int>(std::ceil(4400.0f / bin_hz)));
+    for (int k = k_min; k <= k_max; ++k) {
+        float m1 = avg_mag[k];
+        if (m1 <= 1e-6f) continue;
+        float m0 = avg_mag[k - 1];
+        float m2 = avg_mag[k + 1];
+        if (m1 < m0 || m1 < m2) continue;
+
+        float l0 = std::log(std::max(1e-9f, m0));
+        float l1 = std::log(std::max(1e-9f, m1));
+        float l2 = std::log(std::max(1e-9f, m2));
+        float den = (l0 - 2.0f * l1 + l2);
+        float delta = (std::abs(den) > 1e-7f) ? std::clamp(0.5f * (l0 - l2) / den, -0.5f, 0.5f) : 0.0f;
+        float hz = (static_cast<float>(k) + delta) * bin_hz;
+        float midi = 69.0f + 12.0f * std::log2(hz / 440.0f);
+        float fb = (midi - 36.0f) * 4.0f;
+        int b0 = static_cast<int>(std::floor(fb));
+        float frac = fb - static_cast<float>(b0);
+        if (b0 >= 0 && b0 < POLY_SPEC_LEN) {
+            log_spec[b0] = std::max(log_spec[b0], m1 * (1.0f - frac));
+        }
+        if (b0 + 1 >= 0 && b0 + 1 < POLY_SPEC_LEN) {
+            log_spec[b0 + 1] = std::max(log_spec[b0 + 1], m1 * frac);
+        }
+    }
+
+    float raw_notes[12] = {};
+    uint64_t cnt = nova_align_extract_chord_notes(log_spec.data(), log_spec.size(), 6, raw_notes, 12);
+    cb.notes.reserve(static_cast<size_t>(cnt));
+    for (uint64_t i = 0; i < cnt; ++i) {
+        ChordNote cn;
+        cn.orig_midi = raw_notes[i * 2 + 0];
+        cn.energy = raw_notes[i * 2 + 1];
+        cb.notes.push_back(cn);
+    }
+}
+
+// True Polyphonic Individual-Note Pitch Shift, Gain Riding & Mute inside a Chord/Stack!
+// 1. 4096-pt STFT (8x Hann overlap) peels ONLY the edited note's harmonic series from the residual
+//    spectrum (with proportional soft-mask sharing whenever an unedited string shares an overtone).
+// 2. Inverse FFT recovers the 100% untouched residual (all other strings + pick attack + ambience).
+// 3. Parseval-exact time-domain phase-coherent cosine synthesis adds the shifted note partials
+//    back at exact sub-Hz frequency with zero spectral leakage and zero phase beating!
+static void apply_poly_chord_note_edits(std::vector<float>& audio, const ChordBlob& cb) {
+    bool any_edit = false;
+    for (const auto& n : cb.notes) {
+        if (std::abs(n.pitch_offset_st) > 0.005f || std::abs(n.gain_db) > 0.05f || n.muted) {
+            any_edit = true;
+            break;
+        }
+    }
+    if (!any_edit) return;
+
+    int s0 = std::max(0, cb.start_frame * HOP_SAMPLES);
+    int s1 = std::min(static_cast<int>(audio.size()), cb.end_frame * HOP_SAMPLES + FFT_SIZE / 2);
+    int rlen = s1 - s0;
+    if (rlen < 512) return;
+
+    constexpr int N = 8192;
+    constexpr int HOP = 1024;
+    constexpr int NUM_BINS = N / 2 + 1;
+    constexpr int MAX_H = 12;
+    const float bin_hz = static_cast<float>(SAMPLE_RATE) / static_cast<float>(N);
+    const float inv_N = 1.0f / static_cast<float>(N);
+    const float parseval_den = 0.09375f * static_cast<float>(N) * static_cast<float>(N);
+
+    std::vector<float> win(N);
+    for (int i = 0; i < N; ++i) {
+        win[i] = 0.5f * (1.0f - std::cos(2.0f * PI_F * i / static_cast<float>(N - 1)));
+    }
+
+    float* fft_in = fftwf_alloc_real(N);
+    fftwf_complex* fft_spec = fftwf_alloc_complex(NUM_BINS);
+    float* ifft_out = fftwf_alloc_real(N);
+    fftwf_plan plan_fwd, plan_inv;
+    {
+        std::lock_guard<std::mutex> lk(g_fftw_plan_mutex);
+        plan_fwd = fftwf_plan_dft_r2c_1d(N, fft_in, fft_spec, FFTW_ESTIMATE);
+        plan_inv = fftwf_plan_dft_c2r_1d(N, fft_spec, ifft_out, FFTW_ESTIMATE);
+    }
+
+    const int pad = N / 2;
+    const int work_len = rlen + 2 * pad;
+    std::vector<float> work_in(static_cast<size_t>(work_len), 0.0f);
+    for (int i = 0; i < work_len; ++i) {
+        int gi = s0 - pad + i;
+        if (gi >= 0 && gi < static_cast<int>(audio.size())) work_in[i] = audio[gi];
+    }
+
+    std::vector<float> work_out(static_cast<size_t>(work_len), 0.0f);
+    std::vector<float> norm(static_cast<size_t>(work_len), 0.0f);
+
+    const size_t n_notes = cb.notes.size();
+    std::vector<std::array<double, MAX_H>> syn_phase(n_notes);
+    std::vector<std::array<bool, MAX_H>> phase_init(n_notes);
+    for (size_t ni = 0; ni < n_notes; ++ni) {
+        syn_phase[ni].fill(0.0);
+        phase_init[ni].fill(false);
+    }
+
+    std::vector<float> orig_re(NUM_BINS), orig_im(NUM_BINS), out_re(NUM_BINS), out_im(NUM_BINS);
+
+    struct PartialOsc {
+        double omega; // rad/sample
+        double phi0;  // rad at sample 0 of frame
+        float amp;
+    };
+    std::vector<PartialOsc> oscs;
+
+    for (int pos = 0; pos + N <= work_len; pos += HOP) {
+        for (int i = 0; i < N; ++i) fft_in[i] = work_in[pos + i] * win[i];
+        fftwf_execute(plan_fwd);
+
+        for (int k = 0; k < NUM_BINS; ++k) {
+            orig_re[k] = fft_spec[k][0];
+            orig_im[k] = fft_spec[k][1];
+            out_re[k] = orig_re[k];
+            out_im[k] = orig_im[k];
+        }
+
+        oscs.clear();
+        for (size_t ni = 0; ni < n_notes; ++ni) {
+            const auto& note = cb.notes[ni];
+            bool edited = (std::abs(note.pitch_offset_st) > 0.005f || std::abs(note.gain_db) > 0.05f || note.muted);
+            if (!edited) continue;
+
+            float f_orig = midi_to_hz(note.orig_midi);
+            float f_new = midi_to_hz(note.orig_midi + note.pitch_offset_st);
+            float gain_lin = note.muted ? 0.0f : db_to_lin(note.gain_db);
+
+            for (int h = 1; h <= MAX_H; ++h) {
+                float fh = f_orig * static_cast<float>(h);
+                if (fh >= 10500.0f) break;
+                int k_nom = static_cast<int>(std::round(fh / bin_hz));
+                if (k_nom < 2 || k_nom >= NUM_BINS - 3) continue;
+
+                int k_pk = k_nom;
+                float pk_m2 = orig_re[k_nom] * orig_re[k_nom] + orig_im[k_nom] * orig_im[k_nom];
+                for (int dk = -1; dk <= 1; ++dk) {
+                    int kk = k_nom + dk;
+                    float m2 = orig_re[kk] * orig_re[kk] + orig_im[kk] * orig_im[kk];
+                    if (m2 > pk_m2) { pk_m2 = m2; k_pk = kk; }
+                }
+
+                // Protect shared harmonics belonging to any unedited note in the same chord
+                float other_share = 0.0f;
+                for (size_t oj = 0; oj < n_notes; ++oj) {
+                    if (oj == ni) continue;
+                    const auto& onote = cb.notes[oj];
+                    bool o_edited = (std::abs(onote.pitch_offset_st) > 0.005f || std::abs(onote.gain_db) > 0.05f || onote.muted);
+                    if (o_edited) continue;
+                    float fo = midi_to_hz(onote.orig_midi);
+                    float nearest_h = std::round(fh / std::max(20.0f, fo));
+                    if (nearest_h >= 1.0f && nearest_h <= 14.0f) {
+                        float dist_bins = std::abs(fh - nearest_h * fo) / bin_hz;
+                        if (dist_bins < 1.35f) {
+                            other_share += onote.energy * (1.0f - dist_bins / 1.35f);
+                        }
+                    }
+                }
+                float mask_scale = note.energy / std::max(1e-4f, note.energy + other_share);
+
+                float energy_sum = 0.0f;
+                for (int dk = -2; dk <= 2; ++dk) {
+                    int kk = k_pk + dk;
+                    if (kk < 1 || kk >= NUM_BINS - 1) continue;
+                    float w = mask_scale * ((dk == 0) ? 0.99f : (std::abs(dk) == 1 ? 0.92f : 0.48f));
+                    float sr_v = orig_re[kk] * w;
+                    float si_v = orig_im[kk] * w;
+                    out_re[kk] -= sr_v;
+                    out_im[kk] -= si_v;
+                    energy_sum += sr_v * sr_v + si_v * si_v;
+                }
+
+                if (std::abs(note.pitch_offset_st) <= 0.005f) {
+                    if (!note.muted) {
+                        for (int dk = -2; dk <= 2; ++dk) {
+                            int kk = k_pk + dk;
+                            if (kk < 1 || kk >= NUM_BINS - 1) continue;
+                            float w = mask_scale * ((dk == 0) ? 0.99f : (std::abs(dk) == 1 ? 0.92f : 0.48f));
+                            out_re[kk] += orig_re[kk] * w * gain_lin;
+                            out_im[kk] += orig_im[kk] * w * gain_lin;
+                        }
+                    }
+                    continue;
+                }
+
+                if (note.muted) continue;
+                float fh_new = f_new * static_cast<float>(h);
+                if (fh_new >= 12000.0f) continue;
+
+                // Parseval-exact time-domain cosine amplitude `A`!
+                float amp = std::sqrt(energy_sum / parseval_den) * gain_lin;
+                if (amp < 1e-6f) continue;
+
+                double omega = 2.0 * static_cast<double>(PI_F) * static_cast<double>(fh_new) / static_cast<double>(SAMPLE_RATE);
+                if (!phase_init[ni][h - 1]) {
+                    syn_phase[ni][h - 1] = std::atan2(static_cast<double>(orig_im[k_pk]), static_cast<double>(orig_re[k_pk]));
+                    phase_init[ni][h - 1] = true;
+                } else {
+                    syn_phase[ni][h - 1] = std::fmod(syn_phase[ni][h - 1] + omega * HOP, 2.0 * static_cast<double>(PI_F));
+                }
+                oscs.push_back({omega, syn_phase[ni][h - 1], amp});
+            }
+        }
+
+        for (int k = 0; k < NUM_BINS; ++k) {
+            fft_spec[k][0] = out_re[k];
+            fft_spec[k][1] = out_im[k];
+        }
+        fftwf_execute(plan_inv);
+
+        // Add exact phase-coherent shifted sinusoidal partials directly in time domain!
+        for (int i = 0; i < N; ++i) {
+            float w = win[i];
+            float sample = ifft_out[i] * inv_N;
+            if (!oscs.empty()) {
+                float synth = 0.0f;
+                for (const auto& o : oscs) {
+                    synth += o.amp * static_cast<float>(std::cos(o.phi0 + o.omega * static_cast<double>(i)));
+                }
+                sample += synth * w;
+            }
+            work_out[pos + i] += sample * w;
+            norm[pos + i] += w * w;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_fftw_plan_mutex);
+        fftwf_destroy_plan(plan_fwd);
+        fftwf_destroy_plan(plan_inv);
+    }
+    fftwf_free(fft_in);
+    fftwf_free(fft_spec);
+    fftwf_free(ifft_out);
+
+    const int xfade = std::min(rlen / 3, 384);
+    for (int i = 0; i < rlen; ++i) {
+        int wi = pad + i;
+        float y = (norm[wi] > 1e-4f) ? (work_out[wi] / norm[wi]) : work_in[wi];
+        float w = 1.0f;
+        if (xfade > 0 && i < xfade) w = 0.5f * (1.0f - std::cos(PI_F * i / static_cast<float>(xfade)));
+        if (xfade > 0 && i >= rlen - xfade) w = std::min(w, 0.5f * (1.0f - std::cos(PI_F * (rlen - 1 - i) / static_cast<float>(xfade))));
+        audio[s0 + i] = audio[s0 + i] * (1.0f - w) + y * w;
+    }
+}
+
 void analyze_take(Take& take, int32_t root_pc, int32_t scale_kind) {
     ensure_blood_thread();
     const int n_samps = static_cast<int>(take.raw_audio.size());
@@ -872,7 +1187,8 @@ void analyze_take(Take& take, int32_t root_pc, int32_t scale_kind) {
             cb.confidence = raw_chords[c * 8 + 4];
             cb.avg_rms_db = raw_chords[c * 8 + 5];
             cb.strum_count = static_cast<int>(raw_chords[c * 8 + 6]);
-            take.chords.push_back(cb);
+            extract_notes_for_chord(take.raw_audio, cb);
+            take.chords.push_back(std::move(cb));
         }
     }
 
@@ -1392,19 +1708,22 @@ void render_take(Take& take, const Take* guide, int32_t root_pc, int32_t scale_k
     // 2. Step A — Pitch, Vibrato, Formant & Blob Gain synthesis on source audio (before time warp)
     std::vector<float> pitched_audio = take.raw_audio;
 
-    // Phase 2 Polyphonic Guitar / Chord Path: per-chord-blob RubberBand R3 polyphonic pitch & gain!
+    // Polyphonic Guitar / Chord Path:
+    //   1. Individual-note spectral pitch shift / gain / mute inside each chord (STFT partial resynthesis!)
+    //   2. Whole-chord RubberBand R3 Finer laminar pitch shift & gain!
     if (take.track_mode == TrackMode::GuitarPoly) {
         const int xfade = 288; // 6 ms equal-power crossfade
         for (const auto& cb : take.chords) {
+            apply_poly_chord_note_edits(pitched_audio, cb);
             if (std::abs(cb.pitch_shift_st) < 0.02f && std::abs(cb.gain_db) < 0.05f) continue;
             int s_samp = std::max(0, cb.start_frame * HOP_SAMPLES);
-            int e_samp = std::min(static_cast<int>(take.raw_audio.size()), cb.end_frame * HOP_SAMPLES + FFT_SIZE / 2);
+            int e_samp = std::min(static_cast<int>(pitched_audio.size()), cb.end_frame * HOP_SAMPLES + FFT_SIZE / 2);
             int rlen = e_samp - s_samp;
             if (rlen < 128) continue;
             float g_lin = db_to_lin(cb.gain_db);
             std::vector<float> shifted = (std::abs(cb.pitch_shift_st) >= 0.02f)
-                ? stretch_poly_chord_rubberband(take.raw_audio.data() + s_samp, rlen, rlen, cb.pitch_shift_st)
-                : std::vector<float>(take.raw_audio.begin() + s_samp, take.raw_audio.begin() + e_samp);
+                ? stretch_poly_chord_rubberband(pitched_audio.data() + s_samp, rlen, rlen, cb.pitch_shift_st)
+                : std::vector<float>(pitched_audio.begin() + s_samp, pitched_audio.begin() + e_samp);
             for (int i = 0; i < rlen; ++i) {
                 float w = 1.0f;
                 if (i < xfade) w = 0.5f * (1.0f - std::cos(PI_F * i / static_cast<float>(xfade)));
@@ -2572,13 +2891,27 @@ bool export_take_to_midi(const Session& session, int take_idx, const std::string
             int root_midi = 48 + ((cb.root_pc % 12) + 12) % 12 + shift;
             uint8_t vel = db_to_vel(cb.avg_rms_db);
             uint32_t stagger = 0;
-            for (int iv : VOICINGS[q]) {
-                uint8_t note = static_cast<uint8_t>(std::clamp(root_midi + iv, 24, 108));
-                uint32_t nt0 = t0 + stagger;
-                uint32_t nt1 = std::max(nt0 + 30u, t1);
-                evts.push_back({nt0, 2, {0x90u, note, vel}});
-                evts.push_back({nt1, 1, {0x80u, note, 0u}});
-                stagger += 12u;
+            if (!cb.notes.empty()) {
+                for (const auto& cn : cb.notes) {
+                    if (cn.muted) continue;
+                    int nm = static_cast<int>(std::round(cn.orig_midi + cn.pitch_offset_st + cb.pitch_shift_st));
+                    uint8_t note = static_cast<uint8_t>(std::clamp(nm, 24, 108));
+                    uint8_t nvel = db_to_vel(cb.avg_rms_db + cn.gain_db + cb.gain_db);
+                    uint32_t nt0 = t0 + stagger;
+                    uint32_t nt1 = std::max(nt0 + 30u, t1);
+                    evts.push_back({nt0, 2, {0x90u, note, nvel}});
+                    evts.push_back({nt1, 1, {0x80u, note, 0u}});
+                    stagger += 12u;
+                }
+            } else {
+                for (int iv : VOICINGS[q]) {
+                    uint8_t note = static_cast<uint8_t>(std::clamp(root_midi + iv, 24, 108));
+                    uint32_t nt0 = t0 + stagger;
+                    uint32_t nt1 = std::max(nt0 + 30u, t1);
+                    evts.push_back({nt0, 2, {0x90u, note, vel}});
+                    evts.push_back({nt1, 1, {0x80u, note, 0u}});
+                    stagger += 12u;
+                }
             }
         }
     } else {
@@ -2812,7 +3145,17 @@ bool save_session_json(const Session& session, const std::string& path, std::str
                 << ", \"strum_count\": " << cb.strum_count
                 << ", \"pitch_shift_st\": " << cb.pitch_shift_st
                 << ", \"gain_db\": " << cb.gain_db
-                << "}" << (c + 1 < t.chords.size() ? "," : "") << "\n";
+                << ", \"notes\": [";
+            for (size_t ni = 0; ni < cb.notes.size(); ++ni) {
+                const auto& cn = cb.notes[ni];
+                if (ni > 0) ofs << ", ";
+                ofs << "{\"orig_midi\": " << cn.orig_midi
+                    << ", \"energy\": " << cn.energy
+                    << ", \"pitch_offset_st\": " << cn.pitch_offset_st
+                    << ", \"gain_db\": " << cn.gain_db
+                    << ", \"muted\": " << (cn.muted ? "true" : "false") << "}";
+            }
+            ofs << "]}" << (c + 1 < t.chords.size() ? "," : "") << "\n";
         }
         ofs << "      ],\n";
 
@@ -3007,7 +3350,19 @@ bool load_session_json(Session& session, const std::string& path, std::string* e
                     cb.strum_count = static_cast<int>(co.num("strum_count", 0));
                     cb.pitch_shift_st = static_cast<float>(co.num("pitch_shift_st", 0.0));
                     cb.gain_db = static_cast<float>(co.num("gain_db", 0.0));
-                    tk.chords.push_back(cb);
+                    if (const JsonVal* n_arr = co.get("notes"); n_arr && n_arr->type == JsonVal::Array) {
+                        for (const auto& no : n_arr->arr) {
+                            if (no.type != JsonVal::Object) continue;
+                            ChordNote cn;
+                            cn.orig_midi = static_cast<float>(no.num("orig_midi", 60.0));
+                            cn.energy = static_cast<float>(no.num("energy", 1.0));
+                            cn.pitch_offset_st = static_cast<float>(no.num("pitch_offset_st", 0.0));
+                            cn.gain_db = static_cast<float>(no.num("gain_db", 0.0));
+                            cn.muted = no.boolean("muted", false);
+                            cb.notes.push_back(cn);
+                        }
+                    }
+                    tk.chords.push_back(std::move(cb));
                 }
             }
 

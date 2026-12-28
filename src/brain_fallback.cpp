@@ -514,4 +514,94 @@ float nova_align_score_comp_region(float in_key_ratio, float mean_lag_ms, float 
     return std::clamp(0.45f * ps + 0.35f * ks + 0.12f * ss + 0.08f * hs, 0.0f, 100.0f);
 }
 
+uint64_t nova_align_extract_chord_notes(const float* log_spec, size_t spec_len, uint64_t max_notes,
+                                        float* out_notes, size_t out_len) {
+    constexpr size_t POLY_LEN = 240;
+    size_t lim = std::min<size_t>(max_notes, 6);
+    if (lim == 0 || spec_len < POLY_LEN || out_len < lim * 2) return 0;
+
+    float res[POLY_LEN];
+    float max_v = 0.0f;
+    for (size_t i = 0; i < POLY_LEN; ++i) {
+        res[i] = std::max(0.0f, log_spec[i]);
+        if (res[i] > max_v) max_v = res[i];
+    }
+    if (max_v < 1e-5f) return 0;
+
+    static constexpr size_t HARM_OFF[6] = {0, 48, 76, 96, 111, 124};
+    static constexpr float HARM_W[6] = {1.00f, 0.72f, 0.54f, 0.40f, 0.30f, 0.22f};
+
+    float fm[6] = {}, fe[6] = {};
+    size_t n_found = 0;
+    float top_sal = 0.0f;
+    constexpr size_t SEARCH_BINS = 192;
+
+    while (n_found < lim) {
+        size_t best_b = 0;
+        float best_sal = 0.0f;
+        for (size_t b = 0; b < SEARCH_BINS; ++b) {
+            float f0 = res[b];
+            if (f0 < max_v * 0.09f) continue;
+            if ((b > 0 && res[b - 1] > f0) || (b + 1 < SEARCH_BINS && res[b + 1] > f0)) continue;
+            float sal = 0.35f * f0;
+            for (int h = 0; h < 6; ++h) {
+                size_t hb = b + HARM_OFF[h];
+                if (hb < POLY_LEN) {
+                    float pk = res[hb];
+                    if (hb > 0 && res[hb - 1] > pk) pk = res[hb - 1];
+                    if (hb + 1 < POLY_LEN && res[hb + 1] > pk) pk = res[hb + 1];
+                    sal += pk * HARM_W[h];
+                }
+            }
+            if (sal > best_sal) { best_sal = sal; best_b = b; }
+        }
+        if (best_sal <= 1e-5f) break;
+        if (n_found == 0) top_sal = best_sal;
+        else if (best_sal < top_sal * 0.22f) break;
+
+        float rb = static_cast<float>(best_b);
+        if (best_b > 0 && best_b + 1 < SEARCH_BINS) {
+            float y0 = res[best_b - 1], y1 = res[best_b], y2 = res[best_b + 1];
+            float den = 2.0f * (2.0f * y1 - y2 - y0);
+            if (std::abs(den) > 1e-6f) rb += std::clamp((y2 - y0) / den, -0.5f, 0.5f);
+        }
+        float midi = 36.0f + rb * 0.25f;
+
+        bool dup = false;
+        for (size_t d = 0; d < n_found; ++d) {
+            if (std::abs(fm[d] - midi) < 0.65f) { dup = true; break; }
+        }
+        float base_e = res[best_b];
+        for (int h = 0; h < 6; ++h) {
+            size_t hb = best_b + HARM_OFF[h];
+            if (hb < POLY_LEN) {
+                float cut = (h == 0) ? (base_e * 1.15f) : (base_e * HARM_W[h] * 0.85f);
+                size_t lo = hb >= 2 ? hb - 2 : 0;
+                size_t hi = std::min(POLY_LEN - 1, hb + 2);
+                for (size_t k = lo; k <= hi; ++k) {
+                    size_t dist = (k > hb) ? (k - hb) : (hb - k);
+                    float att = (dist == 0) ? 1.0f : (dist == 1 ? 0.72f : 0.35f);
+                    res[k] = std::max(0.0f, res[k] - cut * att);
+                }
+            }
+        }
+        if (!dup) {
+            fm[n_found] = midi;
+            fe[n_found] = std::clamp(best_sal / top_sal, 0.0f, 1.0f);
+            ++n_found;
+        }
+    }
+
+    for (size_t a = 0; a < n_found; ++a) {
+        for (size_t b = a + 1; b < n_found; ++b) {
+            if (fm[b] < fm[a]) { std::swap(fm[a], fm[b]); std::swap(fe[a], fe[b]); }
+        }
+    }
+    for (size_t i = 0; i < n_found; ++i) {
+        out_notes[i * 2] = fm[i];
+        out_notes[i * 2 + 1] = fe[i];
+    }
+    return n_found;
+}
+
 } // extern "C"

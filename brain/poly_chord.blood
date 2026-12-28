@@ -23,6 +23,11 @@ pub const INST_PICK_TRANSIENT: u8 = 2u8
 pub const INST_PALM_MUTE: u8 = 3u8
 
 pub const CHORD_BLOB_STRIDE: u64 = 8u64
+pub const MAX_POLY_NOTES: u64 = 6u64
+pub const POLY_BINS_PER_SEMI: u64 = 4u64 // 25-cent grid (240 bins covering MIDI 36..95!)
+pub const POLY_MIDI_MIN: i32 = 36i32     // C2 (65.4 Hz)
+pub const POLY_NUM_SEMIS: u64 = 60u64    // MIDI 36..95 (C2..B6)
+pub const POLY_SPEC_LEN: u64 = 240u64    // 60 * 4 bins
 
 @budget(max_heap_allocs: 0)
 pub fn chord_quality_mask(quality: i32) -> u16 {
@@ -363,4 +368,178 @@ pub fn score_comp_region_impl(
         100.0f32
     }
     clamp_f32(0.45f32 * pitch_s + 0.35f32 * pocket_s + 0.12f32 * snr_s + 0.08f32 * headroom_s, 0.0f32, 100.0f32)
+}
+
+/// Iterative harmonic-comb matching pursuit for extracting up to `MAX_POLY_NOTES` (6)
+/// individual polyphonic note fundamentals (with sub-semitone cent accuracy) from a
+/// chord's 240-bin quarter-semitone log-frequency magnitude spectrum (`MIDI 36..95`).
+///
+/// Writes `count` records of 2 floats (`[orig_midi, rel_energy]`) into `out_notes` (len >= 12),
+/// sorted ascending by pitch!
+pub fn extract_chord_notes_impl(
+    log_spec: [f32],
+    max_notes: u64,
+    mut out_notes: [f32],
+) -> u64 {
+    let lim = if max_notes > MAX_POLY_NOTES { MAX_POLY_NOTES } else { max_notes }
+    if lim == 0u64 || log_spec.len() < POLY_SPEC_LEN || out_notes.len() < lim * 2u64 {
+        return 0u64
+    }
+
+    // Working residual spectrum (copied from input so we can iteratively peel off harmonics)
+    let res: [f32; 240] = [0.0f32; 240]
+    let i: u64 = 0u64
+    let max_bin_v = 0.0f32
+    while i < POLY_SPEC_LEN {
+        let v = if log_spec[i] > 0.0f32 { log_spec[i] } else { 0.0f32 }
+        res[i] = v
+        if v > max_bin_v { max_bin_v = v }
+        i += 1u64
+    }
+    if max_bin_v < 1.0e-5f32 {
+        return 0u64
+    }
+
+    // Harmonic semitone offsets * 4 bins/semitone: h=1..6 -> +0, +48, +76, +96, +111, +124 bins
+    let harm_off: [u64; 6] = [0u64, 48u64, 76u64, 96u64, 111u64, 124u64]
+    let harm_w: [f32; 6] = [1.00f32, 0.72f32, 0.54f32, 0.40f32, 0.30f32, 0.22f32]
+
+    let found_midi: [f32; 6] = [0.0f32; 6]
+    let found_e: [f32; 6] = [0.0f32; 6]
+    let n_found: u64 = 0u64
+    let top_salience = 0.0f32
+
+    // Search range: MIDI 36..84 (bins 0..192) for chord fundamentals
+    let search_bins: u64 = 192u64
+    while n_found < lim {
+        let best_b: u64 = 0u64
+        let best_sal = 0.0f32
+
+        let b: u64 = 0u64
+        while b < search_bins {
+            // Require genuine fundamental presence (suppresses subharmonic ghost picks!)
+            let f0_e = res[b]
+            if f0_e < max_bin_v * 0.09f32 {
+                b += 1u64
+                continue
+            }
+            // Local peak check over +/- 1 bin
+            let ok_pk = true
+            if b > 0u64 && res[b - 1u64] > f0_e { ok_pk = false }
+            if b + 1u64 < search_bins && res[b + 1u64] > f0_e { ok_pk = false }
+            if !ok_pk {
+                b += 1u64
+                continue
+            }
+
+            // Compute harmonic comb salience over h=1..6 (allowing +/-1 bin inharmonicity)
+            let sal = 0.0f32
+            let h: u64 = 0u64
+            while h < 6u64 {
+                let hb = b + harm_off[h]
+                if hb < POLY_SPEC_LEN {
+                    let pk = res[hb]
+                    if hb > 0u64 && res[hb - 1u64] > pk { pk = res[hb - 1u64] }
+                    if hb + 1u64 < POLY_SPEC_LEN && res[hb + 1u64] > pk { pk = res[hb + 1u64] }
+                    sal += pk * harm_w[h]
+                }
+                h += 1u64
+            }
+            // Slight fundamental weight bonus so true roots beat isolated upper partials
+            sal = sal + 0.35f32 * f0_e
+
+            if sal > best_sal {
+                best_sal = sal
+                best_b = b
+            }
+            b += 1u64
+        }
+
+        if best_sal <= 1.0e-5f32 {
+            break
+        }
+        if n_found == 0u64 {
+            top_salience = best_sal
+        } else if best_sal < top_salience * 0.22f32 {
+            break
+        }
+
+        // Parabolic sub-bin refinement for ~1-cent pitch accuracy!
+        let ref_b = best_b.to_f32()
+        if best_b > 0u64 && best_b + 1u64 < search_bins {
+            let y0 = res[best_b - 1u64]
+            let y1 = res[best_b]
+            let y2 = res[best_b + 1u64]
+            let den = 2.0f32 * (2.0f32 * y1 - y2 - y0)
+            if abs_f32(den) > 1.0e-6f32 {
+                let delta = clamp_f32((y2 - y0) / den, -0.5f32, 0.5f32)
+                ref_b += delta
+            }
+        }
+        let midi_val = POLY_MIDI_MIN.to_f32() + ref_b / POLY_BINS_PER_SEMI.to_f32()
+
+        // Avoid duplicate picks within 0.65 semitones of an already extracted note
+        let dup = false
+        let di: u64 = 0u64
+        while di < n_found {
+            if abs_f32(found_midi[di] - midi_val) < 0.65f32 {
+                dup = true
+                break
+            }
+            di += 1u64
+        }
+
+        // Peel off fundamental & harmonics from residual spectrum
+        let base_e = res[best_b]
+        let h: u64 = 0u64
+        while h < 6u64 {
+            let hb = best_b + harm_off[h]
+            if hb < POLY_SPEC_LEN {
+                let cut = if h == 0u64 { base_e * 1.15f32 } else { base_e * harm_w[h] * 0.85f32 }
+                let lo = if hb >= 2u64 { hb - 2u64 } else { 0u64 }
+                let hi = if hb + 2u64 < POLY_SPEC_LEN { hb + 2u64 } else { POLY_SPEC_LEN - 1u64 }
+                let k = lo
+                while k <= hi {
+                    let dist = if k > hb { k - hb } else { hb - k }
+                    let atten = if dist == 0u64 { 1.0f32 } else if dist == 1u64 { 0.72f32 } else { 0.35f32 }
+                    let nv = res[k] - cut * atten
+                    res[k] = if nv > 0.0f32 { nv } else { 0.0f32 }
+                    k += 1u64
+                }
+            }
+            h += 1u64
+        }
+
+        if !dup {
+            found_midi[n_found] = midi_val
+            found_e[n_found] = clamp_f32(best_sal / top_salience, 0.0f32, 1.0f32)
+            n_found += 1u64
+        }
+    }
+
+    // Sort extracted notes ascending by MIDI pitch
+    let a: u64 = 0u64
+    while a < n_found {
+        let j = a + 1u64
+        while j < n_found {
+            if found_midi[j] < found_midi[a] {
+                let tm = found_midi[a]
+                found_midi[a] = found_midi[j]
+                found_midi[j] = tm
+                let te = found_e[a]
+                found_e[a] = found_e[j]
+                found_e[j] = te
+            }
+            j += 1u64
+        }
+        a += 1u64
+    }
+
+    let o: u64 = 0u64
+    while o < n_found {
+        out_notes[o * 2u64] = found_midi[o]
+        out_notes[o * 2u64 + 1u64] = found_e[o]
+        o += 1u64
+    }
+    n_found
 }

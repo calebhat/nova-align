@@ -24,6 +24,7 @@ extern "C" {
 
 extern uint64_t nova_align_classify_instrument_zones(const float *rms_db_ptr, size_t rms_db_len, const float *onset_flux_ptr, size_t onset_flux_len, const float *hf_ratio_ptr, size_t hf_ratio_len, uint8_t *out_zones_ptr, size_t out_zones_len);
 extern uint64_t nova_align_classify_zones(const float *rms_db_ptr, size_t rms_db_len, const float *hf_ratio_ptr, size_t hf_ratio_len, const float *zcr_ptr, size_t zcr_len, const float *voiced_conf_ptr, size_t voiced_conf_len, uint8_t *out_zones_ptr, size_t out_zones_len);
+extern uint64_t nova_align_extract_chord_notes(const float *log_spec_ptr, size_t log_spec_len, uint64_t max_notes, float *out_notes_ptr, size_t out_notes_len);
 extern float nova_align_harmony_midi(float midi, int32_t root_pc, int32_t scale_kind, int32_t harmony_mode);
 extern float nova_align_score_comp_region(float in_key_ratio, float mean_lag_ms, float snr_db, float peak_lin);
 extern uint64_t nova_align_segment_blobs(const float *smooth_midi_ptr, size_t smooth_midi_len, const uint8_t *zones_ptr, size_t zones_len, const float *rms_db_ptr, size_t rms_db_len, const float *onset_flux_ptr, size_t onset_flux_len, float hop_sec, float *out_blobs_ptr, size_t out_blobs_len);

@@ -340,6 +340,7 @@ bool WorkbenchUI::reload_session() {
         view_end_samp_ = static_cast<double>(std::max<int64_t>(SAMPLE_RATE * 4, total_timeline_samples()));
         selected_blob_idx_ = -1;
         selected_chord_idx_ = -1;
+        selected_chord_note_idx_ = -1;
         undo_stack_.clear();
         redo_stack_.clear();
         set_status("Reloaded session: " + fs::path(path).filename().string());
@@ -914,6 +915,7 @@ bool WorkbenchUI::process_event(const SDL_Event& ev) {
                     re_render_take_idx_ = session_ ? session_->selected_take_idx : -1;
                     needs_re_render_take_ = true;
                     drag_blob_idx_ = -1;
+                    drag_chord_note_idx_ = -1;
                     drag_blob_mode_ = 0;
                     drag_multi_orig_vals_.clear();
                 }
@@ -1263,6 +1265,7 @@ void WorkbenchUI::render_sidebar() {
             session_->selected_take_idx = i;
             selected_blob_idx_ = -1;
             selected_chord_idx_ = -1;
+        selected_chord_note_idx_ = -1;
         }
     }
     if (has_takes_sb) {
@@ -1402,9 +1405,11 @@ void WorkbenchUI::render_sidebar() {
         if (chord_line.empty()) chord_line = "No chords detected yet";
         draw_text(truncate_to_width(chord_line, sw, true, false), 14, y, COL_TEXT, true, false);
         y += 22.0f;
-        draw_text("Tip: Drag amber chord ribbons in View 2", 14, y, COL_TEXT_DIM, true, false);
+        draw_text("Tip: Drag green note pills inside any", 14, y, COL_TEXT_DIM, true, false);
         y += 15.0f;
-        draw_text("to transpose any chord polyphonically.", 14, y, COL_TEXT_DIM, true, false);
+        draw_text("chord to edit single notes (Shift=cents),", 14, y, COL_TEXT_DIM, true, false);
+        y += 15.0f;
+        draw_text("or drag amber frame to transpose chord.", 14, y, COL_TEXT_DIM, true, false);
         y += 24.0f;
     } else {
         draw_text("HARMONY INTERVAL", 14, y, COL_TEXT_DIM, true, true);
@@ -1981,23 +1986,25 @@ void WorkbenchUI::render_pitch_blobs(RectF area) {
     if (session_->selected_take_idx >= 0 && session_->selected_take_idx < static_cast<int>(session_->takes.size())) {
         Take& tk = session_->takes[session_->selected_take_idx];
 
-        // Faint gray original F0 contour strictly inside blobs
-        glLineWidth(1.2f);
-        glColor4f(0.65f, 0.70f, 0.80f, 0.32f);
-        for (const auto& b : tk.blobs) {
-            int s = std::clamp(b.start_frame, 0, tk.num_frames);
-            int e = std::clamp(b.end_frame, s, tk.num_frames);
-            bool in_strip = false;
-            float prev_m = 0.0f;
-            for (int f = s; f < e; ++f) {
-                float m = tk.smooth_midi[f];
-                if (m > 24.0f && (!in_strip || std::abs(m - prev_m) <= 3.5f)) {
-                    if (!in_strip) { glBegin(GL_LINE_STRIP); in_strip = true; }
-                    glVertex2f(sample_to_x(static_cast<int64_t>(f) * HOP_SAMPLES, grid), midi_to_y(m, grid));
-                    prev_m = m;
-                } else if (in_strip) { glEnd(); in_strip = false; }
+        // Faint gray original F0 contour strictly inside monophonic blobs
+        if (tk.track_mode != TrackMode::GuitarPoly) {
+            glLineWidth(1.2f);
+            glColor4f(0.65f, 0.70f, 0.80f, 0.32f);
+            for (const auto& b : tk.blobs) {
+                int s = std::clamp(b.start_frame, 0, tk.num_frames);
+                int e = std::clamp(b.end_frame, s, tk.num_frames);
+                bool in_strip = false;
+                float prev_m = 0.0f;
+                for (int f = s; f < e; ++f) {
+                    float m = tk.smooth_midi[f];
+                    if (m > 24.0f && (!in_strip || std::abs(m - prev_m) <= 3.5f)) {
+                        if (!in_strip) { glBegin(GL_LINE_STRIP); in_strip = true; }
+                        glVertex2f(sample_to_x(static_cast<int64_t>(f) * HOP_SAMPLES, grid), midi_to_y(m, grid));
+                        prev_m = m;
+                    } else if (in_strip) { glEnd(); in_strip = false; }
+                }
+                if (in_strip) glEnd();
             }
-            if (in_strip) glEnd();
         }
 
         // Precompute overlay bar rects so clicks on buttons never trigger marquee/blob drag!
@@ -2007,9 +2014,16 @@ void WorkbenchUI::render_pitch_blobs(RectF area) {
             tk.blobs[selected_blob_idx_].selected = true;
             sel_count = 1;
         }
-        RectF micro_bar_r{grid.x + 10, grid.y + 8, 536, 28};
+        bool chord_bar_visible = (tk.track_mode == TrackMode::GuitarPoly &&
+                                  selected_chord_idx_ >= 0 &&
+                                  selected_chord_idx_ < static_cast<int>(tk.chords.size()));
+        bool chord_note_bar_visible = (chord_bar_visible &&
+                                       selected_chord_note_idx_ >= 0 &&
+                                       selected_chord_note_idx_ < static_cast<int>(tk.chords[selected_chord_idx_].notes.size()));
+        RectF micro_bar_r{grid.x + 10, grid.y + 8,
+                          chord_note_bar_visible ? 598.0f : (chord_bar_visible ? 495.0f : 536.0f), 28};
         bool click_on_overlay = (ghosts_btn_r.contains(mouse_x_, mouse_y_) ||
-                                 (sel_count > 0 && micro_bar_r.contains(mouse_x_, mouse_y_)));
+                                 ((sel_count > 0 || chord_bar_visible) && micro_bar_r.contains(mouse_x_, mouse_y_)));
 
         if (tk.track_mode != TrackMode::GuitarPoly) {
             bool clicked_any_blob = false;
@@ -2178,61 +2192,117 @@ void WorkbenchUI::render_pitch_blobs(RectF area) {
             }
         }
 
-        // Polyphonic Guitar Chord Ribbons (when GuitarPoly take is selected)
+        // Polyphonic Guitar / Stack Chord Ribbons + Individual Editable Note Pills inside each chord!
         if (tk.track_mode == TrackMode::GuitarPoly && !tk.chords.empty()) {
             float last_above_pill_right = -1e9f;
             int hovered_chord = -1;
             RectF hovered_chord_rect{};
             std::string hovered_chord_sym;
 
+            bool clicked_any_chord = false;
             for (int ci = 0; ci < static_cast<int>(tk.chords.size()); ++ci) {
                 auto& cb = tk.chords[ci];
                 float cx0 = sample_to_x(static_cast<int64_t>(cb.start_frame) * HOP_SAMPLES, grid);
                 float cx1 = sample_to_x(static_cast<int64_t>(cb.end_frame) * HOP_SAMPLES, grid);
                 if (cx1 < grid.x || cx0 > grid.x + grid.w) continue;
 
-                float root_midi = 48.0f + static_cast<float>(cb.root_pc) + cb.pitch_shift_st;
-                float y_top = midi_to_y(root_midi + 7.5f, grid);
-                float y_bot = midi_to_y(root_midi - 0.5f, grid);
-                RectF cr{cx0, y_top, std::max(14.0f, cx1 - cx0 - 2.0f), std::max(28.0f, y_bot - y_top)};
+                // Size chord ribbon container tightly around its actual detected individual notes!
+                float lo_m = 48.0f + static_cast<float>(cb.root_pc) + cb.pitch_shift_st - 0.5f;
+                float hi_m = lo_m + 8.0f;
+                if (!cb.notes.empty()) {
+                    lo_m = 120.0f;
+                    hi_m = 0.0f;
+                    for (const auto& cn : cb.notes) {
+                        float m = cn.orig_midi + cn.pitch_offset_st + cb.pitch_shift_st;
+                        lo_m = std::min(lo_m, m - 0.9f);
+                        hi_m = std::max(hi_m, m + 0.9f);
+                    }
+                    if (hi_m - lo_m < 4.0f) { lo_m -= 1.5f; hi_m += 1.5f; }
+                }
+                float y_top = midi_to_y(hi_m, grid);
+                float y_bot = midi_to_y(lo_m, grid);
+                RectF cr{cx0, y_top, std::max(18.0f, cx1 - cx0 - 2.0f), std::max(34.0f, y_bot - y_top)};
 
                 bool sel_c = (ci == selected_chord_idx_);
                 bool hov_c = !click_on_overlay && cr.contains(mouse_x_, mouse_y_);
                 Color4 cc = sel_c ? COL_CYAN : COL_AMBER;
-                fill_rounded_rect(cr.x, cr.y, cr.w, cr.h, 6.0f, {cc.r * 0.28f, cc.g * 0.28f, cc.b * 0.28f, 0.88f});
-                stroke_rect(cr.x, cr.y, cr.w, cr.h, hov_c ? COL_TEXT : cc, sel_c ? 2.0f : 1.3f);
+                fill_rounded_rect(cr.x, cr.y, cr.w, cr.h, 6.0f, {cc.r * 0.16f, cc.g * 0.16f, cc.b * 0.16f, 0.78f});
+                stroke_rect(cr.x, cr.y, cr.w, cr.h, hov_c ? COL_TEXT : cc, sel_c ? 1.8f : 1.1f);
 
                 int trans_root = ((cb.root_pc + static_cast<int>(std::round(cb.pitch_shift_st))) % 12 + 12) % 12;
                 std::string sym = chord_symbol(trans_root, cb.quality);
                 float sw_txt = measure_text_w(sym, true, true);
-                if (cr.w >= sw_txt + 10.0f) {
-                    draw_text(sym, cr.x + 5.0f, cr.y + 5.0f, COL_TEXT, true, true);
-                } else {
-                    float px = cr.x - 1.0f;
-                    float pw = sw_txt + 8.0f;
-                    // Collision-free above-ribbon pill (skip colliding dense neighbors unless selected/hovered!)
-                    if (sel_c || px >= last_above_pill_right + 4.0f) {
-                        fill_rounded_rect(px, cr.y - 20.0f, pw, 17.0f, 3.0f, {0.10f, 0.12f, 0.16f, 0.95f});
-                        stroke_rect(px, cr.y - 20.0f, pw, 17.0f, sel_c ? COL_CYAN : Color4{0.42f, 0.34f, 0.16f, 0.9f}, 1.0f);
-                        draw_text(sym, px + 4.0f, cr.y - 18.0f, sel_c ? COL_CYAN : COL_AMBER, true, true);
-                        last_above_pill_right = px + pw;
+                float px = cr.x - 1.0f;
+                float pw = sw_txt + 8.0f;
+                if (sel_c || px >= last_above_pill_right + 4.0f) {
+                    fill_rounded_rect(px, cr.y - 20.0f, pw, 17.0f, 3.0f, {0.10f, 0.12f, 0.16f, 0.95f});
+                    stroke_rect(px, cr.y - 20.0f, pw, 17.0f, sel_c ? COL_CYAN : Color4{0.42f, 0.34f, 0.16f, 0.9f}, 1.0f);
+                    draw_text(sym, px + 4.0f, cr.y - 18.0f, sel_c ? COL_CYAN : COL_AMBER, true, true);
+                    last_above_pill_right = px + pw;
+                }
+                if (hov_c) {
+                    hovered_chord = ci;
+                    hovered_chord_rect = cr;
+                    hovered_chord_sym = sym;
+                }
+
+                // Draw & hit-test INDIVIDUAL editable polyphonic note pills inside this chord!
+                bool clicked_note = false;
+                for (int ni = 0; ni < static_cast<int>(cb.notes.size()); ++ni) {
+                    auto& cn = cb.notes[ni];
+                    float live_m = cn.orig_midi + cn.pitch_offset_st + cb.pitch_shift_st;
+                    float ny = midi_to_y(live_m, grid);
+                    float nh = std::clamp(midi_to_y(live_m - 0.45f, grid) - midi_to_y(live_m + 0.45f, grid), 11.0f, 19.0f);
+                    RectF nr{cr.x + 2.0f, ny - nh * 0.5f, std::max(12.0f, cr.w - 4.0f), nh};
+
+                    bool sel_n = (sel_c && ni == selected_chord_note_idx_);
+                    bool hov_n = !click_on_overlay && nr.contains(mouse_x_, mouse_y_);
+                    bool edited_n = (std::abs(cn.pitch_offset_st) > 0.01f || std::abs(cn.gain_db) > 0.1f || cn.muted);
+
+                    Color4 nc = cn.muted ? COL_ROSE : (sel_n ? COL_CYAN : (edited_n ? COL_VIOLET : COL_EMERALD));
+                    float alpha = cn.muted ? 0.22f : (sel_n ? 0.92f : 0.72f);
+                    fill_rounded_rect(nr.x, nr.y, nr.w, nr.h, 4.0f, {nc.r * 0.34f, nc.g * 0.34f, nc.b * 0.34f, alpha});
+                    stroke_rect(nr.x, nr.y, nr.w, nr.h, hov_n ? COL_TEXT : nc, sel_n ? 1.8f : 1.0f);
+
+                    if (nr.w >= 26.0f) {
+                        int nm = static_cast<int>(std::round(live_m));
+                        char nbuf[16];
+                        std::snprintf(nbuf, sizeof(nbuf), "%s%d", note_name_pc(nm), (nm / 12) - 1);
+                        draw_text(nbuf, nr.x + 4.0f, nr.y + (nr.h - 12.0f) * 0.5f,
+                                  cn.muted ? COL_TEXT_DIM : COL_TEXT, true, sel_n);
                     }
-                    if (hov_c) {
-                        hovered_chord = ci;
-                        hovered_chord_rect = cr;
-                        hovered_chord_sym = sym;
+
+                    if (hov_n && mouse_just_pressed_) {
+                        push_undo_snapshot();
+                        selected_chord_idx_ = ci;
+                        selected_chord_note_idx_ = ni;
+                        drag_blob_idx_ = ci;
+                        drag_chord_note_idx_ = ni;
+                        drag_blob_mode_ = 4;
+                        drag_blob_start_y_ = mouse_y_;
+                        drag_blob_orig_val_ = cn.pitch_offset_st;
+                        clicked_note = true;
+                        clicked_any_chord = true;
                     }
                 }
-                fill_rect(cr.x + 3.0f, cr.y + cr.h - 4.0f, (cr.w - 6.0f) * std::clamp(cb.confidence, 0.1f, 1.0f), 2.5f, COL_EMERALD);
 
-                if (hov_c && mouse_just_pressed_) {
+                fill_rect(cr.x + 3.0f, cr.y + cr.h - 3.5f, (cr.w - 6.0f) * std::clamp(cb.confidence, 0.1f, 1.0f), 2.0f, COL_EMERALD);
+
+                if (hov_c && !clicked_note && mouse_just_pressed_) {
                     push_undo_snapshot();
                     selected_chord_idx_ = ci;
+                    selected_chord_note_idx_ = -1;
                     drag_blob_idx_ = ci;
+                    drag_chord_note_idx_ = -1;
                     drag_blob_mode_ = 3;
                     drag_blob_start_y_ = mouse_y_;
                     drag_blob_orig_val_ = cb.pitch_shift_st;
+                    clicked_any_chord = true;
                 }
+            }
+            if (!clicked_any_chord && !click_on_overlay && grid.contains(mouse_x_, mouse_y_) && mouse_just_pressed_) {
+                selected_chord_idx_ = -1;
+                selected_chord_note_idx_ = -1;
             }
             if (hovered_chord >= 0) {
                 float pw = measure_text_w(hovered_chord_sym, true, true) + 10.0f;
@@ -2245,34 +2315,93 @@ void WorkbenchUI::render_pitch_blobs(RectF area) {
                 float dy = drag_blob_start_y_ - mouse_y_;
                 float delta_st = std::round((dy / std::max(1.0f, grid.h)) * (pitch_max_midi_ - pitch_min_midi_));
                 tk.chords[drag_blob_idx_].pitch_shift_st = std::clamp(drag_blob_orig_val_ + delta_st, -12.0f, 12.0f);
+            } else if (drag_blob_mode_ == 4 && drag_blob_idx_ >= 0 && drag_blob_idx_ < static_cast<int>(tk.chords.size()) && mouse_down_) {
+                auto& cb = tk.chords[drag_blob_idx_];
+                if (drag_chord_note_idx_ >= 0 && drag_chord_note_idx_ < static_cast<int>(cb.notes.size())) {
+                    float dy = drag_blob_start_y_ - mouse_y_;
+                    float delta_st = (dy / std::max(1.0f, grid.h)) * (pitch_max_midi_ - pitch_min_midi_);
+                    float nv = drag_blob_orig_val_ + delta_st;
+                    if (!shift_held_) {
+                        float target = std::round(cb.notes[drag_chord_note_idx_].orig_midi + nv);
+                        nv = target - cb.notes[drag_chord_note_idx_].orig_midi;
+                    }
+                    cb.notes[drag_chord_note_idx_].pitch_offset_st = std::clamp(nv, -12.0f, 12.0f);
+                }
             }
         }
 
-        // Floating Per-Blob / Multi-Blob / Per-Chord Micro-Inspector Bar
+        // Floating Per-Blob / Multi-Blob / Per-Chord / Single-Chord-Note Micro-Inspector Bar
         sel_count = count_selected_blobs(tk);
         if (tk.track_mode == TrackMode::GuitarPoly && selected_chord_idx_ >= 0 && selected_chord_idx_ < static_cast<int>(tk.chords.size())) {
             auto& cb = tk.chords[selected_chord_idx_];
-            RectF mb{grid.x + 10, grid.y + 8, 410, 28};
-            fill_rounded_rect(mb.x, mb.y, mb.w, mb.h, 5, {0.07f, 0.09f, 0.13f, 0.95f});
-            stroke_rect(mb.x, mb.y, mb.w, mb.h, COL_AMBER, 1.1f);
-            char info[96];
-            std::snprintf(info, sizeof(info), "CHORD %s  Shift %+.0fst  Gain %+.1fdB",
-                          chord_symbol(cb.root_pc, cb.quality).c_str(), cb.pitch_shift_st, cb.gain_db);
-            draw_text(truncate_to_width(info, 250.0f, true, true), mb.x + 8, mb.y + 7, COL_TEXT, true, true);
-            if (draw_button("cg_m", {mb.x + 266, mb.y + 4, 42, 20}, "-2dB", false, COL_CYAN, true)) {
-                push_undo_snapshot();
-                cb.gain_db = std::clamp(cb.gain_db - 2.0f, -18.0f, 12.0f);
-                re_render_take_idx_ = session_->selected_take_idx; needs_re_render_take_ = true;
-            }
-            if (draw_button("cg_p", {mb.x + 312, mb.y + 4, 42, 20}, "+2dB", false, COL_EMERALD, true)) {
-                push_undo_snapshot();
-                cb.gain_db = std::clamp(cb.gain_db + 2.0f, -18.0f, 12.0f);
-                re_render_take_idx_ = session_->selected_take_idx; needs_re_render_take_ = true;
-            }
-            if (draw_button("cg_r", {mb.x + 358, mb.y + 4, 46, 20}, "RESET", false, COL_ROSE, true)) {
-                push_undo_snapshot();
-                cb.pitch_shift_st = 0.0f; cb.gain_db = 0.0f;
-                re_render_take_idx_ = session_->selected_take_idx; needs_re_render_take_ = true;
+            if (selected_chord_note_idx_ >= 0 && selected_chord_note_idx_ < static_cast<int>(cb.notes.size())) {
+                auto& cn = cb.notes[selected_chord_note_idx_];
+                RectF mb{grid.x + 10, grid.y + 8, 598, 28};
+                fill_rounded_rect(mb.x, mb.y, mb.w, mb.h, 5, {0.07f, 0.09f, 0.13f, 0.96f});
+                stroke_rect(mb.x, mb.y, mb.w, mb.h, COL_CYAN, 1.2f);
+                float live_m = cn.orig_midi + cn.pitch_offset_st + cb.pitch_shift_st;
+                int nm = static_cast<int>(std::round(live_m));
+                int cents = static_cast<int>(std::round((live_m - static_cast<float>(nm)) * 100.0f));
+                char info[128];
+                std::snprintf(info, sizeof(info), "NOTE %s%d (%+dc)  Shift %+.2fst  Gain %+.1fdB",
+                              note_name_pc(nm), (nm / 12) - 1, cents, cn.pitch_offset_st, cn.gain_db);
+                draw_text(truncate_to_width(info, 318.0f, true, true), mb.x + 8, mb.y + 7, COL_TEXT, true, true);
+                if (draw_button("cn_snap", {mb.x + 331, mb.y + 4, 62, 20}, "SNAP 0c", false, COL_EMERALD, true)) {
+                    push_undo_snapshot();
+                    cn.pitch_offset_st = std::round(cn.orig_midi + cn.pitch_offset_st) - cn.orig_midi;
+                    re_render_take_idx_ = session_->selected_take_idx; needs_re_render_take_ = true;
+                }
+                if (draw_button("cn_gm", {mb.x + 397, mb.y + 4, 42, 20}, "-2dB", false, COL_CYAN, true)) {
+                    push_undo_snapshot();
+                    cn.gain_db = std::clamp(cn.gain_db - 2.0f, -18.0f, 12.0f);
+                    re_render_take_idx_ = session_->selected_take_idx; needs_re_render_take_ = true;
+                }
+                if (draw_button("cn_gp", {mb.x + 443, mb.y + 4, 42, 20}, "+2dB", false, COL_EMERALD, true)) {
+                    push_undo_snapshot();
+                    cn.gain_db = std::clamp(cn.gain_db + 2.0f, -18.0f, 12.0f);
+                    re_render_take_idx_ = session_->selected_take_idx; needs_re_render_take_ = true;
+                }
+                if (draw_button("cn_mute", {mb.x + 489, mb.y + 4, 52, 20}, cn.muted ? "UNMUTE" : "MUTE", cn.muted, COL_ROSE, true)) {
+                    push_undo_snapshot();
+                    cn.muted = !cn.muted;
+                    re_render_take_idx_ = session_->selected_take_idx; needs_re_render_take_ = true;
+                }
+                if (draw_button("cn_rst", {mb.x + 545, mb.y + 4, 46, 20}, "RESET", false, COL_AMBER, true)) {
+                    push_undo_snapshot();
+                    cn.pitch_offset_st = 0.0f; cn.gain_db = 0.0f; cn.muted = false;
+                    re_render_take_idx_ = session_->selected_take_idx; needs_re_render_take_ = true;
+                }
+            } else {
+                RectF mb{grid.x + 10, grid.y + 8, 495, 28};
+                fill_rounded_rect(mb.x, mb.y, mb.w, mb.h, 5, {0.07f, 0.09f, 0.13f, 0.95f});
+                stroke_rect(mb.x, mb.y, mb.w, mb.h, COL_AMBER, 1.1f);
+                char info[128];
+                std::snprintf(info, sizeof(info), "CHORD %s (%zu notes)  Shift %+.0fst  Gain %+.1fdB",
+                              chord_symbol(cb.root_pc, cb.quality).c_str(), cb.notes.size(), cb.pitch_shift_st, cb.gain_db);
+                draw_text(truncate_to_width(info, 265.0f, true, true), mb.x + 8, mb.y + 7, COL_TEXT, true, true);
+                if (draw_button("cg_tune", {mb.x + 276, mb.y + 4, 68, 20}, "TUNE ALL", false, COL_EMERALD, true)) {
+                    push_undo_snapshot();
+                    for (auto& cn : cb.notes) {
+                        cn.pitch_offset_st = std::round(cn.orig_midi) - cn.orig_midi;
+                    }
+                    re_render_take_idx_ = session_->selected_take_idx; needs_re_render_take_ = true;
+                }
+                if (draw_button("cg_m", {mb.x + 348, mb.y + 4, 42, 20}, "-2dB", false, COL_CYAN, true)) {
+                    push_undo_snapshot();
+                    cb.gain_db = std::clamp(cb.gain_db - 2.0f, -18.0f, 12.0f);
+                    re_render_take_idx_ = session_->selected_take_idx; needs_re_render_take_ = true;
+                }
+                if (draw_button("cg_p", {mb.x + 394, mb.y + 4, 42, 20}, "+2dB", false, COL_EMERALD, true)) {
+                    push_undo_snapshot();
+                    cb.gain_db = std::clamp(cb.gain_db + 2.0f, -18.0f, 12.0f);
+                    re_render_take_idx_ = session_->selected_take_idx; needs_re_render_take_ = true;
+                }
+                if (draw_button("cg_r", {mb.x + 440, mb.y + 4, 48, 20}, "RESET", false, COL_ROSE, true)) {
+                    push_undo_snapshot();
+                    cb.pitch_shift_st = 0.0f; cb.gain_db = 0.0f;
+                    for (auto& cn : cb.notes) { cn.pitch_offset_st = 0.0f; cn.gain_db = 0.0f; cn.muted = false; }
+                    re_render_take_idx_ = session_->selected_take_idx; needs_re_render_take_ = true;
+                }
             }
         } else if (tk.track_mode != TrackMode::GuitarPoly && sel_count > 0) {
             RectF mb = micro_bar_r;
@@ -2728,6 +2857,19 @@ bool WorkbenchUI::save_screenshot_png(const std::string& path) {
                     static_cast<size_t>(dw) * 4);
     }
     return write_rgba_png(path, dw, dh, top_down);
+}
+
+void WorkbenchUI::select_chord_note(int chord_idx, int note_idx) {
+    selected_chord_idx_ = chord_idx;
+    selected_chord_note_idx_ = note_idx;
+}
+
+void WorkbenchUI::set_view_range_sec(double start_sec, double end_sec) {
+    double total = static_cast<double>(std::max<int64_t>(SAMPLE_RATE * 2, total_timeline_samples()));
+    double s0 = std::clamp(start_sec * SAMPLE_RATE, 0.0, std::max(0.0, total - SAMPLE_RATE));
+    double s1 = std::clamp(end_sec * SAMPLE_RATE, s0 + SAMPLE_RATE, total);
+    view_start_samp_ = s0;
+    view_end_samp_ = s1;
 }
 
 } // namespace nova_align

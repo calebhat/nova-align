@@ -106,3 +106,13 @@ pub fn cabi_score_comp_region(
 ) -> f32 {
     score_comp_region_impl(in_key_ratio, mean_lag_ms, snr_db, peak_lin)
 }
+
+@export("nova_align_extract_chord_notes")
+@budget(max_heap_allocs: 0)
+pub fn cabi_extract_chord_notes(
+    log_spec: [f32],
+    max_notes: u64,
+    mut out_notes: [f32],
+) -> u64 {
+    extract_chord_notes_impl(log_spec, max_notes, mut out_notes)
+}

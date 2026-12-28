@@ -1484,6 +1484,190 @@ int main() {
         }
     }
 
+    // =========================================================================
+    // GATE 8: POLYPHONIC INDIVIDUAL NOTE EXTRACTION & SINGLE-NOTE CHORD EDITING
+    // =========================================================================
+    std::cout << "\n[GATE 8] Polyphonic Individual Note Detection, Single-Note Shift/Mute & Persistence\n";
+    {
+        auto measure_tone_db = [](const std::vector<float>& x, double t0, double t1, double freq_hz) -> float {
+            size_t i0 = static_cast<size_t>(std::max(0.0, t0 * SAMPLE_RATE));
+            size_t i1 = std::min(x.size(), static_cast<size_t>(std::max(0.0, t1 * SAMPLE_RATE)));
+            if (i1 <= i0 + 64) return -120.0f;
+            double re = 0.0, im = 0.0, wsum = 0.0;
+            double w0 = 2.0 * 3.14159265358979323846 * freq_hz / static_cast<double>(SAMPLE_RATE);
+            size_t len = i1 - i0;
+            for (size_t k = 0; k < len; ++k) {
+                double win = 0.5 - 0.5 * std::cos(2.0 * 3.14159265358979323846 * static_cast<double>(k) / static_cast<double>(len));
+                double v = static_cast<double>(x[i0 + k]) * win;
+                double ph = w0 * static_cast<double>(k);
+                re += v * std::cos(ph);
+                im -= v * std::sin(ph);
+                wsum += win;
+            }
+            double amp = 2.0 * std::hypot(re, im) / std::max(1e-9, wsum);
+            return static_cast<float>(20.0 * std::log10(std::max(1e-7, amp)));
+        };
+
+        auto add_chord_string = [](std::vector<float>& buf, double t0, double dur, double f0, float amp) {
+            static const float H[5] = {1.0f, 0.55f, 0.30f, 0.16f, 0.08f};
+            size_t s0 = static_cast<size_t>(t0 * SAMPLE_RATE);
+            size_t len = static_cast<size_t>(dur * SAMPLE_RATE);
+            for (size_t k = 0; k < len && s0 + k < buf.size(); ++k) {
+                double t = static_cast<double>(k) / SAMPLE_RATE;
+                double env = std::min(1.0, t / 0.015) * std::exp(-t * 0.45);
+                if (k + 480 > len) env *= static_cast<double>(len - k) / 480.0;
+                double sum = 0.0;
+                for (int h = 0; h < 5; ++h) {
+                    sum += static_cast<double>(H[h]) * std::sin(2.0 * 3.14159265358979323846 * f0 * (h + 1) * t);
+                }
+                buf[s0 + k] += static_cast<float>(amp * env * sum);
+            }
+        };
+
+        // 8A: Synthetic 3-note chord: C4 (60.0), sharp E4+25c (64.25), G4 (67.0)
+        const double f_c4 = 440.0 * std::pow(2.0, (60.0 - 69.0) / 12.0);
+        const double f_eb4 = 440.0 * std::pow(2.0, (63.0 - 69.0) / 12.0);
+        const double f_e4_sharp = 440.0 * std::pow(2.0, (64.25 - 69.0) / 12.0);
+        const double f_g4 = 440.0 * std::pow(2.0, (67.0 - 69.0) / 12.0);
+
+        Take tk;
+        tk.id = 801;
+        tk.name = "SynthPolyGuitar";
+        tk.track_mode = TrackMode::GuitarPoly;
+        tk.is_guide = true;
+        tk.raw_audio.assign(static_cast<size_t>(2.0 * SAMPLE_RATE), 0.0f);
+        add_chord_string(tk.raw_audio, 0.15, 1.65, f_c4, 0.18f);
+        add_chord_string(tk.raw_audio, 0.15, 1.65, f_e4_sharp, 0.18f);
+        add_chord_string(tk.raw_audio, 0.15, 1.65, f_g4, 0.18f);
+
+        analyze_take(tk, 0, SCALE_MAJOR);
+        bool detected_ok = !tk.chords.empty() && tk.chords[0].notes.size() == 3;
+        std::ostringstream det_ss;
+        if (!tk.chords.empty()) {
+            det_ss << "chords=" << tk.chords.size() << " notes=" << tk.chords[0].notes.size() << " [";
+            for (size_t ni = 0; ni < tk.chords[0].notes.size(); ++ni) {
+                if (ni > 0) det_ss << ", ";
+                det_ss << std::fixed << std::setprecision(2) << tk.chords[0].notes[ni].orig_midi;
+            }
+            det_ss << "]";
+        }
+        if (detected_ok) {
+            detected_ok = std::fabs(tk.chords[0].notes[0].orig_midi - 60.0f) <= 0.12f &&
+                          std::fabs(tk.chords[0].notes[1].orig_midi - 64.25f) <= 0.12f &&
+                          std::fabs(tk.chords[0].notes[2].orig_midi - 67.0f) <= 0.12f;
+        }
+        check_assert(detected_ok, "Polyphonic note extraction detects C4, E4+25c, G4 within 12c", det_ss.str());
+
+        if (detected_ok) {
+            float base_c4 = measure_tone_db(tk.raw_audio, 0.40, 1.50, f_c4);
+            float base_e4s = measure_tone_db(tk.raw_audio, 0.40, 1.50, f_e4_sharp);
+            float base_eb4 = measure_tone_db(tk.raw_audio, 0.40, 1.50, f_eb4);
+            float base_g4 = measure_tone_db(tk.raw_audio, 0.40, 1.50, f_g4);
+
+            // Shift ONLY the sharp 3rd (E4+25c) down to exact Eb4 (Major -> Minor chord!)
+            tk.chords[0].notes[1].pitch_offset_st = 63.0f - tk.chords[0].notes[1].orig_midi;
+            render_take(tk, nullptr, 0, SCALE_MAJOR);
+
+            auto hyg = inspect_signal_hygiene(tk.rendered_audio);
+            float post_c4 = measure_tone_db(tk.rendered_audio, 0.40, 1.50, f_c4);
+            float post_e4s = measure_tone_db(tk.rendered_audio, 0.40, 1.50, f_e4_sharp);
+            float post_eb4 = measure_tone_db(tk.rendered_audio, 0.40, 1.50, f_eb4);
+            float post_g4 = measure_tone_db(tk.rendered_audio, 0.40, 1.50, f_g4);
+
+            std::ostringstream sh_ss;
+            sh_ss << std::fixed << std::setprecision(1)
+                  << "Eb4 " << base_eb4 << "->" << post_eb4 << "dB, "
+                  << "E4+25c " << base_e4s << "->" << post_e4s << "dB, "
+                  << "dC4=" << (post_c4 - base_c4) << "dB, dG4=" << (post_g4 - base_g4) << "dB";
+            check_assert(!hyg.has_nan_inf && hyg.peak < 0.99f && hyg.hard_clicks == 0 &&
+                         (post_eb4 - base_eb4) >= 14.0f &&
+                         (base_e4s - post_e4s) >= 12.0f &&
+                         std::fabs(post_c4 - base_c4) <= 1.5f &&
+                         std::fabs(post_g4 - base_g4) <= 1.5f,
+                         "Single-note Major->Minor 3rd shift isolates Eb4 while leaving C4 & G4 untouched",
+                         sh_ss.str());
+
+            // 8B: Mute ONLY G4 inside the chord
+            tk.chords[0].notes[1].pitch_offset_st = 0.0f;
+            tk.chords[0].notes[2].muted = true;
+            render_take(tk, nullptr, 0, SCALE_MAJOR);
+            float m_c4 = measure_tone_db(tk.rendered_audio, 0.40, 1.50, f_c4);
+            float m_e4s = measure_tone_db(tk.rendered_audio, 0.40, 1.50, f_e4_sharp);
+            float m_g4 = measure_tone_db(tk.rendered_audio, 0.40, 1.50, f_g4);
+            std::ostringstream mu_ss;
+            mu_ss << std::fixed << std::setprecision(1)
+                  << "G4 " << base_g4 << "->" << m_g4 << "dB, "
+                  << "dC4=" << (m_c4 - base_c4) << "dB, dE4=" << (m_e4s - base_e4s) << "dB";
+            check_assert((base_g4 - m_g4) >= 12.0f &&
+                         std::fabs(m_c4 - base_c4) <= 1.5f &&
+                         std::fabs(m_e4s - base_e4s) <= 1.5f,
+                         "Single-note mute suppresses only G4 without affecting C4 or E4",
+                         mu_ss.str());
+
+            // 8C: Session JSON persistence + MIDI export of edited chord notes
+            tk.chords[0].notes[0].gain_db = 2.5f;
+            tk.chords[0].notes[1].pitch_offset_st = 63.0f - tk.chords[0].notes[1].orig_midi;
+            tk.chords[0].notes[2].muted = true;
+            std::string wav_p = "/tmp/nova-align-qa/poly_guitar_test.wav";
+            std::string sess_p = "/tmp/nova-align-qa/poly_guitar_test.novaalign";
+            std::string mid_p = "/tmp/nova-align-qa/poly_guitar_test.mid";
+            save_wav_24bit_48k(wav_p, tk.raw_audio);
+            tk.source_wav_path = wav_p;
+
+            Session ps;
+            ps.bpm = 120.0;
+            ps.key_root_pc = 0;
+            ps.scale_kind = SCALE_MAJOR;
+            ps.takes.push_back(tk);
+            std::string serr;
+            bool sv_ok = save_session_json(ps, sess_p, &serr);
+            Session ps_reloaded;
+            bool ld_ok = load_session_json(ps_reloaded, sess_p, &serr);
+            bool rt_ok = sv_ok && ld_ok && !ps_reloaded.takes.empty() &&
+                         !ps_reloaded.takes[0].chords.empty() &&
+                         ps_reloaded.takes[0].chords[0].notes.size() == 3 &&
+                         std::fabs(ps_reloaded.takes[0].chords[0].notes[0].gain_db - 2.5f) < 0.01f &&
+                         std::fabs(ps_reloaded.takes[0].chords[0].notes[1].pitch_offset_st - tk.chords[0].notes[1].pitch_offset_st) < 0.01f &&
+                         ps_reloaded.takes[0].chords[0].notes[2].muted;
+            check_assert(rt_ok, "Session JSON round-trips individual ChordNote edits (pitch/gain/mute)");
+
+            bool midi_ok = export_take_to_midi(ps_reloaded, 0, mid_p, &serr);
+            auto mv = parse_and_validate_midi(mid_p, 0, SCALE_MINOR);
+            bool has_c4 = false, has_eb4 = false, has_g4 = false;
+            for (int p : mv.pitches) {
+                if (p == 60) has_c4 = true;
+                if (p == 63) has_eb4 = true;
+                if (p == 67) has_g4 = true;
+            }
+            check_assert(midi_ok && mv.valid_header && mv.note_ons == 2 && has_c4 && has_eb4 && !has_g4,
+                         "Polyphonic MIDI export emits edited Eb4 & skips muted G4");
+        }
+
+        // 8D: Real Emerge Guitar take per-note extraction & tune-all hygiene
+        std::string gpath = emerge_dir + "Live Guitar-7.wav";
+        if (!emerge_dir.empty() && std::filesystem::exists(gpath)) {
+            Take gtk;
+            gtk.id = 802;
+            gtk.name = "Live Guitar-7";
+            gtk.track_mode = TrackMode::GuitarPoly;
+            gtk.is_guide = true;
+            load_audio_file_mono_48k(gpath, gtk.raw_audio);
+            analyze_take(gtk, 6, SCALE_MINOR);
+            size_t total_notes = 0;
+            for (auto& cb : gtk.chords) total_notes += cb.notes.size();
+            if (!gtk.chords.empty()) {
+                for (auto& cn : gtk.chords[0].notes) {
+                    cn.pitch_offset_st = std::round(cn.orig_midi) - cn.orig_midi;
+                }
+            }
+            render_take(gtk, nullptr, 6, SCALE_MINOR);
+            auto ghyg = inspect_signal_hygiene(gtk.rendered_audio);
+            check_assert(total_notes >= 10 && !ghyg.has_nan_inf && ghyg.peak < 0.99f && ghyg.hard_clicks == 0,
+                         "Real Emerge Guitar individual chord-note extraction & tune-all render",
+                         "chords=" + std::to_string(gtk.chords.size()) + " notes=" + std::to_string(total_notes));
+        }
+    }
+
     std::cout << "\n=================================================================\n";
     std::cout << "  QA SUMMARY: " << g_passes << " PASSED, " << g_failures << " FAILED\n";
     std::cout << "=================================================================\n";

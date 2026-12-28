@@ -183,6 +183,27 @@ test "7. instrument pick-transient classifier and swipe-comp scorer invariants" 
     assert s_good > s_bad + 30.0f32
 }
 
+test "9. polyphonic note extractor separates 3-note C Major chord with sharp 3rd accurately" {
+    // 240-bin quarter-semitone spectrum (MIDI 36..95):
+    // C4 (60.0 -> bin 96), E4+25c (64.25 -> bin 113), G4 (67.0 -> bin 124) + their 2nd & 3rd harmonics!
+    let spec: [f32; 240] = [0.0f32; 240]
+    let roots: [u64; 3] = [96u64, 113u64, 124u64]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let b = roots[i]
+        spec[b] += 1.0f32
+        if b + 48u64 < 240u64 { spec[b + 48u64] += 0.65f32 }
+        if b + 76u64 < 240u64 { spec[b + 76u64] += 0.42f32 }
+        i += 1u64
+    }
+    let out: [f32; 12] = [0.0f32; 12]
+    let cnt = cabi_extract_chord_notes(spec, 6u64, mut out)
+    assert cnt == 3u64
+    assert abs_f32(out[0u64] - 60.0f32) < 0.15f32
+    assert abs_f32(out[2u64] - 64.25f32) < 0.15f32
+    assert abs_f32(out[4u64] - 67.0f32) < 0.15f32
+}
+
 test "8. symmetric DTW has zero negative-drift bias on timbre-mismatched falsetto and locks 150ms late T/S" {
     // 120 frames (600ms): ref has constant vowel with spectral offset vs src (simulating falsetto vs chest!)
     // Identical timing (lag=0) must NOT drift negative even when local_d is large!

@@ -14,7 +14,7 @@ NOVA Align brings consonant-protected multi-take transient alignment, interactiv
 ### View 2 — Interactive Pitch Blobs, Multi-Select Batch Editing & Harmony Ghost Curves
 ![Pitch and Harmony](docs/screenshots/pitch-harmony.png)
 
-### View 2 (Guitar Poly Mode) — Polyphonic Chord Detection & Transposition Ribbons
+### View 2 (Guitar Poly Mode) — Polyphonic Chord Detection & Individual Note Editing
 ![Polyphonic Guitar Chords](docs/screenshots/guitar-chords.png)
 
 ### View 3 — Master Swipe-Comping Lane & Multi-Take Selector
@@ -38,7 +38,7 @@ NOVA Align brings consonant-protected multi-take transient alignment, interactiv
 - **One-Click Harmony Clones**: Duplicate any vocal take into a diatonic harmony lane (`+3rd`, `-3rd`, `+5th`, `-5th`, `+Oct`, `-Oct`) with **Auto Formant Naturalizer** and **Ghost Other Takes** pitch overlay.
 
 ### Polyphonic Guitar/Chord Mode, Phase Lock & Swipe Comping
-- **Guitar Poly Mode**: 12-root × 10-quality polyphonic chord detection (`Major`, `Minor`, `Power5`, `Maj7`, `Min7`, `Dom7`, `Sus2`, `Sus4`, `Dim`, `Aug`), pick-attack protection, RubberBand 4 Finer laminar phase-locked stretching, and per-chord polyphonic transposition.
+- **Guitar Poly Mode & Individual Note-in-Chord Editing**: 12-root × 10-quality polyphonic chord detection (`Major`, `Minor`, `Power5`, `Maj7`, `Min7`, `Dom7`, `Sus2`, `Sus4`, `Dim`, `Aug`), harmonic-comb polyphonic note extraction (up to 6 individual notes per chord with ~1-cent precision), interactive per-note pitch/cents drag (`Shift`-drag for fine cents), per-note `SNAP 0c` / `TUNE ALL`, per-note gain (`-18..+12 dB`) and surgical mute via 8192-point STFT partial separation + phase-coherent cosine resynthesis (leaving untouched strings & pick attacks intact), whole-chord transposition, and edited polyphonic MIDI export.
 - **Bass Mono Mode**: Extended 38 Hz low-string YIN tracking.
 - **Sub-Sample Phase Lock & Polarity Inversion**: Fractional cubic-Hermite delay alignment + automatic 180° polarity flip detection for DI + Amp mics or tight L/R guitar/bass doubles.
 - **Master Swipe-Comp Lane**: Automatic best-bar picker (with relative-RMS bleed rejection) + instant click-or-drag swiping stitched with 18 ms equal-power crossfades.

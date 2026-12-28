@@ -59,6 +59,8 @@ public:
 
     // Capture current OpenGL backbuffer as PNG (for automated visual QA)
     bool save_screenshot_png(const std::string& path);
+    void select_chord_note(int chord_idx, int note_idx = -1);
+    void set_view_range_sec(double start_sec, double end_sec);
 
     SDL_Window* window() const { return window_; }
     bool should_quit() const { return should_quit_; }
@@ -212,7 +214,8 @@ private:
 
     // Pitch / Chord blob drag & marquee multi-select state (View 2)
     int drag_blob_idx_ = -1;
-    int drag_blob_mode_ = 0; // 1 = pitch vertical, 2 = vibrato edge, 3 = poly chord transpose
+    int drag_chord_note_idx_ = -1;
+    int drag_blob_mode_ = 0; // 1 = pitch vertical, 2 = vibrato edge, 3 = whole chord transpose, 4 = individual chord note pitch
     float drag_blob_start_y_ = 0.0f;
     float drag_blob_orig_val_ = 0.0f;
     std::vector<std::pair<int, float>> drag_multi_orig_vals_;
@@ -227,6 +230,7 @@ private:
 
     int selected_blob_idx_ = -1;
     int selected_chord_idx_ = -1;
+    int selected_chord_note_idx_ = -1;
 
     // Deferred actions triggered during immediate-mode draw
     std::string pending_action_;

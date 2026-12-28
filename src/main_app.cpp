@@ -443,7 +443,24 @@ int main(int argc, char** argv) {
             for (int i = 0; i < static_cast<int>(session.takes.size()); ++i) {
                 if (session.takes[i].track_mode == TrackMode::GuitarPoly) { pick = i; break; }
             }
-            if (pick >= 0) session.selected_take_idx = pick;
+            if (pick >= 0) {
+                session.selected_take_idx = pick;
+                const auto& gtk = session.takes[pick];
+                // Select a rich multi-note chord and zoom to a crisp 12-second window around it
+                int best_ci = -1;
+                for (int ci = 0; ci < static_cast<int>(gtk.chords.size()); ++ci) {
+                    if (gtk.chords[ci].notes.size() >= 3) { best_ci = ci; break; }
+                }
+                if (best_ci < 0 && !gtk.chords.empty()) best_ci = 0;
+                if (best_ci >= 0) {
+                    const auto& cb = gtk.chords[best_ci];
+                    int ni = cb.notes.size() > 1 ? 1 : (cb.notes.empty() ? -1 : 0);
+                    ui.select_chord_note(best_ci, ni);
+                    double c_sec = static_cast<double>(cb.start_frame) * HOP_SAMPLES / SAMPLE_RATE;
+                    double t0 = std::max(0.0, c_sec - 1.5);
+                    ui.set_view_range_sec(t0, t0 + 12.0);
+                }
+            }
             ui.render_frame();
             ui.render_frame();
             ui.save_screenshot_png(screenshot_guitar);

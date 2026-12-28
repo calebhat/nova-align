@@ -102,7 +102,7 @@ def test_dereverb_vocal_wav_uses_exact_stem_router_contract(tmp_path: Path, monk
 def test_dereverb_vocal_wav_graceful_fallback_when_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cli = _load_cli_module()
     src = _write_sine_wav(tmp_path / "raw_vox.wav")
-    monkeypatch.delitem(sys.modules, "stem_router", raising=False)
+    monkeypatch.setitem(sys.modules, "stem_router", None)
     with patch.object(cli, "find_nova_repo_root", return_value=None):
         res = cli.dereverb_vocal_wav(str(src), str(tmp_path / "out"))
     assert res["ok"] is False

@@ -65,30 +65,75 @@ public:
     bool save_screenshot_png(const std::string& path);
     void select_chord_note(int chord_idx, int note_idx = -1);
     void set_view_range_sec(double start_sec, double end_sec);
+    void set_open_select(const std::string& id);
+    void set_poly_assign_mode(bool on) { poly_assign_mode_ = on; }
 
     SDL_Window* window() const { return window_; }
     bool should_quit() const { return should_quit_; }
+    bool has_active_animations() const { return any_anim_active_; }
+    double last_render_cpu_ms() const { return last_render_cpu_ms_; }
 
 private:
+    struct SelectOption {
+        std::string label;
+        std::string sublabel;
+    };
+
+    struct ActiveSelectOverlay {
+        std::string id;
+        RectF trigger_rect;
+        std::vector<SelectOption> options;
+        int current_index = 0;
+        Color4 accent = {0.08f, 0.84f, 1.0f, 1.0f};
+        float menu_min_w = 0.0f;
+        std::function<void(int)> on_select;
+    };
+
     // Low-level OpenGL 2D drawing helpers
     void begin_2d();
     void fill_rect(float x, float y, float w, float h, Color4 c);
     void stroke_rect(float x, float y, float w, float h, Color4 c, float lw = 1.0f);
     void fill_rounded_rect(float x, float y, float w, float h, float r, Color4 c);
+    void fill_rounded_rect_grad(float x, float y, float w, float h, float r, Color4 top_c, Color4 bot_c);
+    void stroke_rounded_rect(float x, float y, float w, float h, float r, Color4 c, float lw = 1.0f);
+    void draw_shadow_rect(float x, float y, float w, float h, float r, float spread = 10.0f, float alpha = 0.36f);
+    void fill_circle(float cx, float cy, float radius, Color4 c, int segs = 16);
     void draw_line(float x0, float y0, float x1, float y1, Color4 c, float lw = 1.0f);
+    void draw_chevron(float cx, float cy, float size, float open_t, Color4 c);
+    void draw_checkmark(float cx, float cy, float size, Color4 c);
+    void draw_star_icon(float cx, float cy, float radius, bool filled, Color4 c);
+    void draw_close_icon(float cx, float cy, float radius, Color4 c);
+    void draw_play_icon(float cx, float cy, float size, bool playing, Color4 c);
     void draw_text(const std::string& text, float x, float y, Color4 c, bool small = false, bool bold = false);
     float measure_text_w(const std::string& text, bool small = false, bool bold = false);
+    float text_line_h(bool small = false, bool bold = false) const;
     std::string truncate_to_width(const std::string& text, float max_w, bool small = false, bool bold = false);
     void push_clip(float x, float y, float w, float h);
     void pop_clip();
 
-    // Reusable UI widgets (immediate mode with hit-testing)
+    // 60fps UI-thread-only micro-animation helpers
+    float animate_scalar(const std::string& key, float target, float speed = 18.0f);
+    bool is_select_open() const { return !open_select_id_.empty(); }
+
+    // Reusable UI widgets (immediate mode with hit-testing & smooth animations)
     bool draw_button(const std::string& id, RectF r, const std::string& label,
-                     bool active = false, Color4 accent = {0.0f, 0.85f, 1.0f, 1.0f},
+                     bool active = false, Color4 accent = {0.08f, 0.84f, 1.0f, 1.0f},
                      bool small = false, bool allow_input = true);
+    bool draw_icon_button(const std::string& id, RectF r, int icon_kind,
+                          bool active = false, Color4 accent = {0.08f, 0.84f, 1.0f, 1.0f},
+                          bool allow_input = true);
+    bool draw_toggle_switch(const std::string& id, RectF r, const std::string& label,
+                            bool value, Color4 accent = {0.14f, 0.88f, 0.64f, 1.0f},
+                            bool allow_input = true);
+    void draw_select(const std::string& id, RectF r, const std::string& display_text,
+                     const std::vector<SelectOption>& options, int current_index,
+                     std::function<void(int)> on_select,
+                     Color4 accent = {0.08f, 0.84f, 1.0f, 1.0f},
+                     float menu_min_w = 0.0f, bool allow_input = true);
+    void render_active_select_overlay();
     bool draw_slider(const std::string& id, RectF r, const std::string& label,
                      float& val, float vmin, float vmax, const std::string& unit_fmt,
-                     Color4 accent = {0.0f, 0.85f, 1.0f, 1.0f}, bool allow_input = true);
+                     Color4 accent = {0.08f, 0.84f, 1.0f, 1.0f}, bool allow_input = true);
     void draw_scrollbar(const std::string& id, RectF track, float& scroll_y,
                         float view_h, float content_h);
     void draw_loop_overlay(RectF area);
@@ -148,6 +193,35 @@ private:
     TTF_Font* font_reg_ = nullptr;
     TTF_Font* font_bold_ = nullptr;
     TTF_Font* font_small_ = nullptr;
+    TTF_Font* font_small_bold_ = nullptr;
+    bool snap_animations_ = false;
+    bool any_anim_active_ = false;
+    double last_render_cpu_ms_ = 0.0;
+    uint64_t last_frame_ns_ = 0;
+    float anim_dt_ = 1.0f / 60.0f;
+    std::unordered_map<std::string, float> anim_state_;
+    std::unordered_map<std::string, float> text_w_cache_;
+
+    // Segmented top-bar view pill spring animation
+    float seg_pill_x_ = 0.0f;
+    float seg_pill_w_ = 0.0f;
+    bool seg_pill_init_ = false;
+
+    // Unified animated Select dropdown state (rendered top-most outside all clips)
+    std::string open_select_id_;
+    float select_open_anim_ = 0.0f;
+    float select_scroll_y_ = 0.0f;
+    ActiveSelectOverlay pending_select_overlay_{};
+    bool has_pending_select_overlay_ = false;
+    bool select_just_toggled_ = false;
+
+    // Pitch view display mode (0=Ghosts+Rails, 1=Rails Only, 2=Clean Grid)
+    int pitch_overlay_mode_ = 0;
+
+    // Smooth UI-thread-only meter decay state
+    float meter_l_smooth_ = 0.0f;
+    float meter_r_smooth_ = 0.0f;
+    float headroom_smooth_frac_ = 0.0f;
 
     Session* session_ = nullptr;
     std::mutex* sess_mutex_ = nullptr;

@@ -765,6 +765,11 @@ int main(int argc, char** argv) {
     std::string screenshot_comp;
     std::string screenshot_guitar;
     std::string screenshot_sing;
+    std::string screenshot_dropdown;
+    std::string screenshot_chord;
+    std::string open_select_id;
+    bool poly_assign_flag = false;
+    int bench_frames = 0;
     bool auto_pull = false;
     bool auto_align = false;
     bool auto_harmony = false;
@@ -837,6 +842,13 @@ int main(int argc, char** argv) {
         else if (arg == "--screenshot-comp" && i + 1 < argc) screenshot_comp = argv[++i];
         else if (arg == "--screenshot-guitar" && i + 1 < argc) screenshot_guitar = argv[++i];
         else if (arg == "--screenshot-sing" && i + 1 < argc) screenshot_sing = argv[++i];
+        else if (arg == "--screenshot-dropdown" && i + 1 < argc) screenshot_dropdown = argv[++i];
+        else if (arg == "--screenshot-chord" && i + 1 < argc) screenshot_chord = argv[++i];
+        else if (arg == "--open-select" && i + 1 < argc) open_select_id = argv[++i];
+        else if (arg == "--poly-assign") poly_assign_flag = true;
+        else if (arg == "--bench-frames" && i + 1 < argc) {
+            try { bench_frames = std::clamp(std::stoi(argv[++i]), 1, 500); } catch (...) {}
+        }
         else if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: nova-align-app [wav1.wav wav2.wav ...] [--backing bed.wav] [--guide chart.json] "
                          "[--sing-guide] [--pull-bitwig] [--align] [--add-harmony] [--auto-comp] [--comp-auto layer] "
@@ -931,7 +943,8 @@ int main(int argc, char** argv) {
 
     bool screenshot_mode = (!screenshot_align.empty() || !screenshot_pitch.empty() ||
                             !screenshot_comp.empty() || !screenshot_guitar.empty() ||
-                            !screenshot_sing.empty());
+                            !screenshot_sing.empty() || !screenshot_dropdown.empty() ||
+                            !screenshot_chord.empty() || bench_frames > 0);
     if (!SDL_Init(SDL_INIT_VIDEO | (screenshot_mode ? 0 : SDL_INIT_AUDIO))) {
         std::cerr << "SDL_Init failed: " << SDL_GetError() << "\n";
         return 1;
@@ -957,8 +970,10 @@ int main(int argc, char** argv) {
                       sizeof(audio.shared_sync()->session_path), "%s", session.session_file.c_str());
     }
 
-    // Pull any existing VocalGuide pushed into CLAP SHM before GUI opened!
-    audio.sync_state_with_clap_shm(session, sess_mutex, false);
+    // Pull any existing VocalGuide pushed into CLAP SHM before GUI opened (unless CLI explicit fixtures in screenshot mode)
+    if (!screenshot_mode || (guide_file.empty() && key_override.empty())) {
+        audio.sync_state_with_clap_shm(session, sess_mutex, false);
+    }
     if (!session.bw_project_dir.empty() || !session.project_dir.empty()) {
         std::lock_guard<std::mutex> lk(sess_mutex);
         migrate_vault_takes_to_project(session);
@@ -1004,10 +1019,12 @@ int main(int argc, char** argv) {
         session.sel_end_sample = s1;
     }
 
-    // Automated Visual QA screenshot capture mode
+    // Automated Visual QA screenshot capture & UI frame-time benchmark mode
     if (screenshot_mode) {
+        if (poly_assign_flag) ui.set_poly_assign_mode(true);
         if (!screenshot_sing.empty()) {
             session.view_mode = ViewMode::SingGuide;
+            ui.set_open_select("");
             ui.render_frame();
             ui.render_frame();
             ui.save_screenshot_png(screenshot_sing);
@@ -1015,9 +1032,19 @@ int main(int argc, char** argv) {
         if (!screenshot_align.empty()) {
             session.view_mode = ViewMode::AlignLanes;
             if (session.takes.size() > 1) session.selected_take_idx = 1;
+            ui.set_open_select("");
             ui.render_frame();
             ui.render_frame();
             ui.save_screenshot_png(screenshot_align);
+        }
+        if (!screenshot_dropdown.empty()) {
+            session.view_mode = ViewMode::AlignLanes;
+            if (session.takes.size() > 1) session.selected_take_idx = 1;
+            ui.set_open_select(open_select_id.empty() ? "sel_scale" : open_select_id);
+            ui.render_frame();
+            ui.render_frame();
+            ui.save_screenshot_png(screenshot_dropdown);
+            ui.set_open_select("");
         }
         if (!screenshot_pitch.empty()) {
             session.view_mode = ViewMode::PitchBlobs;
@@ -1032,6 +1059,7 @@ int main(int argc, char** argv) {
                     tk.blobs[bi].selected = true;
                 }
             }
+            ui.set_open_select("");
             ui.render_frame();
             ui.render_frame();
             ui.save_screenshot_png(screenshot_pitch);
@@ -1059,18 +1087,67 @@ int main(int argc, char** argv) {
                     ui.set_view_range_sec(t0, t0 + 12.0);
                 }
             }
+            ui.set_open_select("");
             ui.render_frame();
             ui.render_frame();
             ui.save_screenshot_png(screenshot_guitar);
+        }
+        if (!screenshot_chord.empty()) {
+            session.view_mode = ViewMode::PitchBlobs;
+            int pick = -1;
+            for (int i = 0; i < static_cast<int>(session.takes.size()); ++i) {
+                if (session.takes[i].track_mode == TrackMode::GuitarPoly) { pick = i; break; }
+            }
+            if (pick >= 0) {
+                session.selected_take_idx = pick;
+                const auto& gtk = session.takes[pick];
+                int best_ci = 0;
+                for (int ci = 0; ci < static_cast<int>(gtk.chords.size()); ++ci) {
+                    if (gtk.chords[ci].notes.size() >= 3) { best_ci = ci; break; }
+                }
+                if (!gtk.chords.empty()) {
+                    const auto& cb = gtk.chords[best_ci];
+                    ui.select_chord_note(best_ci, -1); // Whole-chord bar with Chord Voicing Select!
+                    double c_sec = static_cast<double>(cb.start_frame) * HOP_SAMPLES / SAMPLE_RATE;
+                    double t0 = std::max(0.0, c_sec - 1.5);
+                    ui.set_view_range_sec(t0, t0 + 12.0);
+                }
+            }
+            ui.set_poly_assign_mode(true);
+            ui.set_open_select("sel_chord_quality");
+            ui.render_frame();
+            ui.render_frame();
+            ui.save_screenshot_png(screenshot_chord);
+            ui.set_open_select("");
         }
         if (!screenshot_comp.empty()) {
             if (session.comp_slices.empty() && !session.takes.empty()) {
                 auto_pick_swipe_comp(session, 4.0);
             }
             session.view_mode = ViewMode::SwipeComp;
+            ui.set_open_select("");
             ui.render_frame();
             ui.render_frame();
             ui.save_screenshot_png(screenshot_comp);
+        }
+        if (bench_frames > 0) {
+            session.view_mode = ViewMode::PitchBlobs;
+            std::vector<double> times;
+            times.reserve(static_cast<size_t>(bench_frames));
+            for (int fi = 0; fi < bench_frames; ++fi) {
+                ui.render_frame();
+                times.push_back(ui.last_render_cpu_ms());
+            }
+            std::sort(times.begin(), times.end());
+            double sum = 0.0;
+            for (double v : times) sum += v;
+            double mean = sum / static_cast<double>(times.size());
+            double p95 = times[std::min(times.size() - 1, static_cast<size_t>(times.size() * 95 / 100))];
+            std::cout << std::fixed << std::setprecision(3)
+                      << "UI_FRAME_BENCH frames=" << bench_frames
+                      << " mean_cpu_ms=" << mean
+                      << " p95_cpu_ms=" << p95
+                      << " min_cpu_ms=" << times.front() << "\n";
         }
         audio.shutdown();
         ui.shutdown();
@@ -1083,7 +1160,19 @@ int main(int argc, char** argv) {
 
     uint64_t loop_tick = 0;
     while (!ui.should_quit()) {
+        // Smart idle throttling: full 60/120fps when animating, playing, recording, or SingGuide active;
+        // near-zero CPU/GPU sleep (~25Hz wait with instant event wake) when idle!
+        bool high_fps = ui.has_active_animations() || audio.is_playing() ||
+                        audio.capture_armed() || audio.is_recording_take() ||
+                        audio.is_counting_in() || audio.is_replaying_take() ||
+                        audio.clap_linked();
         SDL_Event ev;
+        if (!high_fps) {
+            if (SDL_WaitEventTimeout(&ev, 40)) {
+                if (ev.type == SDL_EVENT_TEXT_INPUT) ui.handle_text_input(ev.text.text);
+                else ui.process_event(ev);
+            }
+        }
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_EVENT_TEXT_INPUT) {
                 ui.handle_text_input(ev.text.text);

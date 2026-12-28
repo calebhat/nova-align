@@ -1,4 +1,4 @@
-/// Melodyne-style F0 pitch smoother, vibrato/drift decomposer, and note blob segmenter.
+/// Note-blob F0 pitch smoother, vibrato/drift decomposer, and note blob segmenter.
 namespace nova_align_brain
 
 priv fn sort5(mut a: [f32; 5], count: u64) -> f32 {
@@ -79,7 +79,7 @@ pub fn smooth_pitch_contour_impl(
     n
 }
 
-/// Segment smoothed F0 contour into Melodyne-style note blobs.
+/// Segment smoothed F0 contour into interactive pitch note blobs.
 /// Writes `count` records of `BLOB_STRIDE = 8` floats into `out_blobs`:
 ///   [0] start_frame (f32)
 ///   [1] end_frame   (f32, exclusive)

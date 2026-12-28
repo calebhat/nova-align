@@ -500,7 +500,7 @@ static const clap_plugin_descriptor_t g_desc = {
     "",
     "",
     "0.1.0",
-    "Multi-take consonant-protected vocal alignment, Melodyne pitch/vibrato editor & harmony workbench bridge",
+    "Multi-take consonant-protected vocal alignment, interactive pitch/vibrato editor & harmony workbench bridge",
     g_features
 };
 

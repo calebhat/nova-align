@@ -826,7 +826,7 @@ void analyze_take(Take& take, int32_t root_pc, int32_t scale_kind) {
     );
     take.edited_midi = take.smooth_midi;
 
-    // Call Blood Melodyne-style pitch blob segmenter!
+    // Call Blood interactive pitch blob segmenter!
     std::vector<float> raw_blobs(4096 * 8, 0.0f);
     uint64_t n_blobs = nova_align_segment_blobs(
         take.smooth_midi.data(), take.smooth_midi.size(),

@@ -2,7 +2,7 @@
 
 **Native Linux Multi-Take Vocal Alignment, Pitch/Vibrato/Harmony Editor, Swipe-Comping & Polyphonic Guitar Workbench — built with Blood + C++20, SDL3/OpenGL, and a CLAP 1.2 Bitwig Bridge.**
 
-NOVA Align brings VocAlign-style multi-take transient locking, Melodyne-style pitch/vibrato/harmony editing, Swipe-Comping, and polyphonic chord stretching natively to Linux and Bitwig Studio 6 (where neither Melodyne, VocAlign, nor ARA2 exist natively).
+NOVA Align brings consonant-protected multi-take transient alignment, interactive note-blob pitch/vibrato/harmony editing, swipe-comping, and polyphonic chord stretching natively to Linux and Bitwig Studio 6.
 
 ---
 
@@ -11,7 +11,7 @@ NOVA Align brings VocAlign-style multi-take transient locking, Melodyne-style pi
 ### View 1 — Multi-Take Consonant-Protected Alignment Lanes, Loop Bracket & Backing Bed
 ![Align Lanes](docs/screenshots/align-lanes.png)
 
-### View 2 — Melodyne-Style Pitch Blobs, Multi-Select Batch Editing & Harmony Ghost Curves
+### View 2 — Interactive Pitch Blobs, Multi-Select Batch Editing & Harmony Ghost Curves
 ![Pitch and Harmony](docs/screenshots/pitch-harmony.png)
 
 ### View 2 (Guitar Poly Mode) — Polyphonic Chord Detection & Transposition Ribbons
@@ -31,7 +31,7 @@ NOVA Align brings VocAlign-style multi-take transient locking, Melodyne-style pi
 - **Breath Level Tamer (`-24..0 dB`)** & **Match Guide Tail Gate**: Automatically tucks loud breaths and fades lingering backing tails >55 ms past the Guide cutoff.
 - **Manual Warp Pins**: Double-click any non-guide lane to add custom manual pins, click-drag to hand-nudge word endings, right-click to delete, or click `RESET ALIGN`.
 
-### Melodyne-Style Pitch, Vibrato & Harmony Creation
+### Interactive Pitch, Vibrato & Harmony Creation
 - **High-Precision YIN Pitch Tracking & Note Blob Segmentation**: Scale-highlighted piano roll with interactive rounded pitch blobs, `X` Blade Split, `J` Merge, and **Marquee Box Multi-Select** (`Shift`-click, `Ctrl+A`, batch `SNAP / FLAT VIB / -2dB / +2dB / RESET`).
 - **Live Pitch Audition While Dragging**: Dragging a blob plays a real-time 240 ms audition at the live target pitch.
 - **Independent 5-Axis Vocal Shaping**: Pitch Scale Snap, Pitch Drift Smoothing, Pitch Glide/Scoop, Vibrato Scaling (`0–200%`), and **Organic Vibrato Bloom Injection** (depth, rate, onset delay).

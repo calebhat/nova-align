@@ -87,7 +87,7 @@ install: app clap
 		'Version=1.0' \
 		'Name=NOVA Align' \
 		'GenericName=Vocal Alignment & Pitch Workbench' \
-		'Comment=Multi-take consonant-protected vocal alignment, Melodyne pitch/vibrato editor & harmony workbench' \
+		'Comment=Multi-take consonant-protected vocal alignment, interactive pitch/vibrato editor & harmony workbench' \
 		'Exec=$(HOME)/.local/bin/nova-align-app %F' \
 		'TryExec=$(HOME)/.local/bin/nova-align-app' \
 		'Icon=audio-x-generic' \

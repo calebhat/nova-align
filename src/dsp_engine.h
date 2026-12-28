@@ -17,7 +17,7 @@ bool load_backing_track(Session& session, const std::string& path, std::string* 
 bool export_take_to_midi(const Session& session, int take_idx, const std::string& out_mid_path, std::string* err = nullptr);
 
 // Feature extraction, YIN F0 tracking, 12-bin chroma, Blood 3-zone / pick-transient
-// classification, Melodyne pitch blobs, & Polyphonic chord segmentation
+// classification, interactive pitch blobs, & Polyphonic chord segmentation
 void analyze_take(Take& take, int32_t root_pc = 0, int32_t scale_kind = SCALE_MINOR);
 
 // Auto-infer VocalMono / GuitarPoly / BassMono from take/track name

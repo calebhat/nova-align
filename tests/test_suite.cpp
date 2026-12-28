@@ -1,12 +1,21 @@
 // Independent Ruthless Audio, DSP, MIDI, Persistence & CLAP 1.2 QA Suite for NOVA Align
 // Owned by @qa-verifier. Read-only against real audio samples on disk.
 
+#include "audio_preview.h"
+#include "bitwig_client.h"
 #include "dsp_engine.h"
+#include "nova_align_brain.h"
+#include "onnx_neural.h"
+#include "poly_nmf_engine.h"
+#include "realtime_pitch.h"
 #include "shared_sync.h"
+#include "vocal_dsp_upgrades.h"
 
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -18,6 +27,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -643,9 +653,9 @@ void check_assert(bool cond, const std::string& label, const std::string& detail
 
 int main() {
     std::filesystem::create_directories("/tmp/nova-align-qa");
-    const char* env_emerge = std::getenv("NOVA_ALIGN_SAMPLE_DIR");
+    const char* env_sample = std::getenv("NOVA_ALIGN_SAMPLE_DIR");
     const char* env_vox = std::getenv("NOVA_ALIGN_VOX_DIR");
-    const std::string emerge_dir = env_emerge ? (std::string(env_emerge) + "/") : "";
+    const std::string sample_dir = env_sample ? (std::string(env_sample) + "/") : "";
     const std::string vox_dir = env_vox ? (std::string(env_vox) + "/") : "";
 
     std::cout << "=================================================================\n";
@@ -653,21 +663,21 @@ int main() {
     std::cout << "=================================================================\n";
 
     // =========================================================================
-    // GATE 1: FULL-LENGTH EMERGE 5 VOCAL TRACKS (Verse + Build + Drop ~60s!)
+    // GATE 1: FULL-LENGTH 5-TRACK VOCAL SAMPLE (Verse + Build + Drop ~60s!)
     // =========================================================================
-    std::cout << "\n[GATE 1] Real Emerge 5 Vocal Tracks (Full ~60s Verse+Build+Drop)\n";
+    std::cout << "\n[GATE 1] Real 5-Track Vocal Sample (Full ~60s Verse+Build+Drop)\n";
     {
         Session sess;
-        sess.title = "Emerge Full Vocals QA";
+        sess.title = "Multi-Track Full Vocals QA";
         sess.bpm = 134.0;
         parse_key_string("F#m", sess.key_root_pc, sess.scale_kind);
 
         std::vector<std::string> files = {
-            emerge_dir + "Vox - Center Lead-13.wav",
-            emerge_dir + "Vox - Double L-4.wav",
-            emerge_dir + "Vox - Double R-3.wav",
-            emerge_dir + "Vox - Falsetto L-4.wav",
-            emerge_dir + "Vox - Falsetto R-4.wav",
+            sample_dir + "Vox - Center Lead-13.wav",
+            sample_dir + "Vox - Double L-4.wav",
+            sample_dir + "Vox - Double R-3.wav",
+            sample_dir + "Vox - Falsetto L-4.wav",
+            sample_dir + "Vox - Falsetto R-4.wav",
         };
         for (size_t i = 0; i < files.size(); ++i) {
             if (!std::filesystem::exists(files[i])) continue;
@@ -736,12 +746,12 @@ int main() {
                     check_assert(post_rms < -42.0f, "No frozen-tail smear past short clip end on " + tk.name, ps.str());
                 }
             }
-            save_wav_24bit_48k("/tmp/nova-align-qa/emerge_" + tk.name + ".wav", tk.rendered_audio);
+            save_wav_24bit_48k("/tmp/nova-align-qa/sample_" + tk.name + ".wav", tk.rendered_audio);
         }
 
-        // Test MIDI export on full real Emerge vocal lead (when NOVA_ALIGN_SAMPLE_DIR is set)
+        // Test MIDI export on full real vocal lead (when NOVA_ALIGN_SAMPLE_DIR is set)
         if (!sess.takes.empty()) {
-            std::string mid_path = "/tmp/nova-align-qa/emerge_lead.mid";
+            std::string mid_path = "/tmp/nova-align-qa/sample_lead.mid";
             std::string merr;
             bool mok = export_take_to_midi(sess, 0, mid_path, &merr);
             auto mv = parse_and_validate_midi(mid_path, sess.key_root_pc, sess.scale_kind);
@@ -1086,15 +1096,15 @@ int main() {
     }
 
     // =========================================================================
-    // GATE 5: REAL EMERGE GUITAR POLY, BASS MONO, PUNK SHOUTS, TALKING & PHASE LOCK
+    // GATE 5: REAL SAMPLE GUITAR POLY, BASS MONO, PUNK SHOUTS, TALKING & PHASE LOCK
     // =========================================================================
-    std::cout << "\n[GATE 5] Real Emerge Guitar Poly, Bass Mono, vox_samples & Sub-Sample Phase Lock\n";
+    std::cout << "\n[GATE 5] Real Sample Guitar Poly, Bass Mono, vox_samples & Sub-Sample Phase Lock\n";
     {
-        // 5a. Emerge Guitar Poly + MIDI Export
+        // 5a. Sample Guitar Poly + MIDI Export
         Session gsess;
         gsess.bpm = 134.0;
         parse_key_string("F#m", gsess.key_root_pc, gsess.scale_kind);
-        std::vector<std::string> gfiles = {emerge_dir + "Live Guitar-7.wav", emerge_dir + "Live Guitar-8.wav"};
+        std::vector<std::string> gfiles = {sample_dir + "Live Guitar-7.wav", sample_dir + "Live Guitar-8.wav"};
         for (size_t i = 0; i < gfiles.size(); ++i) {
             if (!std::filesystem::exists(gfiles[i])) continue;
             Take tk;
@@ -1117,11 +1127,11 @@ int main() {
             check_assert(gsess.takes[0].track_mode == TrackMode::GuitarPoly &&
                          !gsess.takes[0].chords.empty() &&
                          !hyg.has_nan_inf && hyg.peak < 0.99f && hyg.hard_clicks == 0,
-                         "Real Emerge Guitar Poly chords + stretch",
+                         "Real Sample Guitar Poly chords + stretch",
                          "chords=" + std::to_string(gsess.takes[0].chords.size()) +
                          " peak=" + std::to_string(hyg.peak));
 
-            std::string gmid = "/tmp/nova-align-qa/emerge_guitar.mid";
+            std::string gmid = "/tmp/nova-align-qa/sample_guitar.mid";
             bool gmok = export_take_to_midi(gsess, 0, gmid);
             auto gmv = parse_and_validate_midi(gmid, gsess.key_root_pc, gsess.scale_kind);
             std::ostringstream gms;
@@ -1131,11 +1141,11 @@ int main() {
                          "Guitar Poly Chords MIDI export", gms.str());
         }
 
-        // 5b. Emerge Bass Mono
+        // 5b. Sample Bass Mono
         Session bsess;
         bsess.bpm = 134.0;
         parse_key_string("F#m", bsess.key_root_pc, bsess.scale_kind);
-        std::vector<std::string> bfiles = {emerge_dir + "Live Bass-5.wav", emerge_dir + "Live Bass-6.wav"};
+        std::vector<std::string> bfiles = {sample_dir + "Live Bass-5.wav", sample_dir + "Live Bass-6.wav"};
         for (size_t i = 0; i < bfiles.size(); ++i) {
             if (!std::filesystem::exists(bfiles[i])) continue;
             Take tk;
@@ -1158,7 +1168,7 @@ int main() {
             for (const auto& bl : bsess.takes[0].blobs) if (bl.orig_midi < 52.0f) low_blobs++;
             check_assert(bsess.takes[0].track_mode == TrackMode::BassMono &&
                          low_blobs > 0 && !hyg.has_nan_inf && hyg.peak < 0.99f && hyg.hard_clicks == 0,
-                         "Real Emerge Bass Mono low-F0 + align",
+                         "Real Sample Bass Mono low-F0 + align",
                          "low_blobs=" + std::to_string(low_blobs) + " peak=" + std::to_string(hyg.peak));
         }
 
@@ -1405,7 +1415,7 @@ int main() {
                     qa_clap_audio_buffer_t ibuf{in_ptrs, nullptr, 2, 0, 0};
                     qa_clap_audio_buffer_t obuf{out_ptrs, nullptr, 2, 0, 0};
                     qa_clap_event_transport_t tr{};
-                    tr.flags = (1u << 0) | (1u << 1) | (1u << 5); // TEMPO | BEATS | PLAYING
+                    tr.flags = (1u << 0) | (1u << 1) | (1u << 4); // TEMPO | BEATS | PLAYING (CLAP 1.2)
                     tr.tempo = 134.0;
                     tr.song_pos_beats = static_cast<int64_t>(16.5 * static_cast<double>(1LL << 31));
                     qa_clap_process_t proc{0, NF, &tr, &ibuf, &obuf, 1, 1, nullptr, nullptr};
@@ -1643,9 +1653,9 @@ int main() {
                          "Polyphonic MIDI export emits edited Eb4 & skips muted G4");
         }
 
-        // 8D: Real Emerge Guitar take per-note extraction & tune-all hygiene
-        std::string gpath = emerge_dir + "Live Guitar-7.wav";
-        if (!emerge_dir.empty() && std::filesystem::exists(gpath)) {
+        // 8D: Real Sample Guitar take per-note extraction & tune-all hygiene
+        std::string gpath = sample_dir + "Live Guitar-7.wav";
+        if (!sample_dir.empty() && std::filesystem::exists(gpath)) {
             Take gtk;
             gtk.id = 802;
             gtk.name = "Live Guitar-7";
@@ -1663,7 +1673,7 @@ int main() {
             render_take(gtk, nullptr, 6, SCALE_MINOR);
             auto ghyg = inspect_signal_hygiene(gtk.rendered_audio);
             check_assert(total_notes >= 10 && !ghyg.has_nan_inf && ghyg.peak < 0.99f && ghyg.hard_clicks == 0,
-                         "Real Emerge Guitar individual chord-note extraction & tune-all render",
+                         "Real Sample Guitar individual chord-note extraction & tune-all render",
                          "chords=" + std::to_string(gtk.chords.size()) + " notes=" + std::to_string(total_notes));
         }
     }
@@ -1870,6 +1880,1131 @@ int main() {
             check_assert(err_before > 90.0 && err_after <= 25.0,
                          "8-ch Mel-Flux + Formant-Tilt DTW locks constant-RMS legato vowel transition (<25ms)",
                          fs.str());
+        }
+    }
+
+    // =========================================================================
+    // GATE 10: SINGGUIDE V3, CLAP V2, MPM, MIC COACH, GUIDE SYNTH & AUDIT OVERLAYS
+    // =========================================================================
+    std::cout << "\n[GATE 10] SingGuide v3: MPM, AKG P120 Coach, Guide Synth, Snap/Auto-Comp, NAV3 & CLAP v2 IPC\n";
+    {
+        // 10A: Lock-free FFT-MPM Realtime Pitch Tracker + Traffic-Light Headroom
+        {
+            RealtimePitchTracker rt(48000.0);
+            std::vector<float> tone(4800, 0.0f);
+            for (size_t i = 0; i < tone.size(); ++i) {
+                tone[i] = 0.25f * std::sin(2.0f * PI_F * 293.6648f * static_cast<float>(i) / 48000.0f); // D4 = 62.0
+            }
+            rt.push_samples(tone.data(), static_cast<int>(tone.size()), 0.0, (128.0 / 60.0) / 48000.0);
+            PitchSample ps = rt.latest_pitch();
+            HeadroomSnapshot hr = rt.headroom();
+            PitchSample trail[64];
+            size_t tr_n = rt.read_trail(trail, 64);
+            std::ostringstream os;
+            os << std::fixed << std::setprecision(2) << "midi=" << ps.midi << " trail=" << tr_n;
+            check_assert(std::fabs(ps.midi - 62.0f) < 0.08f && ps.confidence > 0.85f &&
+                         hr.state == HeadroomState::Optimal && tr_n >= 20,
+                         "RealtimePitchTracker FFT-MPM tracks D4 within 8c & Optimal headroom", os.str());
+        }
+
+        // 10B: 8-Metric AKG P120 / UMC404HD Post-Take Mic Diagnostics
+        {
+            std::vector<float> clipped(48000, 0.0f);
+            for (size_t i = 0; i < clipped.size(); ++i) {
+                clipped[i] = std::clamp(1.35f * std::sin(2.0f * PI_F * 180.0f * static_cast<float>(i) / 48000.0f), -1.0f, 1.0f);
+            }
+            MicDiag diag = analyze_mic_diagnostics(clipped, nullptr, "conversational", 128.0, 0.0, 0, 0.0f);
+            check_assert(diag.clip_samples >= 3 && diag.peak_dbfs > -0.2f && !diag.warnings.empty(),
+                         "AKG P120 MicDiag catches hard clipping & emits pad/gain warning",
+                         "clips=" + std::to_string(diag.clip_samples) + " warnings=" + std::to_string(diag.warnings.size()));
+        }
+
+        // 10C: 3-Formant Guide Synth, Scoring, Snap-to-Guide, Ceiling-Safe Harmony, Guide-Aware Auto-Comp,
+        //      PhraseAuditOverlay, Sparse v3 zlib State & Chorus Mix Map Defaults
+        {
+            Session s;
+            s.session_uuid = generate_session_uuid();
+            s.bpm = 120.0;
+            s.key_root_pc = 0;
+            s.scale_kind = SCALE_MAJOR;
+            s.view_mode = ViewMode::SingGuide;
+
+            VocalVariation var;
+            var.id = "var_a";
+            var.name = "Anthemic Chorus";
+            VocalLayer lead;
+            lead.id = "lead";
+            lead.role = "lead";
+            lead.name = "Main Lead";
+            VocalPhrase ph;
+            ph.id = "p1";
+            ph.section = "chorus";
+            ph.bar = 1;
+            ph.bars = 2;
+            ph.lyric_display = "Stay right";
+            ph.syllables.push_back({"Stay", 0, 0, 0.5, 60.0f, 1.5, 64.0f, 1, "EY", "diphthong_open", "ST", "", false, false, true, 0.0f, "hold EH core 90%"});
+            ph.syllables.push_back({"right", 1, 0, 2.5, 35.0f, 1.5, 65.0f, 1, "AH", "open", "R", "T", false, false, false, 0.5f, ""});
+            lead.phrases.push_back(ph);
+            var.layers.push_back(lead);
+            s.vocal_guide.variations.push_back(var);
+            s.vocal_guide.active_variation_id = "var_a";
+            s.vocal_guide.active_layer_id = "lead";
+
+            // 3-formant Guide Synth produces clean non-zero stereo output in SingGuide (unmuted locally!)
+            std::mutex mtx;
+            AudioPreviewEngine ape;
+            ape.init(false);
+            ape.attach_session(&s, &mtx);
+            ape.seek_sample(14000); // inside beat 0.5..2.0
+            ape.play();
+            std::vector<float> blk(1024 * 2, 0.0f);
+            ape.render_stereo_block(blk.data(), 1024);
+            float gpk = 0.0f;
+            bool finite = true;
+            for (float v : blk) {
+                if (!std::isfinite(v)) finite = false;
+                gpk = std::max(gpk, std::fabs(v));
+            }
+            bool out_ring_off = (!ape.shared_sync() || ape.shared_sync()->app_streaming_to_clap.load() == 0u);
+            ape.shutdown();
+            check_assert(finite && gpk > 0.01f && out_ring_off,
+                         "3-Formant Guide Synth renders unmuted local stereo & keeps CLAP out_ring OFF in SingGuide");
+
+            // Slightly flat vocal take (E4 - 40c, F4 - 30c) -> Snap to Vocal Guide -> 100% hit!
+            Take tk;
+            tk.id = s.next_take_id++;
+            tk.name = "Lead Take 1";
+            tk.variation_id = "var_a";
+            tk.layer_id = "lead";
+            tk.is_guide = true;
+            tk.raw_audio.assign(SAMPLE_RATE * 3, 0.0f);
+            add_synth_vowel(tk.raw_audio, 0.25, 0.75, 440.0 * std::pow(2.0, (63.6 - 69.0) / 12.0), 0.45f);
+            add_synth_vowel(tk.raw_audio, 1.25, 0.75, 440.0 * std::pow(2.0, (64.7 - 69.0) / 12.0), 0.45f);
+            analyze_take(tk, s.key_root_pc, s.scale_kind);
+            tk.guide_score = score_take_against_guide(s, tk);
+            s.takes.push_back(std::move(tk));
+
+            bool snapped = snap_to_vocal_guide(s, 0, 100.0f, 50.0f, 85.0f);
+            check_assert(snapped && s.takes[0].guide_score.scored_syllables == 2 && s.takes[0].guide_score.pitch_pct >= 99.0f,
+                         "1-Click Snap to Vocal Guide locks flat syllables to exact melody (100%)");
+
+            // Ceiling-safe Harmony Clone: lead hits E4/F4 (>= D4), requesting +3rd auto-routes to -3rd!
+            int hi = duplicate_take_as_ceiling_safe_harmony(s, 0, HARM_THIRD_UP, -0.45f);
+            check_assert(hi == 1 && s.takes[1].harmony_mode == HARM_THIRD_DOWN,
+                         "Ceiling-Safe Harmony Clone auto-routes +3rd -> -3rd below when lead >= D4");
+
+            // Phrase-boundary Guide-Aware Auto-Comp
+            auto_comp_layer_guide_aware(s, "lead");
+            check_assert(!s.comp_by_layer.empty() && s.comp_by_layer[0].layer_id == "lead" &&
+                         !s.comp_by_layer[0].rendered_audio.empty(),
+                         "Guide-Aware Auto-Comp builds per-layer phrase comp_by_layer audio");
+
+            // PhraseAuditOverlay + Sparse v3 JSON + Zlib compression round-trip
+            bool aok = apply_audit_overlays_json(
+                s,
+                "{\"overlays\":[{\"start_beat\":0.5,\"end_beat\":2.0,\"verdict\":\"REDO_PUNCH_IN\","
+                "\"diction_score\":64,\"vowel_score\":81,\"short_cue\":\"Crisp ST attack\","
+                "\"fx_rack_hint\":\"NOVA Synth FX\",\"mic_flag\":\"PLOSIVE\"}]}",
+                s.takes[0].id);
+            std::string sparse_j = serialize_session_v3_json(s, true);
+            std::vector<uint8_t> comp_z;
+            std::string decomp_z;
+            bool zok = compress_zlib(sparse_j, comp_z) && comp_z.size() < 8192 &&
+                       decompress_zlib(comp_z.data(), comp_z.size(), sparse_j.size(), decomp_z) &&
+                       decomp_z == sparse_j;
+            Session s_rt;
+            bool rt_ok = deserialize_session_json_str(s_rt, decomp_z, true) &&
+                         s_rt.session_uuid == s.session_uuid &&
+                         s_rt.vocal_guide.variations.size() == 1 &&
+                         s_rt.vocal_guide.active_redo_overlays.size() == 1 &&
+                         s_rt.takes.size() == 2 &&
+                         s_rt.takes[0].phrase_audits.size() == 1 &&
+                         s_rt.takes[0].phrase_audits[0].verdict == "REDO_PUNCH_IN";
+            check_assert(aok && zok && rt_ok,
+                         "v3 sparse JSON + zlib + PhraseAuditOverlay round-trip (<8 KB)",
+                         "zlib=" + std::to_string(comp_z.size()) + "B");
+
+            // Chorus Mix Map defaults
+            auto mm_lead = default_mix_map_for_layer("lead");
+            auto mm_dbl = default_mix_map_for_layer("double_l");
+            auto mm_harm = default_mix_map_for_layer("harm_hi3");
+            auto mm_ooh = default_mix_map_for_layer("oohs");
+            check_assert(std::fabs(mm_lead.pan) < 0.01f && std::fabs(mm_lead.gain_db) < 0.1f &&
+                         std::fabs(mm_dbl.pan + 0.85f) < 0.01f && std::fabs(mm_dbl.gain_db + 8.0f) < 0.1f &&
+                         std::fabs(mm_harm.pan - 0.45f) < 0.01f && std::fabs(mm_harm.gain_db + 8.0f) < 0.1f &&
+                         std::fabs(mm_ooh.pan + 0.90f) < 0.01f && std::fabs(mm_ooh.gain_db + 13.0f) < 0.1f,
+                         "Chorus Mix Map pan/gain defaults verified (Lead/Doubles/Harmonies/Oohs)");
+        }
+
+        // 10D: CLAP v2 Pre-FX Input Ring, SingGuide/Recording Dry-Only Guard, AF_UNIX IPC, NAV3 & Dormant Clone Guard
+        {
+            auto send_unix_qa = [](const std::string& path, const std::string& msg) -> std::string {
+                int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+                if (fd < 0) return "";
+                sockaddr_un addr{};
+                addr.sun_family = AF_UNIX;
+                std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path.c_str());
+                if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+                    close(fd);
+                    return "";
+                }
+                std::string line = msg + "\n";
+                ssize_t w = send(fd, line.data(), line.size(), 0);
+                (void)w;
+                std::string resp;
+                char buf[4096];
+                while (true) {
+                    ssize_t r = recv(fd, buf, sizeof(buf), 0);
+                    if (r <= 0) break;
+                    resp.append(buf, static_cast<size_t>(r));
+                    if (resp.find('\n') != std::string::npos) break;
+                }
+                close(fd);
+                return resp;
+            };
+
+            std::string clap_path = "build/NOVAAlign.clap";
+            void* handle = dlopen(clap_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+            if (handle) {
+                auto* entry = reinterpret_cast<const qa_clap_plugin_entry_t*>(dlsym(handle, "clap_entry"));
+                if (entry && entry->init(clap_path.c_str())) {
+                    auto* fac = static_cast<const qa_clap_factory_t*>(entry->get_factory("clap.plugin-factory"));
+                    qa_clap_host_t host{};
+                    host.clap_version = {1, 2, 0};
+                    host.name = "QA Host v2";
+                    const auto* pl1 = fac ? fac->create_plugin(fac, &host, "io.github.calebhat.nova-align") : nullptr;
+                    bool ok1 = pl1 && pl1->init(pl1) && pl1->activate(pl1, 48000.0, 64, 256);
+
+                    int sfd = shm_open(ALIGN_SHM_NAME, O_RDWR, 0666);
+                    AlignSharedSync* shm = nullptr;
+                    if (sfd >= 0) {
+                        void* m = mmap(nullptr, sizeof(AlignSharedSync), PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+                        if (m != MAP_FAILED) shm = static_cast<AlignSharedSync*>(m);
+                    }
+                    std::string sock1 = shm ? std::string(shm->ipc_sock_path) : "";
+                    bool ipc_ok = false;
+                    if (ok1 && shm && !sock1.empty()) {
+                        auto r_set = send_unix_qa(sock1,
+                            "{\"cmd\":\"guide.set\",\"vocal_guide\":{\"active_variation_id\":\"v1\",\"active_layer_id\":\"lead\","
+                            "\"variations\":[{\"id\":\"v1\",\"name\":\"Hook\",\"layers\":[{\"id\":\"lead\","
+                            "\"phrases\":[{\"id\":\"p1\",\"lyric_display\":\"old\"}]}]}]}}");
+                        auto r_pat = send_unix_qa(sock1, "{\"cmd\":\"guide.patch_phrase\",\"phrase_id\":\"p1\",\"lyric_display\":\"new hook\"}");
+                        auto r_get = send_unix_qa(sock1, "{\"cmd\":\"guide.get\"}");
+                        auto r_aud = send_unix_qa(sock1, "{\"cmd\":\"audit.set\",\"overlays\":[{\"start_beat\":4,\"end_beat\":8,\"verdict\":\"REDO_PUNCH_IN\",\"short_cue\":\"Crisp T\"}]}");
+                        auto r_ag  = send_unix_qa(sock1, "{\"cmd\":\"audit.get\"}");
+                        ipc_ok = r_set.find("\"ok\":true") != std::string::npos &&
+                                 r_pat.find("\"patched\":true") != std::string::npos &&
+                                 r_get.find("new hook") != std::string::npos &&
+                                 r_aud.find("\"overlays_count\":1") != std::string::npos &&
+                                 r_ag.find("REDO_PUNCH_IN") != std::string::npos;
+                    }
+                    check_assert(ipc_ok, "CLAP v2 always-live AF_UNIX IPC (guide.set/patch/get + audit.set/get)");
+
+                    // Pre-FX in_ring_l tap + SingGuide forced dry passthrough
+                    bool tap_dry_ok = false;
+                    if (ok1 && shm) {
+                        std::vector<float> inL(128, 0.22f), inR(128, 0.22f), outL(128, 0.0f), outR(128, 0.0f);
+                        float* ip[2] = {inL.data(), inR.data()};
+                        float* op[2] = {outL.data(), outR.data()};
+                        qa_clap_audio_buffer_t ib{ip, nullptr, 2, 0, 0}, ob{op, nullptr, 2, 0, 0};
+                        qa_clap_event_transport_t tr{};
+                        tr.flags = (1u << 0) | (1u << 1) | (1u << 4) | (1u << 6); // TEMPO|BEATS|PLAYING|LOOP
+                        tr.tempo = 132.0;
+                        tr.song_pos_beats = static_cast<int64_t>(8.0 * static_cast<double>(1LL << 31));
+                        qa_clap_process_t proc{0, 128, &tr, &ib, &ob, 1, 1, nullptr, nullptr};
+
+                        uint32_t w = shm->ring_write.load();
+                        for (uint32_t i = 0; i < 128; ++i) {
+                            shm->ring_l[(w + i) % ALIGN_RING_FRAMES] = 0.50f;
+                            shm->ring_r[(w + i) % ALIGN_RING_FRAMES] = 0.50f;
+                        }
+                        shm->ring_write.store(w + 128);
+                        shm->app_streaming_to_clap.store(1u);
+                        shm->sing_guide_active.store(1u);
+                        uint32_t in_w0 = shm->in_ring_write.load();
+                        pl1->process(pl1, &proc);
+                        bool dry_exact = true;
+                        for (uint32_t i = 0; i < 128; ++i) {
+                            if (std::fabs(outL[i] - 0.22f) > 1e-6f) dry_exact = false;
+                        }
+                        shm->sing_guide_active.store(0u);
+                        shm->app_streaming_to_clap.store(0u);
+                        tap_dry_ok = dry_exact && (shm->in_ring_write.load() == in_w0 + 128) &&
+                                     (shm->bw_playing.load() == 1u) && (shm->bw_looping.load() == 1u);
+                    }
+                    check_assert(tap_dry_ok, "CLAP v2 pre-FX in_ring_l tap + SingGuide dry-only guard + CLAP 1.2 flags");
+
+                    // NAV3 zlib save/load + Dormant Passthrough Clone Guard on 2nd instance
+                    bool clone_guard_ok = false;
+                    if (ok1 && shm) {
+                        auto* st = static_cast<const qa_clap_state_t*>(pl1->get_extension(pl1, "clap.state"));
+                        MemStream ms;
+                        qa_clap_ostream_t os{&ms, mem_write};
+                        qa_clap_istream_t is{&ms, mem_read};
+                        bool sv = st && st->save(pl1, &os) && ms.data.size() > 20 && std::memcmp(ms.data.data(), "NAV3", 4) == 0;
+                        const auto* pl2 = fac->create_plugin(fac, &host, "io.github.calebhat.nova-align");
+                        bool ld2 = pl2 && pl2->init(pl2) && st->load(pl2, &is);
+                        std::string sock2 = make_clap_ipc_sock_path(static_cast<uint32_t>(getpid()),
+                                                                    shm->clap_instance_idx.load() + 1u);
+                        auto r2 = send_unix_qa(sock2, "{\"cmd\":\"get_info\"}");
+                        clone_guard_ok = sv && ld2 && r2.find("\"dormant\":true") != std::string::npos;
+                        if (pl2) pl2->destroy(pl2);
+                        clone_guard_ok = clone_guard_ok && !std::filesystem::exists(sock2);
+                    }
+                    check_assert(clone_guard_ok, "CLAP v2 NAV3 zlib state + Dormant Passthrough clone guard & socket cleanup");
+
+                    if (shm) munmap(shm, sizeof(AlignSharedSync));
+                    if (sfd >= 0) close(sfd);
+                    if (pl1) pl1->destroy(pl1);
+                    check_assert(!sock1.empty() && !std::filesystem::exists(sock1),
+                                 "CLAP v2 unlinks /tmp/novaalign-clap-*.sock cleanly on pl_destroy()");
+                    entry->deinit();
+                }
+                dlclose(handle);
+            }
+        }
+    }
+
+    // =========================================================================
+    // GATE 11: POLISH UPGRADES (C++ Diction/Vowel/FX Audit, Ceiling-Safe Guide Gen,
+    //          Pre-Beat Text Offsets, Star/Trash Auto-Comp, Per-Instance SHM,
+    //          Vault Auto-Migration, Practice Speed, Count-In Click & Instant Replay)
+    // =========================================================================
+    std::cout << "\n[GATE 11] Polish Upgrades: C++ Vocal Audit, Guide Gen, SHM Isolation & Vault Migration\n";
+    {
+        // 11.1 Native C++ analyze_vocal_diction_and_vowels() discrimination + <40 ms speed
+        const int N4 = SAMPLE_RATE * 4;
+        std::vector<float> clean_vox(N4, 0.0f);
+        std::vector<float> mumbled_vox(N4, 0.0f);
+        std::vector<float> nasal_vox(N4, 0.0f);
+        std::vector<float> clipped_vox(N4, 0.0f);
+
+        for (int i = 0; i < N4; ++i) {
+            float t = static_cast<float>(i) / static_cast<float>(SAMPLE_RATE);
+            float ph = std::fmod(t, 1.0f);
+            // Clean resonant vocal: crisp 2.5-4.5 kHz consonant bursts + rich harmonic vowels
+            if (ph < 0.065f) {
+                float burst = 0.24f * (std::sin(2.0f * PI_F * 2800.0f * t) +
+                                       0.85f * std::sin(2.0f * PI_F * 3700.0f * t) +
+                                       0.55f * std::sin(2.0f * PI_F * 4500.0f * t));
+                clean_vox[i] = burst;
+            } else if (ph < 0.78f) {
+                float env = 1.0f;
+                if (ph > 0.72f) env = (0.78f - ph) / 0.06f;
+                float v = 0.34f * std::sin(2.0f * PI_F * 261.63f * t)
+                        + 0.20f * std::sin(2.0f * PI_F * 523.25f * t)
+                        + 0.10f * std::sin(2.0f * PI_F * 1046.5f * t)
+                        + 0.11f * std::sin(2.0f * PI_F * 2877.9f * t);
+                clean_vox[i] = v * env;
+            }
+            // Mumbled/dark vocal: zero consonant attacks, muffled low-body only
+            if (ph >= 0.08f && ph < 0.78f) {
+                float env = 1.0f;
+                if (ph > 0.52f) env = std::max(0.05f, (0.78f - ph) / 0.26f);
+                mumbled_vox[i] = env * (0.38f * std::sin(2.0f * PI_F * 220.0f * t)
+                                      + 0.18f * std::sin(2.0f * PI_F * 440.0f * t));
+            }
+            // Nasal-pinched vocal (chest A3 = 220 Hz, MIDI 57): heavy 1.1-1.3 kHz nasal formant dominance
+            if (ph >= 0.05f && ph < 0.78f) {
+                nasal_vox[i] = 0.30f * std::sin(2.0f * PI_F * 220.0f * t)
+                             + 0.36f * std::sin(2.0f * PI_F * 1100.0f * t)
+                             + 0.26f * std::sin(2.0f * PI_F * 1320.0f * t);
+            }
+            // Clipped shout: hard-clipped peaks >= 0.999
+            if (ph >= 0.05f && ph < 0.78f) {
+                float raw = 2.4f * (std::sin(2.0f * PI_F * 293.66f * t) + 0.5f * std::sin(2.0f * PI_F * 881.0f * t));
+                clipped_vox[i] = std::clamp(raw, -1.0f, 1.0f);
+            }
+        }
+
+        auto t0_va = std::chrono::steady_clock::now();
+        VocalAuditMetrics va_clean = analyze_vocal_diction_and_vowels(clean_vox, SAMPLE_RATE, 128.0f, 0.0);
+        double va_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0_va).count();
+        VocalAuditMetrics va_mumble = analyze_vocal_diction_and_vowels(mumbled_vox, SAMPLE_RATE, 128.0f, 0.0);
+        VocalAuditMetrics va_nasal = analyze_vocal_diction_and_vowels(nasal_vox, SAMPLE_RATE, 128.0f, 0.0);
+        MicDiag md_clip = analyze_mic_diagnostics(clipped_vox, nullptr, "distorted_scream", 128.0, 0.0);
+        VocalAuditMetrics va_clip = analyze_vocal_diction_and_vowels(clipped_vox, SAMPLE_RATE, 128.0f, 0.0, &md_clip);
+
+        bool va_ok = va_clean.valid && va_ms < 40.0 &&
+                     va_clean.diction_score > va_mumble.diction_score + 15.0f &&
+                     va_mumble.diction_tag == "mumbled_consonants" &&
+                     va_nasal.vowel_tag == "nasal_pinched_vowels" &&
+                     va_clean.vowel_score > va_nasal.vowel_score &&
+                     va_clean.fx_scores[0] > va_clip.fx_scores[0] &&
+                     !va_clean.best_fx_rack.empty();
+        std::ostringstream va_det;
+        va_det << std::fixed << std::setprecision(1) << va_ms << "ms | clean(D=" << va_clean.diction_score
+               << ",V=" << va_clean.vowel_score << "," << va_clean.best_fx_rack << ") mumble(D="
+               << va_mumble.diction_score << "," << va_mumble.diction_tag << ") nasal(V="
+               << va_nasal.vowel_score << "," << va_nasal.vowel_tag << ") clipRock=" << va_clip.fx_scores[0];
+        check_assert(va_ok, "C++ analyze_vocal_diction_and_vowels() discriminates clean/mumbled/nasal/clipped (<40ms)", va_det.str());
+
+        // 11.2 build_basic_phrase_audits() populates real C++ diction/vowel/fx_rack_hint & verdicts
+        {
+            Session as;
+            as.bpm = 128.0;
+            Take tk_good, tk_bad;
+            tk_good.id = 1; tk_good.name = "Clean"; tk_good.layer_id = "lead"; tk_good.raw_audio = clean_vox;
+            tk_bad.id = 2;  tk_bad.name = "Clipped"; tk_bad.layer_id = "lead"; tk_bad.raw_audio = clipped_vox;
+            analyze_take(tk_good, 0, SCALE_MINOR);
+            analyze_take(tk_bad, 0, SCALE_MINOR);
+            tk_good.mic_diag = analyze_mic_diagnostics(tk_good.raw_audio, &tk_good, "conversational", 128.0, 0.0);
+            tk_bad.mic_diag = analyze_mic_diagnostics(tk_bad.raw_audio, &tk_bad, "conversational", 128.0, 0.0);
+            tk_bad.vocal_audit = analyze_vocal_diction_and_vowels(tk_bad.raw_audio, SAMPLE_RATE, 128.0f, 0.0, &tk_bad.mic_diag, &tk_bad);
+
+            auto ov_good = build_basic_phrase_audits(as, tk_good);
+            auto ov_bad = build_basic_phrase_audits(as, tk_bad);
+            bool pa_ok = !ov_good.empty() && !ov_bad.empty() &&
+                         ov_good[0].verdict == "KEEP" &&
+                         ov_bad[0].verdict == "REDO_PUNCH_IN" &&
+                         ov_good[0].diction_score > 70.0f &&
+                         !ov_good[0].fx_rack_hint.empty() &&
+                         ov_bad[0].mic_flag == "CLIP";
+            check_assert(pa_ok, "build_basic_phrase_audits() computes real C++ diction/vowel/FX verdicts (KEEP vs REDO_PUNCH_IN)");
+        }
+
+        // 11.3 generate_ceiling_safe_layer_in_guide() for harm_lo3, double_l, double_r, oohs & harm_hi3 auto-down
+        {
+            Session gs;
+            gs.key_root_pc = 2; // D minor
+            gs.scale_kind = SCALE_MINOR;
+            VocalVariation v;
+            v.id = "v1"; v.name = "Chorus";
+            VocalLayer lead;
+            lead.id = "lead"; lead.role = "lead"; lead.name = "Main Lead";
+            VocalPhrase p;
+            p.id = "p1"; p.bar = 1; p.bars = 2; p.lyric_display = "stay right here";
+            for (int k = 0; k < 4; ++k) {
+                VocalSyllable s;
+                s.text = "stay"; s.p_center_beat = k * 1.0; s.duration_beats = 0.85;
+                s.midi_pitch = (k % 2 == 0) ? 64.0f : 65.0f; // E4 / F4 (>= D4!)
+                s.vowel = "EY";
+                p.syllables.push_back(s);
+            }
+            lead.phrases.push_back(p);
+            v.layers.push_back(lead);
+            gs.vocal_guide.variations.push_back(v);
+            gs.vocal_guide.active_variation_id = "v1";
+            gs.vocal_guide.active_layer_id = "lead";
+
+            bool g_hlo = generate_ceiling_safe_layer_in_guide(gs, "harm_lo3");
+            bool g_dl  = generate_ceiling_safe_layer_in_guide(gs, "double_l");
+            bool g_dr  = generate_ceiling_safe_layer_in_guide(gs, "double_r");
+            bool g_ooh = generate_ceiling_safe_layer_in_guide(gs, "oohs");
+
+            const VocalLayer* l_hlo = gs.vocal_guide.find_layer("v1", "harm_lo3");
+            const VocalLayer* l_dl  = gs.vocal_guide.find_layer("v1", "double_l");
+            const VocalLayer* l_dr  = gs.vocal_guide.find_layer("v1", "double_r");
+            const VocalLayer* l_ooh = gs.vocal_guide.find_layer("v1", "oohs");
+
+            bool ceil_ok = g_hlo && g_dl && g_dr && g_ooh && l_hlo && l_dl && l_dr && l_ooh;
+            if (ceil_ok) {
+                for (const auto* lr : {l_hlo, l_ooh}) {
+                    for (const auto& ph : lr->phrases) {
+                        for (const auto& sy : ph.syllables) {
+                            if (sy.midi_pitch > 65.05f || sy.midi_pitch < 44.95f) ceil_ok = false;
+                        }
+                    }
+                }
+                ceil_ok = ceil_ok &&
+                          (std::fabs(l_dl->default_pan - (-0.85f)) < 1e-3f) &&
+                          (std::fabs(l_dr->default_pan - 0.85f) < 1e-3f) &&
+                          (std::fabs(l_hlo->default_pan - (-0.45f)) < 1e-3f) &&
+                          (std::fabs(l_ooh->default_gain_db - (-13.0f)) < 1e-3f);
+            }
+            // Also verify requesting harm_hi3 on an E4/F4 lead auto-routes safely <= F4 (65)!
+            bool g_hhi = generate_ceiling_safe_layer_in_guide(gs, "harm_hi3");
+            const VocalLayer* l_safe = gs.vocal_guide.find_layer("v1", "harm_lo3");
+            ceil_ok = ceil_ok && g_hhi && l_safe && !l_safe->phrases.empty() &&
+                      l_safe->phrases[0].syllables[0].midi_pitch <= 65.05f;
+            check_assert(ceil_ok, "generate_ceiling_safe_layer_in_guide() builds harm_lo3/double_l/double_r/oohs <= F4/G4");
+        }
+
+        // 11.4 compute_pre_beat_offset_ms_for_text() across 0 / 35 / 60 / 95 / 125 ms
+        {
+            std::string oc0, oc1, oc2, oc3, oc4;
+            float m0 = compute_pre_beat_offset_ms_for_text("open", &oc0);
+            float m1 = compute_pre_beat_offset_ms_for_text("love", &oc1);
+            float m2 = compute_pre_beat_offset_ms_for_text("time", &oc2);
+            float m3 = compute_pre_beat_offset_ms_for_text("stay", &oc3);
+            float m4 = compute_pre_beat_offset_ms_for_text("street", &oc4);
+            bool pb_ok = (m0 == 0.0f && oc0.empty()) &&
+                         (m1 == 35.0f && oc1 == "L") &&
+                         (m2 == 60.0f && oc2 == "T") &&
+                         (m3 == 95.0f && oc3 == "ST") &&
+                         (m4 == 125.0f && oc4 == "STR");
+            check_assert(pb_ok, "compute_pre_beat_offset_ms_for_text() maps vowel/voiced/plosive/cluster to 0/35/60/95/125 ms");
+        }
+
+        // 11.5 auto_comp_layer_guide_aware() skips trashed & boosts starred (+0.08)
+        {
+            Session cs;
+            cs.bpm = 128.0;
+            cs.key_root_pc = 0;
+            cs.scale_kind = SCALE_MINOR;
+            Take t_trash, t_plain, t_star;
+            t_trash.id = 1; t_trash.name = "Trashed"; t_trash.layer_id = "lead"; t_trash.raw_audio = clean_vox; t_trash.trashed = true; t_trash.starred = true;
+            t_plain.id = 2; t_plain.name = "Plain";   t_plain.layer_id = "lead"; t_plain.raw_audio = clean_vox; t_plain.starred = false;
+            t_star.id  = 3; t_star.name  = "Starred"; t_star.layer_id  = "lead"; t_star.raw_audio  = clean_vox; t_star.starred  = true;
+            analyze_take(t_trash, 0, SCALE_MINOR);
+            analyze_take(t_plain, 0, SCALE_MINOR);
+            analyze_take(t_star,  0, SCALE_MINOR);
+            cs.takes = {t_trash, t_plain, t_star};
+            auto_comp_layer_guide_aware(cs, "lead");
+            bool comp_ok = !cs.comp_by_layer.empty() && !cs.comp_by_layer[0].slices.empty();
+            for (const auto& sl : cs.comp_by_layer[0].slices) {
+                if (sl.take_idx == 0 || sl.take_idx != 2) comp_ok = false;
+            }
+            check_assert(comp_ok, "auto_comp_layer_guide_aware() skips trashed takes & prioritizes starred takes (+0.08)");
+        }
+
+        // 11.6 Per-Instance SHM Isolation in NOVAAlign.clap (2 concurrent live instances!)
+        {
+            std::string clap_path = "build/NOVAAlign.clap";
+            void* handle = dlopen(clap_path.c_str(), RTLD_NOW);
+            bool iso_ok = false;
+            std::string iso_det;
+            if (handle) {
+                auto* entry = reinterpret_cast<const qa_clap_plugin_entry_t*>(dlsym(handle, "clap_entry"));
+                if (entry && entry->init(clap_path.c_str())) {
+                    auto* fac = static_cast<const qa_clap_factory_t*>(entry->get_factory("clap.plugin-factory"));
+                    qa_clap_host_t host{};
+                    host.clap_version = {1, 2, 0};
+                    host.name = "QA Multi-Instance Host";
+                    const auto* plA = fac ? fac->create_plugin(fac, &host, "io.github.calebhat.nova-align") : nullptr;
+                    const auto* plB = fac ? fac->create_plugin(fac, &host, "io.github.calebhat.nova-align") : nullptr;
+                    bool init_ok = plA && plB && plA->init(plA) && plB->init(plB) &&
+                                   plA->activate(plA, 48000.0, 64, 256) && plB->activate(plB, 48000.0, 64, 256);
+
+                    // Discover both live sockets for this PID
+                    uint32_t mypid = static_cast<uint32_t>(getpid());
+                    std::string prefix = "/tmp/novaalign-clap-" + std::to_string(mypid) + "-";
+                    std::vector<std::string> socks;
+                    for (const auto& de : std::filesystem::directory_iterator("/tmp")) {
+                        std::string sp = de.path().string();
+                        if (sp.rfind(prefix, 0) == 0 && sp.size() > 5 && sp.substr(sp.size() - 5) == ".sock") {
+                            socks.push_back(sp);
+                        }
+                    }
+                    std::sort(socks.begin(), socks.end());
+                    auto send_unix_g11 = [](const std::string& sp, const std::string& msg) -> std::string {
+                        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+                        if (fd < 0) return "";
+                        sockaddr_un addr{};
+                        addr.sun_family = AF_UNIX;
+                        std::strncpy(addr.sun_path, sp.c_str(), sizeof(addr.sun_path) - 1);
+                        if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+                            close(fd);
+                            return "";
+                        }
+                        std::string line = msg + "\n";
+                        ssize_t wr = send(fd, line.data(), line.size(), 0);
+                        (void)wr;
+                        std::string out;
+                        char buf[4096];
+                        ssize_t n;
+                        while ((n = recv(fd, buf, sizeof(buf), 0)) > 0) {
+                            out.append(buf, static_cast<size_t>(n));
+                            if (out.find('\n') != std::string::npos) break;
+                        }
+                        close(fd);
+                        return out;
+                    };
+                    if (init_ok && socks.size() >= 2) {
+                        std::string rA = send_unix_g11(socks[socks.size() - 2], "{\"cmd\":\"get_info\"}");
+                        std::string rB = send_unix_g11(socks[socks.size() - 1], "{\"cmd\":\"get_info\"}");
+                        auto grab_shm = [](const std::string& js) -> std::string {
+                            size_t p = js.find("\"shm_name\":\"");
+                            if (p == std::string::npos) return "";
+                            p += 12;
+                            size_t e = js.find('"', p);
+                            return (e != std::string::npos) ? js.substr(p, e - p) : "";
+                        };
+                        std::string shmA = grab_shm(rA);
+                        std::string shmB = grab_shm(rB);
+                        bool distinct = !shmA.empty() && !shmB.empty() && shmA != shmB &&
+                                        shmA.rfind("/nova-align-sync-", 0) == 0 &&
+                                        shmB.rfind("/nova-align-sync-", 0) == 0;
+
+                        // Process distinct tempos into plA (118 BPM) vs plB (142 BPM) and verify zero SHM collision!
+                        std::vector<float> bufL(64, 0.1f), bufR(64, 0.1f), outL(64, 0.0f), outR(64, 0.0f);
+                        float* ip[2] = {bufL.data(), bufR.data()};
+                        float* op[2] = {outL.data(), outR.data()};
+                        qa_clap_audio_buffer_t ib{ip, nullptr, 2, 0, 0}, ob{op, nullptr, 2, 0, 0};
+                        qa_clap_event_transport_t trA{}, trB{};
+                        trA.flags = (1u << 0) | (1u << 4); trA.tempo = 118.0;
+                        trB.flags = (1u << 0) | (1u << 4); trB.tempo = 142.0;
+                        qa_clap_process_t prA{0, 64, &trA, &ib, &ob, 1, 1, nullptr, nullptr};
+                        qa_clap_process_t prB{0, 64, &trB, &ib, &ob, 1, 1, nullptr, nullptr};
+                        plA->process(plA, &prA);
+                        plB->process(plB, &prB);
+
+                        int fdA = shm_open(shmA.c_str(), O_RDWR, 0666);
+                        int fdB = shm_open(shmB.c_str(), O_RDWR, 0666);
+                        bool no_collide = false;
+                        if (fdA >= 0 && fdB >= 0) {
+                            auto* mA = static_cast<AlignSharedSync*>(mmap(nullptr, sizeof(AlignSharedSync), PROT_READ | PROT_WRITE, MAP_SHARED, fdA, 0));
+                            auto* mB = static_cast<AlignSharedSync*>(mmap(nullptr, sizeof(AlignSharedSync), PROT_READ | PROT_WRITE, MAP_SHARED, fdB, 0));
+                            if (mA != MAP_FAILED && mB != MAP_FAILED) {
+                                no_collide = (std::fabs(mA->bw_bpm.load() - 118.0) < 1e-3) &&
+                                             (std::fabs(mB->bw_bpm.load() - 142.0) < 1e-3);
+                            }
+                            if (mA != MAP_FAILED) munmap(mA, sizeof(AlignSharedSync));
+                            if (mB != MAP_FAILED) munmap(mB, sizeof(AlignSharedSync));
+                        }
+                        if (fdA >= 0) close(fdA);
+                        if (fdB >= 0) close(fdB);
+                        iso_ok = distinct && no_collide;
+                        iso_det = shmA + " (118) vs " + shmB + " (142)";
+                    }
+                    if (plB) plB->destroy(plB);
+                    if (plA) plA->destroy(plA);
+                    entry->deinit();
+                }
+                dlclose(handle);
+            }
+            check_assert(iso_ok, "CLAP per-instance SHM isolation (/nova-align-sync-<pid>-<idx>, zero collision)", iso_det);
+        }
+
+        // 11.7 Vault auto-migration into project recordings/ + v3 JSON round-trip + Practice Speed / Count-In / Replay
+        {
+            std::filesystem::path tmp_proj = "/tmp/nova-align-qa-migrate-proj";
+            std::error_code ec;
+            std::filesystem::remove_all(tmp_proj, ec);
+            std::filesystem::create_directories(tmp_proj, ec);
+
+            Session ms;
+            ms.session_uuid = "aaaa1111-2222-4333-8444-555566667777";
+            ms.bpm = 130.0;
+            ms.practice_speed = 0.75f;
+            ms.vocal_guide.guide_gain_db = -5.5f;
+            ms.preferred_output_device = "UMC404HD 192k";
+            ms.project_dir = "";
+            ms.bw_project_dir = "";
+
+            Take tk;
+            tk.id = 1; tk.name = "Vault Lead"; tk.layer_id = "lead";
+            tk.raw_audio = clean_vox;
+            tk.starred = true;
+            tk.trashed = false;
+            analyze_take(tk, 0, SCALE_MINOR);
+            bool persisted = persist_take_wav_dual(ms, tk);
+            bool vault_only = persisted && tk.source_rel_path.empty() && std::filesystem::exists(tk.source_abs_fallback);
+            ms.takes.push_back(std::move(tk));
+
+            ms.bw_project_dir = tmp_proj.string();
+            std::string sess_file = (tmp_proj / "session.novaalign").string();
+            bool saved = save_session_json(ms, sess_file);
+            bool migrated_ok = vault_only && saved && !ms.takes[0].source_rel_path.empty() &&
+                               std::filesystem::exists(tmp_proj / ms.takes[0].source_rel_path);
+
+            Session reloaded;
+            bool loaded_ok = load_session_json(reloaded, sess_file);
+            bool rt_ok = loaded_ok &&
+                         std::fabs(reloaded.practice_speed - 0.75f) < 1e-3f &&
+                         std::fabs(reloaded.vocal_guide.guide_gain_db - (-5.5f)) < 1e-3f &&
+                         reloaded.preferred_output_device == "UMC404HD 192k" &&
+                         reloaded.takes.size() == 1 &&
+                         reloaded.takes[0].starred && !reloaded.takes[0].trashed &&
+                         reloaded.takes[0].vocal_audit.valid &&
+                         reloaded.takes[0].vocal_audit.diction_score > 70.0f &&
+                         !reloaded.takes[0].vocal_audit.best_fx_rack.empty();
+            check_assert(migrated_ok && rt_ok,
+                         "migrate_vault_takes_to_project() + v3 JSON round-trip (starred/trashed/speed/gain/device/vocal_audit)");
+
+            // Practice Speed (0.75x), Standalone Count-In Click, Instant Replay & Peak-Hold Reset
+            std::mutex mtx;
+            AudioPreviewEngine ae;
+            std::string custom_shm = "/nova-align-sync-qa-g11-" + std::to_string(getpid());
+            bool init_ae = ae.init(false, custom_shm);
+            ae.attach_session(&reloaded, &mtx);
+            ae.set_guide_gain_db(-4.0f);
+            ae.set_practice_speed(0.75f);
+            ae.play();
+            std::vector<float> blk(1024 * 2, 0.0f);
+            ae.render_stereo_block(blk.data(), 1024);
+            int64_t ph75 = ae.playhead_sample();
+            ae.stop();
+
+            ae.set_pre_roll_click_enabled(true);
+            ae.trigger_standalone_count_in(4);
+            ae.render_stereo_block(blk.data(), 512);
+            float ci_pk = 0.0f;
+            for (float v : blk) ci_pk = std::max(ci_pk, std::fabs(v));
+            bool ci_ok = ae.is_counting_in() && ci_pk > 0.05f;
+            ae.stop();
+
+            bool rep_start = ae.replay_take(0) && ae.is_replaying_take();
+            ae.render_stereo_block(blk.data(), 512);
+            float rep_pk = 0.0f;
+            for (float v : blk) rep_pk = std::max(rep_pk, std::fabs(v));
+            ae.stop_replay();
+
+            ae.pitch_tracker().push_samples(clean_vox.data(), 256, 0.0, 0.0);
+            float pk_before = ae.peak_hold_dbfs();
+            ae.reset_peak_hold();
+            float pk_after = ae.peak_hold_dbfs();
+            ae.shutdown();
+            shm_unlink(custom_shm.c_str());
+            std::filesystem::remove_all(tmp_proj, ec);
+
+            bool eng_ok = init_ae && (ae.shm_name() == custom_shm) &&
+                          (ph75 >= 760 && ph75 <= 776) &&
+                          ci_ok && rep_start && (rep_pk > 0.01f) && !ae.is_replaying_take() &&
+                          (pk_before > -30.0f && pk_after <= -90.0f);
+            check_assert(eng_ok, "AudioPreviewEngine 0.75x practice speed, count-in click, instant replay & peak-hold reset");
+        }
+    }
+
+    // =========================================================================
+    // GATE 12: Phase 1 Vocal DSP Upgrades (Commit Phase-Align, Octave Repair,
+    //          Relative-Floor Sibilance/Breath Protection, Cepstral Formant, Edges)
+    // =========================================================================
+    {
+        std::cout << "\n[GATE 12] Phase 1 Vocal DSP: Commit Phase-Align, Octave Repair, Sibilance Mask & Cepstral Formant\n";
+
+        // 12.1 Commit-edge phase alignment removes out-of-phase crossfade dip!
+        {
+            const int N = 16000; // ~333 ms @ 48 kHz
+            const float f0 = 220.0f;
+            std::vector<float> dry(N, 0.0f);
+            std::vector<float> wet(N, 0.0f);
+            for (int i = 0; i < N; ++i) {
+                double t = static_cast<double>(i) / SAMPLE_RATE;
+                // Odd-harmonic rich vocal fundamental vs half-period out-of-phase render
+                dry[i] = 0.55f * static_cast<float>(std::sin(2.0 * PI_F * f0 * t) + 0.35 * std::sin(6.0 * PI_F * f0 * t));
+                double t_bad = t + 0.5 / f0; // half-period out of phase!
+                wet[i] = 0.55f * static_cast<float>(std::sin(2.0 * PI_F * f0 * t_bad) + 0.35 * std::sin(6.0 * PI_F * f0 * t_bad));
+            }
+            const int xfade = 768; // 16 ms crossfade covering 3+ full pitch periods
+            auto splice_dip_db = [&](const std::vector<float>& r) {
+                std::vector<float> out = dry;
+                for (int i = 0; i < N; ++i) {
+                    float w = 1.0f;
+                    if (i < xfade) w = 0.5f * (1.0f - std::cos(PI_F * i / static_cast<float>(xfade)));
+                    if (i >= N - xfade) w = std::min(w, 0.5f * (1.0f - std::cos(PI_F * (N - 1 - i) / static_cast<float>(xfade))));
+                    out[i] = dry[i] * (1.0f - w) + r[i] * w;
+                }
+                float ref_db = rms_db_range(dry, xfade * 3 / 8, xfade * 5 / 8);
+                float edge_l = rms_db_range(out, xfade * 3 / 8, xfade * 5 / 8);
+                float edge_r = rms_db_range(out, N - xfade * 5 / 8, N - xfade * 3 / 8);
+                return std::max(ref_db - edge_l, ref_db - edge_r);
+            };
+            float dip_before = splice_dip_db(wet);
+            std::vector<float> aligned = wet;
+            vocal_dsp::apply_commit_phase_alignment(dry.data(), aligned, xfade / 2, N - xfade / 2, xfade / 2, 300);
+            float dip_after = splice_dip_db(aligned);
+            std::ostringstream det;
+            det << std::fixed << std::setprecision(2) << "dip " << dip_before << "dB -> " << dip_after << "dB";
+            check_assert(dip_before > 6.0f && dip_after < 0.5f,
+                         "Commit-edge phase alignment eliminates out-of-phase crossfade dip (<0.5 dB)", det.str());
+        }
+
+        // 12.2 Multi-pass octave-excursion, harmonic-spike & island repair
+        {
+            const size_t F = 240; // 1.2s @ 5ms
+            std::vector<float> raw(F, 0.0f), sm(F, 0.0f);
+            std::vector<uint8_t> z(F, ZONE_VOWEL);
+            for (size_t i = 0; i < 120; ++i) raw[i] = 60.0f;
+            for (size_t i = 0; i < 6; ++i) raw[i] = 72.0f;           // 30ms onset edge flip
+            for (size_t i = 25; i < 45; ++i) raw[i] = 72.0f;         // 100ms octave excursion
+            for (size_t i = 70; i < 86; ++i) raw[i] = 79.01955f;     // 80ms 3rd-harmonic spike
+            for (size_t i = 120; i < 130; ++i) { z[i] = ZONE_CONSONANT; raw[i] = 0.0f; }
+            for (size_t i = 130; i < 138; ++i) raw[i] = 72.0f;       // 40ms octave island
+            for (size_t i = 138; i < 146; ++i) { z[i] = ZONE_CONSONANT; raw[i] = 0.0f; }
+            for (size_t i = 146; i < 185; ++i) raw[i] = 60.0f;       // flanking note at 60
+            for (size_t i = 185; i < 200; ++i) { z[i] = ZONE_BREATH; raw[i] = 0.0f; }
+            for (size_t i = 200; i < F; ++i) raw[i] = 72.0f;         // real octave leap across breath
+
+            nova_align_smooth_pitch(raw.data(), F, z.data(), F, sm.data(), F);
+            bool ok = std::fabs(sm[2] - 60.0f) < 0.2f &&
+                      std::fabs(sm[35] - 60.0f) < 0.2f &&
+                      std::fabs(sm[78] - 60.0f) < 0.3f &&
+                      std::fabs(sm[134] - 60.0f) < 0.3f &&
+                      std::fabs(sm[220] - 72.0f) < 0.2f;
+            check_assert(ok, "Multi-pass octave/spike/island repair folds glitches & keeps across-breath octave leap");
+        }
+
+        // 12.3 Sibilance protection & consonant-anchored edges through +4st pitch shift
+        {
+            std::vector<float> vox(SAMPLE_RATE * 2, 0.0f);
+            add_synth_consonant(vox, 0.22, 0.09, 0.26f, 101, false); // leading "S"
+            add_synth_vowel(vox, 0.31, 0.45, 220.0, 0.55f);          // vowel 1
+            // 220ms mid-band breath (1.5-3.2 kHz)
+            {
+                std::mt19937 rng(777);
+                std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+                int s0 = static_cast<int>(0.88 * SAMPLE_RATE);
+                int sl = static_cast<int>(0.22 * SAMPLE_RATE);
+                float lp1 = 0.0f, hp1 = 0.0f, prev = 0.0f;
+                for (int i = 0; i < sl; ++i) {
+                    float w = dist(rng);
+                    hp1 = 0.86f * (hp1 + w - prev); prev = w;
+                    lp1 += 0.28f * (hp1 - lp1);
+                    float env = std::sin(PI_F * static_cast<float>(i) / static_cast<float>(sl));
+                    vox[static_cast<size_t>(s0 + i)] += 0.10f * env * lp1;
+                }
+            }
+            add_synth_vowel(vox, 1.15, 0.45, 246.94, 0.55f);         // vowel 2
+
+            Take tk;
+            tk.id = 1201; tk.name = "SibCheck Lead"; tk.is_guide = true;
+            tk.raw_audio = vox;
+            analyze_take(tk, 0, SCALE_MINOR);
+            bool has_onset_anchor = false;
+            for (const auto& b : tk.blobs) {
+                if (b.onset_start_frame >= 0 && b.onset_start_frame < b.start_frame) { has_onset_anchor = true; break; }
+            }
+            float sib_before = rms_db_range(tk.raw_audio, static_cast<int64_t>(0.23 * SAMPLE_RATE),
+                                            static_cast<int64_t>(0.30 * SAMPLE_RATE));
+            for (auto& b : tk.blobs) b.pitch_offset_st = 4.0f;
+            render_take(tk, nullptr, 0, SCALE_MINOR);
+            float sib_after = rms_db_range(tk.rendered_audio, static_cast<int64_t>(0.23 * SAMPLE_RATE),
+                                           static_cast<int64_t>(0.30 * SAMPLE_RATE));
+            std::ostringstream det;
+            det << std::fixed << std::setprecision(2) << "sib_delta=" << std::fabs(sib_after - sib_before)
+                << "dB breaths=" << tk.breaths.size() << " onset_anchored=" << (has_onset_anchor ? "yes" : "no");
+            check_assert(std::fabs(sib_after - sib_before) < 0.25f && has_onset_anchor && !tk.breaths.empty(),
+                         "Sibilance stays untouched (<0.25 dB), consonant onset anchored & breath blobs extracted", det.str());
+        }
+
+        // 12.4 Pitch-adaptive cepstral formant shifter: exact 0st bypass & clean +5st envelope shift with 0 F0 drift
+        {
+            std::vector<float> sig(SAMPLE_RATE, 0.0f);
+            add_synth_vowel(sig, 0.05, 0.85, 220.0, 0.50f);
+            std::vector<float> f0_m(200, 57.0f);
+
+            std::vector<float> bypass = sig;
+            vocal_dsp::apply_cepstral_formant_shift(bypass, 0.0f, f0_m, 0, HOP_SAMPLES, SAMPLE_RATE, dsp_fftw_mutex());
+            float max_bdiff = 0.0f;
+            for (size_t i = 0; i < sig.size(); ++i) max_bdiff = std::max(max_bdiff, std::fabs(bypass[i] - sig[i]));
+
+            std::vector<float> shifted = sig;
+            vocal_dsp::apply_cepstral_formant_shift(shifted, 5.0f, f0_m, 0, HOP_SAMPLES, SAMPLE_RATE, dsp_fftw_mutex());
+            auto hyg = inspect_signal_hygiene(shifted);
+
+            // Check F0 stayed locked at A3 (57.0 MIDI) after +5st formant shift!
+            Take ts;
+            ts.raw_audio = shifted;
+            analyze_take(ts, 0, SCALE_CHROMATIC);
+            float got_midi = ts.blobs.empty() ? 0.0f : ts.blobs[0].orig_midi;
+
+            // Check HF brightness increased relative to LF body
+            float diff_rms = 0.0f;
+            for (size_t i = 0; i < sig.size(); ++i) diff_rms += (shifted[i] - sig[i]) * (shifted[i] - sig[i]);
+            diff_rms = std::sqrt(diff_rms / static_cast<float>(sig.size()));
+            std::ostringstream det;
+            det << std::fixed << std::setprecision(2) << "bypass_err=" << max_bdiff
+                << " f0=" << got_midi << " diff_rms=" << diff_rms;
+            check_assert(max_bdiff == 0.0f && !hyg.has_nan_inf && hyg.hard_clicks == 0 &&
+                         std::fabs(got_midi - 57.0f) < 0.15f && diff_rms > 0.02f,
+                         "Cepstral formant shifter: exact 0st bypass & +5st spectral shift with zero F0 drift", det.str());
+        }
+    }
+
+    // =========================================================================
+    // GATE 13: Phase 2 Polyphonic Harmonic NMF, Inversions, Re-Voicing & Ring-Out
+    // =========================================================================
+    {
+        std::cout << "\n[GATE 13] Phase 2 Polyphonic: Klapuri Multi-F0, Harmonic NMF, Inversions & Chord Re-Voicing\n";
+
+        auto synth_guitar_chord = [](const std::vector<float>& midis, double dur_sec, float decay_rate = 1.6f) {
+            int n = static_cast<int>(dur_sec * SAMPLE_RATE);
+            std::vector<float> buf(static_cast<size_t>(n), 0.0f);
+            for (size_t ni = 0; ni < midis.size(); ++ni) {
+                double f0 = 440.0 * std::pow(2.0, (midis[ni] - 69.0) / 12.0);
+                double amp = (ni == 0) ? 0.30 : 0.22; // Loud low root tests Klapuri spectral whitening!
+                for (int i = 0; i < n; ++i) {
+                    double t = static_cast<double>(i) / SAMPLE_RATE;
+                    double env = std::min(1.0, t / 0.008) * std::exp(-decay_rate * t);
+                    double s = 0.0;
+                    for (int h = 1; h <= 8; ++h) {
+                        double fh = f0 * h * std::sqrt(1.0 + 0.00012 * h * h);
+                        s += (1.0 / (1.0 + 0.45 * (h - 1))) * std::sin(2.0 * PI_F * fh * t + 0.3 * h);
+                    }
+                    buf[static_cast<size_t>(i)] += static_cast<float>(amp * env * s * 0.45);
+                }
+            }
+            return buf;
+        };
+
+        auto measure_freq_db = [](const std::vector<float>& x, int s0, int s1, double hz) {
+            double re = 0.0, im = 0.0;
+            int len = std::max(1, s1 - s0);
+            for (int i = s0; i < s1 && i < static_cast<int>(x.size()); ++i) {
+                double ang = 2.0 * PI_F * hz * static_cast<double>(i - s0) / SAMPLE_RATE;
+                re += x[static_cast<size_t>(i)] * std::cos(ang);
+                im += x[static_cast<size_t>(i)] * std::sin(ang);
+            }
+            return 20.0f * std::log10(static_cast<float>(2.0 * std::hypot(re, im) / len) + 1e-9f);
+        };
+
+        // 13.1 Klapuri multi-F0 extraction + Harmonic NMF single-note mute & re-voicing
+        {
+            std::vector<float> cmaj = synth_guitar_chord({48.0f, 52.0f, 55.0f, 59.0f}, 1.2); // C3, E3, G3, B3 (Cmaj7)
+            ChordBlob cb;
+            cb.start_frame = 2;
+            cb.end_frame = static_cast<int>(cmaj.size() / HOP_SAMPLES) - 4;
+            analyze_polyphonic_chord_nmf(cmaj, cb, SAMPLE_RATE, dsp_fftw_mutex(), nullptr);
+            refresh_chord_label_from_notes(cb, 0, SCALE_MAJOR);
+
+            auto has_midi = [&](float target) {
+                for (const auto& n : cb.notes) if (std::fabs(n.orig_midi - target) < 0.35f) return true;
+                return false;
+            };
+            bool det_all = has_midi(48.0f) && has_midi(52.0f) && has_midi(55.0f) && has_midi(59.0f);
+
+            // Mute E3 (52.0 = 164.81 Hz) via Harmonic NMF and check isolation!
+            int e_idx = -1;
+            for (size_t i = 0; i < cb.notes.size(); ++i) {
+                if (std::fabs(cb.notes[i].orig_midi - 52.0f) < 0.35f) { e_idx = static_cast<int>(i); break; }
+            }
+            float e3_drop = 0.0f, c3_delta = 99.0f;
+            if (e_idx >= 0) {
+                float e3_before = measure_freq_db(cmaj, 4800, 32000, 164.8138);
+                float c3_before = measure_freq_db(cmaj, 4800, 32000, 130.8128);
+                cb.notes[static_cast<size_t>(e_idx)].muted = true;
+                std::vector<float> muted_out = cmaj;
+                render_polyphonic_chord_nmf(muted_out, cb, SAMPLE_RATE, dsp_fftw_mutex());
+                float e3_after = measure_freq_db(muted_out, 4800, 32000, 164.8138);
+                float c3_after = measure_freq_db(muted_out, 4800, 32000, 130.8128);
+                e3_drop = e3_before - e3_after;
+                c3_delta = std::fabs(c3_after - c3_before);
+                cb.notes[static_cast<size_t>(e_idx)].muted = false;
+            }
+            std::ostringstream det;
+            det << std::fixed << std::setprecision(1) << "sym=" << cb.display_symbol
+                << " notes=" << cb.notes.size() << " E3_drop=" << e3_drop << "dB C3_drift=" << c3_delta << "dB";
+            check_assert(det_all && cb.display_symbol == "Cmaj7" && e3_drop > 10.0f && c3_delta < 2.5f,
+                         "Klapuri Multi-F0 detects Cmaj7 & Harmonic NMF mutes E3 (>10 dB) preserving C3", det.str());
+        }
+
+        // 13.2 Slash inversions (C/E), Chord Re-Voicing (G -> Gm), Natural Decay Ring-Out & Note Assignment
+        {
+            ChordBlob inv;
+            ChordNote n1; n1.orig_midi = 40.0f; n1.energy = 0.9f; // E2 bass
+            ChordNote n2; n2.orig_midi = 48.0f; n2.energy = 1.0f; // C3
+            ChordNote n3; n3.orig_midi = 55.0f; n3.energy = 0.85f; // G3
+            inv.notes = {n1, n2, n3};
+            refresh_chord_label_from_notes(inv, 0, SCALE_MAJOR);
+            bool inv_ok = (inv.display_symbol == "C/E");
+
+            // Re-voice G major -> Gm -> B3 shifts -1 st to Bb3!
+            ChordBlob gmaj;
+            ChordNote g3; g3.orig_midi = 55.0f; g3.energy = 1.0f;
+            ChordNote b3; b3.orig_midi = 59.0f; b3.energy = 0.9f;
+            ChordNote d4; d4.orig_midi = 62.0f; d4.energy = 0.85f;
+            gmaj.notes = {g3, b3, d4};
+            bool rv_ok = revoice_chord_to_symbol(gmaj, "Gm", 7, SCALE_MINOR);
+            bool rv_notes_ok = std::fabs(gmaj.notes[0].pitch_offset_st) < 0.05f &&
+                               std::fabs(gmaj.notes[1].pitch_offset_st - (-1.0f)) < 0.05f &&
+                               std::fabs(gmaj.notes[2].pitch_offset_st) < 0.05f &&
+                               gmaj.display_symbol == "Gm";
+
+            // Inactive candidate promotion (Note Assignment Mode)
+            ChordNote cand; cand.orig_midi = 65.0f; cand.energy = 0.7f; // F4 -> turns Gm into Gm7!
+            gmaj.inactive_candidates.push_back(cand);
+            bool prom_ok = promote_inactive_candidate(gmaj, 0, 7, SCALE_MINOR) &&
+                           gmaj.notes.size() == 4 && gmaj.display_symbol == "Gm7";
+
+            // Natural decay ring-out lengthening on decaying plucked note
+            std::vector<float> pluck = synth_guitar_chord({55.0f, 59.0f, 62.0f}, 0.65, 2.2f);
+            pluck.resize(SAMPLE_RATE * 1, 0.0f); // trailing silence to hold natural ring-out
+            ChordBlob pcb;
+            pcb.start_frame = 2;
+            pcb.end_frame = static_cast<int>(0.60 * SAMPLE_RATE / HOP_SAMPLES);
+            analyze_polyphonic_chord_nmf(pluck, pcb, SAMPLE_RATE, dsp_fftw_mutex(), nullptr);
+            for (auto& n : pcb.notes) n.time_stretch = 1.45f;
+            float tail_before = rms_db_range(pluck, static_cast<int64_t>(0.66 * SAMPLE_RATE),
+                                             static_cast<int64_t>(0.82 * SAMPLE_RATE));
+            render_polyphonic_chord_nmf(pluck, pcb, SAMPLE_RATE, dsp_fftw_mutex());
+            float tail_after = rms_db_range(pluck, static_cast<int64_t>(0.66 * SAMPLE_RATE),
+                                            static_cast<int64_t>(0.82 * SAMPLE_RATE));
+
+            std::ostringstream det;
+            det << "inv=" << inv.display_symbol << " revoice=" << gmaj.display_symbol
+                << " ring_tail=" << std::fixed << std::setprecision(1) << tail_before << "->" << tail_after << "dB";
+            check_assert(inv_ok && rv_ok && rv_notes_ok && prom_ok && tail_after > tail_before + 15.0f,
+                         "Slash inversions (C/E), Chord Re-Voicing (G->Gm->Gm7) & natural decay ring-out verified", det.str());
+        }
+    }
+
+    // =========================================================================
+    // GATE 14: Phase 3 Optional CPU-ONNX Neural Tier & Auto Track-Mode Classifier
+    // =========================================================================
+    {
+        std::cout << "\n[GATE 14] Phase 3 Optional CPU-ONNX Tier & 3-Stage Auto Track-Mode Classifier\n";
+
+        // 14.1 Kaiser-sinc resampler + graceful ONNX fallback
+        {
+            std::vector<float> s48(SAMPLE_RATE / 2, 0.0f);
+            for (size_t i = 0; i < s48.size(); ++i) {
+                s48[i] = 0.5f * std::sin(2.0f * PI_F * 440.0f * static_cast<float>(i) / SAMPLE_RATE);
+            }
+            auto s16 = kaiser_sinc_resample(s48.data(), static_cast<int>(s48.size()), 48000.0, 16000.0);
+            float r48 = rms_db_range(s48, 2000, 20000);
+            float r16 = rms_db_range(s16, 1000, 6000);
+            auto st = get_onnx_neural_status();
+            std::vector<float> sw_m, sw_c;
+            (void)run_swift_f0_pitch(s48, 100, HOP_SAMPLES, sw_m, sw_c); // must never crash if model absent
+            PolyNeuralEvidence bp_ev;
+            (void)run_basic_pitch_evidence(s48, bp_ev);
+            std::ostringstream det;
+            det << "s16_len=" << s16.size() << " rms_diff=" << std::fixed << std::setprecision(2) << std::fabs(r48 - r16)
+                << "dB onnx_compiled=" << (st.compiled_with_onnx ? "yes" : "no");
+            check_assert(std::abs(static_cast<int>(s16.size()) - 8000) <= 2 && std::fabs(r48 - r16) < 0.35f,
+                         "Kaiser-sinc resampler accurate (<0.35 dB) & optional ONNX backend degrades cleanly", det.str());
+        }
+
+        // 14.2 3-Stage Audio-Content TrackMode Classifier (GuitarPoly vs BassMono vs VocalMono on generic names!)
+        {
+            // Polyphonic 4-note chord named generically "audio_01.wav"
+            std::vector<float> poly_aud(SAMPLE_RATE, 0.0f);
+            for (float m : {48.0f, 52.0f, 55.0f, 60.0f}) {
+                double f0 = 440.0 * std::pow(2.0, (m - 69.0) / 12.0);
+                for (int i = 0; i < SAMPLE_RATE; ++i) {
+                    double t = static_cast<double>(i) / SAMPLE_RATE;
+                    poly_aud[static_cast<size_t>(i)] += static_cast<float>(0.18 * (std::sin(2.0 * PI_F * f0 * t) + 0.5 * std::sin(4.0 * PI_F * f0 * t)));
+                }
+            }
+            // Monophonic low bass (D2 = 73.42 Hz)
+            std::vector<float> bass_aud(SAMPLE_RATE, 0.0f);
+            add_synth_vowel(bass_aud, 0.05, 0.90, 73.42, 0.55f);
+            // Expressive vocal with vibrato (A3 = 220 Hz, 5.5 Hz vibrato)
+            std::vector<float> vox_aud(SAMPLE_RATE, 0.0f);
+            add_synth_vowel(vox_aud, 0.05, 0.90, 220.0, 0.55f, 5.5, 42.0);
+
+            TrackMode tm_poly = auto_detect_track_mode(poly_aud, "clip_01");
+            TrackMode tm_bass = auto_detect_track_mode(bass_aud, "clip_02");
+            TrackMode tm_vox  = auto_detect_track_mode(vox_aud,  "clip_03");
+            std::ostringstream det;
+            det << "poly=" << track_mode_name(tm_poly) << " bass=" << track_mode_name(tm_bass) << " vox=" << track_mode_name(tm_vox);
+            check_assert(tm_poly == TrackMode::GuitarPoly && tm_bass == TrackMode::BassMono && tm_vox == TrackMode::VocalMono,
+                         "Auto TrackMode classifies GuitarPoly, BassMono & VocalMono from audio content", det.str());
+        }
+    }
+
+    // =========================================================================
+    // GATE 15: Phase 4 Vowel-Preserving BlobTimeMap, Breath Gains & Hardened Capture
+    // =========================================================================
+    {
+        std::cout << "\n[GATE 15] Phase 4: Vowel-Preserving BlobTimeMap, Individual Breath Blobs & Hardened Capture\n";
+
+        // 15.1 BlobTimeMap keeps consonants 1:1 & resamples pitch curves locked to the vowel
+        {
+            // 10 frames consonant (0..9) + 40 frames vowel (10..49) = 50 source frames
+            std::vector<uint8_t> zones(60, ZONE_SILENCE);
+            for (int f = 0; f < 10; ++f) zones[f] = ZONE_CONSONANT;
+            for (int f = 10; f < 50; ++f) zones[f] = ZONE_VOWEL;
+
+            // Lengthen by +20 frames (50 -> 70): consonant must remain exactly 10 frames, vowel 40 -> 60!
+            auto map_long = vocal_dsp::BlobTimeMap::build(zones, 0, 50, 0.0, 70.0, 0.30);
+            bool cons_1to1 = map_long.is_unscaled_consonant(5.0) &&
+                             std::fabs(map_long.source_at(10.0) - 10.0) < 1e-3 &&
+                             std::fabs(map_long.source_at(40.0) - 30.0) < 1e-3;
+
+            // Squeeze heavily (50 -> 18): vowel hits 30% floor (12 frames) and only then consonants shrink!
+            auto map_sq = vocal_dsp::BlobTimeMap::build(zones, 0, 50, 0.0, 18.0, 0.30);
+            double cons_sq_len = map_sq.dest_at(10.0) - map_sq.dest_at(0.0);
+            double vowel_sq_len = map_sq.dest_at(50.0) - map_sq.dest_at(10.0);
+
+            std::vector<float> curve(50, 60.0f);
+            for (int f = 10; f < 50; ++f) curve[f] = 60.0f + 0.5f * std::sin(2.0f * PI_F * static_cast<float>(f - 10) / 20.0f);
+            auto resamp = map_long.resample_curve(curve, 0, 0, 70);
+            bool curve_ok = (resamp.size() == 70) && std::fabs(resamp[40] - curve[30]) < 0.05f;
+            check_assert(cons_1to1 && vowel_sq_len >= 11.5 && cons_sq_len < 9.5 && curve_ok,
+                         "BlobTimeMap holds consonants 1:1, enforces 30% vowel squeeze floor & remaps curves");
+        }
+
+        // 15.2 Individual BreathBlob gain riding attenuates ONLY target breath!
+        {
+            std::vector<float> buf(SAMPLE_RATE * 2, 0.0f);
+            std::mt19937 rng(4242);
+            std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+            auto add_breath = [&](double start_s, double dur_s) {
+                int s0 = static_cast<int>(start_s * SAMPLE_RATE);
+                int sl = static_cast<int>(dur_s * SAMPLE_RATE);
+                float hp = 0.0f, lp = 0.0f, prev = 0.0f;
+                for (int i = 0; i < sl; ++i) {
+                    float w = dist(rng);
+                    hp = 0.85f * (hp + w - prev); prev = w;
+                    lp += 0.30f * (hp - lp);
+                    buf[static_cast<size_t>(s0 + i)] += 0.14f * lp;
+                }
+            };
+            add_breath(0.10, 0.25); // Breath 0
+            add_synth_vowel(buf, 0.40, 0.45, 220.0, 0.55f);
+            add_breath(0.95, 0.25); // Breath 1
+            add_synth_vowel(buf, 1.25, 0.45, 246.94, 0.55f);
+
+            Take tk;
+            tk.id = 1501; tk.name = "BreathRide Lead"; tk.is_guide = true; tk.breath_gain_db = 0.0f;
+            tk.raw_audio = buf;
+            analyze_take(tk, 0, SCALE_MINOR);
+            bool two_breaths = tk.breaths.size() >= 2;
+            float b0_drop = 0.0f, b1_delta = 99.0f;
+            if (two_breaths) {
+                float b0_pre = rms_db_range(tk.raw_audio, tk.breaths[0].start_frame * HOP_SAMPLES, tk.breaths[0].end_frame * HOP_SAMPLES);
+                float b1_pre = rms_db_range(tk.raw_audio, tk.breaths[1].start_frame * HOP_SAMPLES, tk.breaths[1].end_frame * HOP_SAMPLES);
+                tk.breaths[0].gain_db = -18.0f;
+                render_take(tk, nullptr, 0, SCALE_MINOR);
+                float b0_post = rms_db_range(tk.rendered_audio, tk.breaths[0].start_frame * HOP_SAMPLES, tk.breaths[0].end_frame * HOP_SAMPLES);
+                float b1_post = rms_db_range(tk.rendered_audio, tk.breaths[1].start_frame * HOP_SAMPLES, tk.breaths[1].end_frame * HOP_SAMPLES);
+                b0_drop = b0_pre - b0_post;
+                b1_delta = std::fabs(b1_post - b1_pre);
+            }
+            std::ostringstream det;
+            det << std::fixed << std::setprecision(1) << "breaths=" << tk.breaths.size()
+                << " b0_drop=" << b0_drop << "dB b1_delta=" << b1_delta << "dB";
+            check_assert(two_breaths && b0_drop > 12.0f && b1_delta < 0.8f,
+                         "Individual BreathBlob gain (-18 dB) tames target inhale without touching others", det.str());
+        }
+
+        // 15.3 Hardened Non-ARA Capture State Machine (threshold gate, transport jump, loop wrap, short discard)
+        {
+            AudioPreviewEngine ae;
+            std::string shm_id = "/nova-align-sync-qa-g15-" + std::to_string(getpid());
+            ae.init(false, shm_id);
+            ae.set_capture_armed(true);
+            ae.set_capture_audio_threshold(0.01f);
+            ae.set_capture_min_seconds(0.45);
+
+            std::vector<float> silent(4800, 0.0f);       // 0.10 s silence
+            std::vector<float> loud(4800, 0.25f);        // 0.10 s active audio
+            const uint32_t PLAY = IN_BLOCK_PLAYING;
+            const uint32_t PLAY_LOOP = IN_BLOCK_PLAYING | IN_BLOCK_LOOPING;
+
+            // 1. Silence while armed waits in ArmedWaitingAudio
+            ae.feed_capture_block(silent.data(), 4800, 0.0, 120.0, PLAY);
+            auto d0 = ae.capture_diagnostics();
+
+            // 2. Loud blocks (>0.50 s total) trigger auto-threshold start
+            for (int k = 0; k < 6; ++k) {
+                ae.feed_capture_block(loud.data(), 4800, 0.2 + k * 0.2, 120.0, PLAY);
+            }
+            // 3. Sudden forward transport jump (+4 beats) splits take cleanly!
+            ae.feed_capture_block(loud.data(), 4800, 5.4, 120.0, PLAY_LOOP);
+            // 4. Short 0.10s fragment followed by loop wrap gets discarded cleanly!
+            ae.feed_capture_block(loud.data(), 4800, 0.0, 120.0, PLAY_LOOP);
+            // 5. Stop transport
+            ae.feed_capture_block(silent.data(), 4800, 0.2, 120.0, 0u);
+
+            auto d1 = ae.capture_diagnostics();
+            CompletedTakeCapture cap;
+            bool got_take = ae.pop_completed_capture(cap);
+            CompletedTakeCapture extra;
+            bool got_extra = ae.pop_completed_capture(extra);
+            ae.shutdown();
+            shm_unlink(shm_id.c_str());
+
+            std::ostringstream det;
+            det << "auto_starts=" << d1.auto_threshold_starts << " jumps=" << d1.transport_jumps
+                << " wraps=" << d1.loop_wraps << " discards=" << d1.short_discards;
+            check_assert(d0.state == CaptureState::ArmedWaitingAudio &&
+                         d1.auto_threshold_starts >= 1 && d1.transport_jumps == 1 &&
+                         d1.loop_wraps == 1 && d1.short_discards >= 1 &&
+                         got_take && !got_extra && cap.audio.size() >= 24000,
+                         "Hardened Non-ARA capture handles threshold start, transport jump, loop wrap & short discard", det.str());
         }
     }
 

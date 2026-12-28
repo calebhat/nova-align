@@ -278,3 +278,45 @@ test "8. symmetric DTW has zero negative-drift bias on timbre-mismatched falsett
     // Ref consonant midpoint (68) must map near Src consonant midpoint (98) within +/- 3 frames (15ms)!
     assert abs_f32(map_late[68u64] - 98.0f32) < 3.0f32
 }
+
+test "10. multi-pass octave repair folds plateaus, harmonic spikes & edges while preserving real across-breath leaps" {
+    // 160 frames (800ms @ 5ms hop):
+    //   0..3: short onset octave flip (+12 st, 20ms) -> folded to 60
+    //   4..69: sustained C4 (60), with:
+    //     20..35: 80ms +12st octave excursion (72) -> folded to 60
+    //     48..55: 40ms 3rd-harmonic spike (60 + 19.02 = 79.02 + vibrato) -> divided by 3x back to ~60
+    //   70..84: unvoiced breath gap (75ms)
+    //   85..159: genuine sung octave leap to C5 (72) across breath -> MUST STAY 72!
+    let raw: [f32; 160] = [0.0f32; 160]
+    let z: [u8; 160] = [ZONE_VOWEL; 160]
+    let i: u64 = 0u64
+    while i < 70u64 {
+        raw[i] = 60.0f32
+        i += 1u64
+    }
+    // Onset edge flip (4 frames = 20ms)
+    i = 0u64
+    while i < 4u64 { raw[i] = 72.0f32; i += 1u64 }
+    // Interior 80ms octave excursion (16 frames)
+    i = 20u64
+    while i < 36u64 { raw[i] = 72.0f32; i += 1u64 }
+    // 40ms 3rd-harmonic spike (8 frames, preserving +0.25st vibrato peak)
+    i = 48u64
+    while i < 56u64 { raw[i] = 79.02f32; i += 1u64 }
+    raw[52u64] = 79.27f32
+    // Breath gap
+    i = 70u64
+    while i < 85u64 { z[i] = ZONE_BREATH; raw[i] = 0.0f32; i += 1u64 }
+    // Genuine octave-up phrase across breath
+    i = 85u64
+    while i < 160u64 { raw[i] = 72.0f32; i += 1u64 }
+
+    let sm: [f32; 160] = [0.0f32; 160]
+    let ns = cabi_smooth_pitch(raw, z, mut sm)
+    assert ns == 160u64
+    assert abs_f32(sm[1u64] - 60.0f32) < 0.25f32
+    assert abs_f32(sm[28u64] - 60.0f32) < 0.25f32
+    assert abs_f32(sm[51u64] - 60.0f32) < 0.35f32
+    // Genuine across-breath leap stays at C5 (72)
+    assert abs_f32(sm[120u64] - 72.0f32) < 0.25f32
+}

@@ -1,20 +1,30 @@
 #include "dsp_engine.h"
+#include "bitwig_client.h"
 #include "nova_align_brain.h"
+#include "onnx_neural.h"
+#include "poly_nmf_engine.h"
+#include "realtime_pitch.h"
+#include "vocal_dsp_upgrades.h"
 
 #include <fftw3.h>
 #include <rubberband/RubberBandStretcher.h>
 #include <samplerate.h>
 #include <sndfile.h>
+#include <zlib.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <mutex>
 #include <numeric>
+#include <random>
 #include <sstream>
 #include <thread>
 
@@ -869,6 +879,39 @@ TrackMode infer_track_mode(const std::string& name) {
     return TrackMode::VocalMono;
 }
 
+std::mutex& dsp_fftw_mutex() {
+    return g_fftw_plan_mutex;
+}
+
+TrackMode auto_detect_track_mode(const std::vector<float>& mono_48k, const std::string& name_hint) {
+    if (mono_48k.size() < static_cast<size_t>(FFT_SIZE * 4)) {
+        return infer_track_mode(name_hint);
+    }
+    PolyNeuralEvidence bp_ev;
+    const PolyNeuralEvidence* bp_ptr = run_basic_pitch_evidence(mono_48k, bp_ev) ? &bp_ev : nullptr;
+
+    int max_samps = std::min<int>(static_cast<int>(mono_48k.size()), SAMPLE_RATE * 6);
+    constexpr int kBassWin = 2560; // Allows pYIN tracking down to 38 Hz for low bass auto-detection!
+    int n_frames = std::max(0, 1 + (max_samps - kBassWin) / (HOP_SAMPLES * 2));
+    std::vector<PyinFrameCands> cands(static_cast<size_t>(n_frames));
+    std::vector<float> conf(static_cast<size_t>(n_frames), 0.0f);
+    std::vector<float> rms_db(static_cast<size_t>(n_frames), -90.0f);
+    for (int f = 0; f < n_frames; ++f) {
+        const float* seg = mono_48k.data() + static_cast<size_t>(f) * (HOP_SAMPLES * 2);
+        float sq = 0.0f;
+        for (int i = 0; i < FFT_SIZE; ++i) sq += seg[i] * seg[i];
+        float rms = std::sqrt(sq / static_cast<float>(FFT_SIZE));
+        rms_db[static_cast<size_t>(f)] = lin_to_db(rms);
+        if (rms > 0.002f) {
+            extract_pyin_candidates(seg, kBassWin, static_cast<float>(SAMPLE_RATE), 38.0f, 920.0f,
+                                    cands[static_cast<size_t>(f)], conf[static_cast<size_t>(f)]);
+        }
+    }
+    std::vector<float> f0_midi;
+    pyin_viterbi_decode(cands, f0_midi);
+    return classify_input_track_mode(mono_48k, name_hint, bp_ptr, f0_midi, conf, rms_db);
+}
+
 // High-resolution 4096-point STFT polyphonic note extractor for a single ChordBlob.
 // Projects chord sustain frames onto a 240-bin quarter-semitone log-frequency spectrum (MIDI 36..95)
 // and calls Blood `nova_align_extract_chord_notes` to find up to 6 individual notes with ~1-cent precision!
@@ -978,7 +1021,7 @@ static void extract_notes_for_chord(const std::vector<float>& audio, ChordBlob& 
 // 2. Inverse FFT recovers the 100% untouched residual (all other strings + pick attack + ambience).
 // 3. Parseval-exact time-domain phase-coherent cosine synthesis adds the shifted note partials
 //    back at exact sub-Hz frequency with zero spectral leakage and zero phase beating!
-static void apply_poly_chord_note_edits(std::vector<float>& audio, const ChordBlob& cb) {
+[[maybe_unused]] static void apply_poly_chord_note_edits(std::vector<float>& audio, const ChordBlob& cb) {
     bool any_edit = false;
     for (const auto& n : cb.notes) {
         if (std::abs(n.pitch_offset_st) > 0.005f || std::abs(n.gain_db) > 0.05f || n.muted) {
@@ -1395,8 +1438,19 @@ void analyze_take(Take& take, int32_t root_pc, int32_t scale_kind) {
         }
     }
 
-    // pYIN Stage 2: global Viterbi HMM decoding (eliminates single-frame octave flips & breathy dropouts!)
-    pyin_viterbi_decode(pyin_cands, take.raw_midi);
+    // pYIN Stage 2: global Viterbi HMM decoding — OR optional SwiftF0 CPU ONNX when enabled & present!
+    bool used_swift_f0 = false;
+    if (take.track_mode == TrackMode::VocalMono && take.pitch_backend != PitchBackend::Pyin) {
+        std::vector<float> sw_midi, sw_conf;
+        if (run_swift_f0_pitch(take.raw_audio, n_frames, HOP_SAMPLES, sw_midi, sw_conf)) {
+            take.raw_midi = std::move(sw_midi);
+            take.voiced_conf = std::move(sw_conf);
+            used_swift_f0 = true;
+        }
+    }
+    if (!used_swift_f0) {
+        pyin_viterbi_decode(pyin_cands, take.raw_midi);
+    }
 
     {
         std::lock_guard<std::mutex> lk(g_fftw_plan_mutex);
@@ -1458,6 +1512,11 @@ void analyze_take(Take& take, int32_t root_pc, int32_t scale_kind) {
             take.voiced_conf.data(), take.voiced_conf.size(),
             take.zones.data(), take.zones.size()
         );
+        // Phase 1 Upgrade: Relative-floor 3-band context-aware Breath & Sibilance refinement
+        vocal_dsp::refine_breath_sibilance_zones(
+            take.raw_audio, SAMPLE_RATE, HOP_SAMPLES, FFT_SIZE,
+            take.voiced_conf, take.raw_midi, take.zones, g_fftw_plan_mutex
+        );
     } else {
         std::vector<float> norm_onset(static_cast<size_t>(n_frames), 0.0f);
         for (int f = 0; f < n_frames; ++f) {
@@ -1471,7 +1530,7 @@ void analyze_take(Take& take, int32_t root_pc, int32_t scale_kind) {
         );
     }
 
-    // Call Blood Viterbi/median pitch smoother!
+    // Call Blood Viterbi/median + multi-pass octave-excursion & harmonic-spike pitch smoother!
     nova_align_smooth_pitch(
         take.raw_midi.data(), take.raw_midi.size(),
         take.zones.data(), take.zones.size(),
@@ -1504,9 +1563,20 @@ void analyze_take(Take& take, int32_t root_pc, int32_t scale_kind) {
         take.blobs.push_back(pb);
     }
 
-    // Call Blood Polyphonic Chord Segmenter (populates ChordBlobs for Guitar/Poly takes!)
+    // Phase 1 & 4 Upgrade: Consonant-anchored syllable edges + interactive BreathBlobs
+    if (take.track_mode == TrackMode::VocalMono) {
+        vocal_dsp::attach_consonant_edges_to_blobs(take.blobs, take.zones, n_frames);
+        take.breaths = vocal_dsp::extract_breath_blobs(take.zones, take.blobs, n_frames);
+    } else {
+        take.breaths.clear();
+    }
+
+    // Call Blood Polyphonic Chord Segmenter + Phase 2 Klapuri Whitened Multi-F0 + Note-Driven Viterbi Chords!
     take.chords.clear();
     if (take.track_mode == TrackMode::GuitarPoly) {
+        PolyNeuralEvidence bp_ev;
+        const PolyNeuralEvidence* bp_ptr = run_basic_pitch_evidence(take.raw_audio, bp_ev) ? &bp_ev : nullptr;
+
         std::vector<float> raw_chords(1024 * 8, 0.0f);
         uint64_t n_chords = nova_align_segment_chords(
             take.chroma.data(), take.chroma.size(), static_cast<uint64_t>(n_frames),
@@ -1525,9 +1595,13 @@ void analyze_take(Take& take, int32_t root_pc, int32_t scale_kind) {
             cb.confidence = raw_chords[c * 8 + 4];
             cb.avg_rms_db = raw_chords[c * 8 + 5];
             cb.strum_count = static_cast<int>(raw_chords[c * 8 + 6]);
-            extract_notes_for_chord(take.raw_audio, cb);
+            analyze_polyphonic_chord_nmf(take.raw_audio, cb, SAMPLE_RATE, g_fftw_plan_mutex, bp_ptr);
+            if (cb.notes.empty()) {
+                extract_notes_for_chord(take.raw_audio, cb);
+            }
             take.chords.push_back(std::move(cb));
         }
+        viterbi_refresh_chords_from_notes(take.chords, root_pc, scale_kind);
     }
 
     // Initialize identity DTW map and auto-populate warp pins at word onsets & consonant releases
@@ -1556,6 +1630,12 @@ void analyze_take(Take& take, int32_t root_pc, int32_t scale_kind) {
     if (take.is_guide && std::abs(take.breath_gain_db - (-6.0f)) < 1e-4f) {
         take.breath_gain_db = 0.0f;
         take.match_guide_tail = false;
+    }
+
+    // Native C++ Calibrated Consonant Diction, Vowel Formant Tone & FX-Rack Compatibility Audit
+    if (take.track_mode == TrackMode::VocalMono) {
+        take.vocal_audit = analyze_vocal_diction_and_vowels(
+            take.raw_audio, SAMPLE_RATE, 128.0f, take.bw_clip_start_beat, nullptr, &take);
     }
 
     take.rendered_audio = take.raw_audio;
@@ -2091,12 +2171,13 @@ void render_take(Take& take, const Take* guide, int32_t root_pc, int32_t scale_k
     std::vector<float> pitched_audio = take.raw_audio;
 
     // Polyphonic Guitar / Chord Path:
-    //   1. Individual-note spectral pitch shift / gain / mute inside each chord (STFT partial resynthesis!)
+    //   1. Phase 2 Pitch-Informed Harmonic NMF + phase-locked STFT partial resynthesis
+    //      (with pick-attack background ownership & natural decay ring-out!)
     //   2. Whole-chord RubberBand R3 Finer laminar pitch shift & gain!
     if (take.track_mode == TrackMode::GuitarPoly) {
         const int xfade = 288; // 6 ms equal-power crossfade
         for (const auto& cb : take.chords) {
-            apply_poly_chord_note_edits(pitched_audio, cb);
+            render_polyphonic_chord_nmf(pitched_audio, cb, SAMPLE_RATE, g_fftw_plan_mutex);
             if (std::abs(cb.pitch_shift_st) < 0.02f && std::abs(cb.gain_db) < 0.05f) continue;
             int s_samp = std::max(0, cb.start_frame * HOP_SAMPLES);
             int e_samp = std::min(static_cast<int>(pitched_audio.size()), cb.end_frame * HOP_SAMPLES + FFT_SIZE / 2);
@@ -2129,7 +2210,8 @@ void render_take(Take& take, const Take* guide, int32_t root_pc, int32_t scale_k
             if (std::abs(b.pitch_offset_st) > 0.01f || b.pitch_snap_pct > 0.1f ||
                 b.drift_smooth_pct > 0.1f || std::abs(b.vibrato_scale_pct - 100.0f) > 0.5f ||
                 b.vib_add_depth_c > 0.1f || std::abs(b.formant_shift_st) > 0.05f ||
-                std::abs(b.gain_db) > 0.05f) {
+                std::abs(b.gain_db) > 0.05f ||
+                std::abs(b.time_start_offset_ms) > 1.0f || std::abs(b.time_end_offset_ms) > 1.0f) {
                 needs_pitch_or_gain = true;
                 break;
             }
@@ -2159,7 +2241,6 @@ void render_take(Take& take, const Take* guide, int32_t root_pc, int32_t scale_k
             float mean_shift_st = (shift_cnt > 0) ? static_cast<float>(shift_sum / shift_cnt) : 0.0f;
             float f_shift = blob.formant_shift_st + take.formant_shift_st;
             // Feature 4: Auto Formant Naturalizer on Big Harmonies (>= 5 semitones)
-            // Applies gentle natural larynx tracking (~22% above 4st, max +/-2.2st) so +5th/+Oct/-Oct sound naturally sung!
             if (take.auto_formant_harmony && std::abs(mean_shift_st) >= 5.0f) {
                 float sign = (mean_shift_st >= 0.0f) ? 1.0f : -1.0f;
                 f_shift += sign * std::clamp((std::abs(mean_shift_st) - 4.0f) * 0.22f, 0.0f, 2.2f);
@@ -2168,27 +2249,94 @@ void render_take(Take& take, const Take* guide, int32_t root_pc, int32_t scale_k
 
             if (max_st_diff > 0.015f || std::abs(f_shift) > 0.05f) {
                 std::vector<float> resyn;
-                apply_td_psola_region(
-                    take.raw_audio.data() + s_samp,
-                    rlen,
-                    take.smooth_midi,
-                    take.edited_midi,
-                    blob.start_frame,
-                    f_shift,
-                    resyn
+                // Keep TD-PSOLA grains clean at 0 st formant stretch, then apply Phase 1 Cepstral Formant Shifter!
+                if (max_st_diff > 0.015f) {
+                    apply_td_psola_region(
+                        take.raw_audio.data() + s_samp,
+                        rlen,
+                        take.smooth_midi,
+                        take.edited_midi,
+                        blob.start_frame,
+                        0.0f,
+                        resyn
+                    );
+                } else {
+                    resyn.assign(take.raw_audio.data() + s_samp, take.raw_audio.data() + s_samp + rlen);
+                }
+
+                // Phase 1 Upgrade: Pitch-adaptive cepstral spectral-envelope formant shift (exact bypass at 0 st)
+                if (std::abs(f_shift) > 0.05f) {
+                    vocal_dsp::apply_cepstral_formant_shift(
+                        resyn, f_shift, take.edited_midi, blob.start_frame, HOP_SAMPLES, SAMPLE_RATE, g_fftw_plan_mutex
+                    );
+                }
+
+                // Phase 1 Upgrade: Commit-edge phase alignment prevents level dips / combing at splice edges!
+                if (rlen > xfade * 3) {
+                    vocal_dsp::apply_commit_phase_alignment(
+                        pitched_audio.data() + s_samp, resyn,
+                        xfade / 2, rlen - xfade / 2, xfade / 2, 300
+                    );
+                }
+
+                // Phase 1 Upgrade: Interior-faded sibilance/breath protection keeps noise frames 100% original!
+                std::vector<float> noise_mask = vocal_dsp::build_noise_protection_mask(
+                    take.zones, blob.start_frame, blob.end_frame, HOP_SAMPLES, rlen, xfade
                 );
+
                 for (int i = 0; i < rlen; ++i) {
                     float w = 1.0f;
                     if (i < xfade) w = 0.5f * (1.0f - std::cos(PI_F * i / static_cast<float>(xfade)));
-                    if (i >= rlen - xfade) w = 0.5f * (1.0f - std::cos(PI_F * (rlen - 1 - i) / static_cast<float>(xfade)));
-                    pitched_audio[s_samp + i] = pitched_audio[s_samp + i] * (1.0f - w) + (resyn[i] * g_lin) * w;
+                    if (i >= rlen - xfade) w = std::min(w, 0.5f * (1.0f - std::cos(PI_F * (rlen - 1 - i) / static_cast<float>(xfade))));
+                    float eff_w = w * noise_mask[static_cast<size_t>(i)];
+                    float dry = pitched_audio[s_samp + i];
+                    float orig_scaled = dry * (1.0f + w * (g_lin - 1.0f));
+                    pitched_audio[s_samp + i] = orig_scaled * (1.0f - eff_w) + (resyn[i] * g_lin) * eff_w;
                 }
             } else if (std::abs(blob.gain_db) > 0.05f) {
                 for (int i = 0; i < rlen; ++i) {
                     float w = 1.0f;
                     if (i < xfade) w = 0.5f * (1.0f - std::cos(PI_F * i / static_cast<float>(xfade)));
-                    if (i >= rlen - xfade) w = 0.5f * (1.0f - std::cos(PI_F * (rlen - 1 - i) / static_cast<float>(xfade)));
+                    if (i >= rlen - xfade) w = std::min(w, 0.5f * (1.0f - std::cos(PI_F * (rlen - 1 - i) / static_cast<float>(xfade))));
                     pitched_audio[s_samp + i] *= (1.0f + w * (g_lin - 1.0f));
+                }
+            }
+
+            // Phase 4 Upgrade: Vowel-Preserving BlobTimeMap when user trims blob start/end edges!
+            if (std::abs(blob.time_start_offset_ms) > 1.0f || std::abs(blob.time_end_offset_ms) > 1.0f) {
+                int src_f0 = (blob.onset_start_frame >= 0) ? blob.onset_start_frame : blob.start_frame;
+                int src_f1 = (blob.coda_end_frame > blob.end_frame) ? blob.coda_end_frame : blob.end_frame;
+                int d_start_f = static_cast<int>(std::lround(blob.time_start_offset_ms / (HOP_SEC * 1000.0f)));
+                int d_end_f = static_cast<int>(std::lround(blob.time_end_offset_ms / (HOP_SEC * 1000.0f)));
+                int dst_f0 = std::clamp(src_f0 + d_start_f, 0, std::max(0, take.num_frames - 4));
+                int dst_f1 = std::clamp(src_f1 + d_end_f, dst_f0 + 4, take.num_frames);
+
+                auto tmap = vocal_dsp::BlobTimeMap::build(
+                    take.zones, src_f0, src_f1,
+                    static_cast<double>(dst_f0), static_cast<double>(dst_f1), 0.30
+                );
+                int dst_s0 = std::max(0, dst_f0 * HOP_SAMPLES);
+                int dst_s1 = std::min(static_cast<int>(pitched_audio.size()), dst_f1 * HOP_SAMPLES + FFT_SIZE / 2);
+                int dst_len = dst_s1 - dst_s0;
+                if (dst_len >= 128 && !tmap.segments().empty()) {
+                    std::vector<float> local_map(static_cast<size_t>(take.num_frames));
+                    for (int f = 0; f < take.num_frames; ++f) local_map[static_cast<size_t>(f)] = static_cast<float>(f);
+                    for (int f = dst_f0; f < dst_f1 && f < take.num_frames; ++f) {
+                        local_map[static_cast<size_t>(f)] = static_cast<float>(tmap.source_at(static_cast<double>(f) + 0.5) - 0.5);
+                    }
+                    std::vector<float> warped;
+                    synthesize_wsola_warped(
+                        pitched_audio.data(), static_cast<int>(pitched_audio.size()),
+                        local_map, dst_s0, dst_s1, take.track_mode == TrackMode::BassMono, warped
+                    );
+                    if (static_cast<int>(warped.size()) == dst_len) {
+                        for (int i = 0; i < dst_len; ++i) {
+                            float w = 1.0f;
+                            if (i < xfade) w = 0.5f * (1.0f - std::cos(PI_F * i / static_cast<float>(xfade)));
+                            if (i >= dst_len - xfade) w = std::min(w, 0.5f * (1.0f - std::cos(PI_F * (dst_len - 1 - i) / static_cast<float>(xfade))));
+                            pitched_audio[dst_s0 + i] = pitched_audio[dst_s0 + i] * (1.0f - w) + warped[i] * w;
+                        }
+                    }
                 }
             }
         }
@@ -2197,8 +2345,12 @@ void render_take(Take& take, const Take* guide, int32_t root_pc, int32_t scale_k
     // 3. Step B — Consonant-Protected 3-Zone Time Alignment, Breath Tamer, Tail Gate & Sibilant Ducking!
     const bool do_warp = (!take.is_guide && take.align_enabled && guide && !take.dtw_map_src.empty());
     if (!do_warp) {
-        // Apply Feature 1 (Breath Level Tamer) AND Feature 2 (Match Guide Tail Gate) even when align is bypassed!
-        const bool do_breath = (take.breath_gain_db < -0.05f && !take.zones.empty());
+        // Apply Feature 1 (Breath Level Tamer + per-BreathBlob overrides) AND Feature 2 (Match Guide Tail Gate)!
+        bool has_breath_blob_edits = false;
+        for (const auto& bb : take.breaths) {
+            if (std::abs(bb.gain_db) > 0.05f) { has_breath_blob_edits = true; break; }
+        }
+        const bool do_breath = ((take.breath_gain_db < -0.05f && !take.zones.empty()) || has_breath_blob_edits);
         const bool do_tail_gate = (!take.is_guide && take.match_guide_tail && guide && guide->num_frames > 0);
         if (do_breath || do_tail_gate) {
             const int n_s = static_cast<int>(pitched_audio.size());
@@ -2207,10 +2359,19 @@ void render_take(Take& take, const Take* guide, int32_t root_pc, int32_t scale_k
             std::vector<float> frame_gain(static_cast<size_t>(n_f), 1.0f);
 
             if (do_breath) {
-                for (int fr = 0; fr < n_f; ++fr) {
-                    if (fr < static_cast<int>(take.zones.size()) && take.zones[static_cast<size_t>(fr)] == ZONE_BREATH) {
-                        frame_gain[static_cast<size_t>(fr)] *= bg;
+                if (take.breath_gain_db < -0.05f) {
+                    for (int fr = 0; fr < n_f; ++fr) {
+                        if (fr < static_cast<int>(take.zones.size()) && take.zones[static_cast<size_t>(fr)] == ZONE_BREATH) {
+                            frame_gain[static_cast<size_t>(fr)] *= bg;
+                        }
                     }
+                }
+                for (const auto& bb : take.breaths) {
+                    if (std::abs(bb.gain_db) <= 0.05f) continue;
+                    float ind_g = db_to_lin(std::clamp(bb.gain_db, -24.0f, 6.0f));
+                    int b0 = std::clamp(bb.start_frame, 0, n_f);
+                    int b1 = std::clamp(bb.end_frame, b0, n_f);
+                    for (int fr = b0; fr < b1; ++fr) frame_gain[static_cast<size_t>(fr)] *= ind_g;
                 }
             }
             if (do_tail_gate) {
@@ -2393,8 +2554,12 @@ void render_take(Take& take, const Take* guide, int32_t root_pc, int32_t scale_k
         add_room_tone(out, gap_start, out_len, take.noise_floor_rms, static_cast<uint32_t>(take.id * 97 + gap_start));
     }
 
-    // Feature 1 (Breath Level Tamer) & Feature 2 (Match Guide Tail Gate) post-warp smooth envelope pass!
-    const bool do_breath = (take.breath_gain_db < -0.05f && !take.zones.empty());
+    // Feature 1 (Breath Level Tamer + per-BreathBlob overrides) & Feature 2 (Match Guide Tail Gate) post-warp pass!
+    bool has_breath_blob_edits_w = false;
+    for (const auto& bb : take.breaths) {
+        if (std::abs(bb.gain_db) > 0.05f) { has_breath_blob_edits_w = true; break; }
+    }
+    const bool do_breath = ((take.breath_gain_db < -0.05f && !take.zones.empty()) || has_breath_blob_edits_w);
     const bool do_tail_gate = (!take.is_guide && take.match_guide_tail && guide && guide->num_frames > 0);
     if (do_breath || do_tail_gate) {
         const float breath_g = db_to_lin(std::clamp(take.breath_gain_db, -24.0f, 0.0f));
@@ -2406,11 +2571,19 @@ void render_take(Take& take, const Take* guide, int32_t root_pc, int32_t scale_k
             for (int fr = 0; fr < M; ++fr) {
                 int ms = std::clamp(static_cast<int>(std::round(take.dtw_map_src[static_cast<size_t>(fr)])),
                                     0, std::max(0, take.num_frames - 1));
-                bool is_br = (ms < static_cast<int>(take.zones.size()) && take.zones[static_cast<size_t>(ms)] == ZONE_BREATH);
-                if (!is_br && fr < guide->num_frames && guide->zones[static_cast<size_t>(fr)] == ZONE_BREATH) {
-                    is_br = true;
+                if (take.breath_gain_db < -0.05f) {
+                    bool is_br = (ms < static_cast<int>(take.zones.size()) && take.zones[static_cast<size_t>(ms)] == ZONE_BREATH);
+                    if (!is_br && fr < guide->num_frames && guide->zones[static_cast<size_t>(fr)] == ZONE_BREATH) {
+                        is_br = true;
+                    }
+                    if (is_br) frame_gain[static_cast<size_t>(fr)] *= breath_g;
                 }
-                if (is_br) frame_gain[static_cast<size_t>(fr)] *= breath_g;
+                for (const auto& bb : take.breaths) {
+                    if (std::abs(bb.gain_db) > 0.05f && ms >= bb.start_frame && ms < bb.end_frame) {
+                        frame_gain[static_cast<size_t>(fr)] *= db_to_lin(std::clamp(bb.gain_db, -24.0f, 6.0f));
+                        break;
+                    }
+                }
             }
         }
 
@@ -2614,7 +2787,7 @@ void auto_pick_swipe_comp(Session& session, double beats_per_slice) {
         float max_bar_rms = 0.0f;
         for (int ti = 0; ti < static_cast<int>(session.takes.size()); ++ti) {
             const auto& tk = session.takes[ti];
-            if (tk.is_harmony_clone || tk.muted) continue;
+            if (tk.is_harmony_clone || tk.muted || tk.trashed) continue;
             const auto& buf = tk.rendered_audio.empty() ? tk.raw_audio : tk.rendered_audio;
             if (s0 >= static_cast<int64_t>(buf.size())) continue;
             int64_t e = std::min<int64_t>(s1, static_cast<int64_t>(buf.size()));
@@ -2626,7 +2799,7 @@ void auto_pick_swipe_comp(Session& session, double beats_per_slice) {
 
         for (int ti = 0; ti < static_cast<int>(session.takes.size()); ++ti) {
             const auto& tk = session.takes[ti];
-            if (tk.is_harmony_clone || tk.muted) continue;
+            if (tk.is_harmony_clone || tk.muted || tk.trashed) continue;
             const auto& buf = tk.rendered_audio.empty() ? tk.raw_audio : tk.rendered_audio;
             if (s0 >= static_cast<int64_t>(buf.size())) continue;
             int64_t e = std::min<int64_t>(s1, static_cast<int64_t>(buf.size()));
@@ -2661,6 +2834,10 @@ void auto_pick_swipe_comp(Session& session, double beats_per_slice) {
             float lag = tk.is_guide ? 0.0f : tk.metrics.after_lag_ms;
 
             float sc = nova_align_score_comp_region(ik_ratio, lag, snr_db, pk);
+            if (tk.vocal_audit.valid) {
+                sc += 0.08f * (((tk.vocal_audit.diction_score + tk.vocal_audit.vowel_score) * 0.5f) - 80.0f);
+            }
+            if (tk.starred) sc += 8.0f;
             if (sc > best_score) {
                 best_score = sc;
                 best_ti = ti;
@@ -3388,23 +3565,1528 @@ bool export_take_to_midi(const Session& session, int take_idx, const std::string
     return true;
 }
 
-bool save_session_json(const Session& session, const std::string& path, std::string* err) {
-    std::ofstream ofs(path);
-    if (!ofs) {
-        if (err) *err = "Cannot open session file for write: " + path;
+namespace {
+
+// Pure C++20 SHA-256 (FIPS 180-4) for compact 16-hex audio integrity fingerprints
+std::string sha256_hex_16(const uint8_t* data, size_t len) {
+    static const uint32_t K[64] = {
+        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+    };
+    auto ror = [](uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); };
+    uint32_t h[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    auto process_block = [&](const uint8_t blk[64]) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (static_cast<uint32_t>(blk[i * 4]) << 24) |
+                   (static_cast<uint32_t>(blk[i * 4 + 1]) << 16) |
+                   (static_cast<uint32_t>(blk[i * 4 + 2]) << 8) |
+                   static_cast<uint32_t>(blk[i * 4 + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            uint32_t s0 = ror(w[i - 15], 7) ^ ror(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            uint32_t s1 = ror(w[i - 2], 17) ^ ror(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (int i = 0; i < 64; ++i) {
+            uint32_t S1 = ror(e, 6) ^ ror(e, 11) ^ ror(e, 25);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t t1 = hh + S1 + ch + K[i] + w[i];
+            uint32_t S0 = ror(a, 2) ^ ror(a, 13) ^ ror(a, 22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + maj;
+            hh = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    };
+
+    size_t pos = 0;
+    while (pos + 64 <= len) {
+        process_block(data + pos);
+        pos += 64;
+    }
+    uint8_t tail[128]{};
+    size_t rem = len - pos;
+    if (rem > 0) std::memcpy(tail, data + pos, rem);
+    tail[rem] = 0x80u;
+    size_t pad_blocks = (rem >= 56) ? 2 : 1;
+    uint64_t bit_len = static_cast<uint64_t>(len) * 8ULL;
+    size_t end = pad_blocks * 64;
+    for (int i = 0; i < 8; ++i) {
+        tail[end - 1 - i] = static_cast<uint8_t>((bit_len >> (i * 8)) & 0xFFu);
+    }
+    process_block(tail);
+    if (pad_blocks == 2) process_block(tail + 64);
+
+    char out[17];
+    std::snprintf(out, sizeof(out), "%08x%08x", h[0], h[1]);
+    return std::string(out);
+}
+
+bool blob_has_user_edits(const PitchBlob& b) {
+    return std::fabs(b.pitch_offset_st) > 1e-3f ||
+           std::fabs(b.pitch_snap_pct) > 1e-3f ||
+           std::fabs(b.drift_smooth_pct) > 1e-3f ||
+           std::fabs(b.vibrato_scale_pct - 100.0f) > 1e-2f ||
+           std::fabs(b.vib_add_depth_c) > 1e-3f ||
+           std::fabs(b.formant_shift_st) > 1e-3f ||
+           std::fabs(b.gain_db) > 1e-3f ||
+           std::fabs(b.time_start_offset_ms) > 1e-3f ||
+           std::fabs(b.time_end_offset_ms) > 1e-3f ||
+           std::fabs(b.transition_pct - 35.0f) > 1e-2f;
+}
+
+void apply_blob_deltas_to_take(Take& tk, const std::vector<BlobDelta>& deltas) {
+    if (deltas.empty()) return;
+    for (const auto& d : deltas) {
+        int target = -1;
+        if (d.blob_index >= 0 && d.blob_index < static_cast<int>(tk.blobs.size())) {
+            const auto& b = tk.blobs[static_cast<size_t>(d.blob_index)];
+            if (d.end_frame <= d.start_frame ||
+                (std::abs(b.start_frame - d.start_frame) <= 12 && std::abs(b.end_frame - d.end_frame) <= 12)) {
+                target = d.blob_index;
+            }
+        }
+        if (target < 0 && d.end_frame > d.start_frame) {
+            int best_ov = 0;
+            for (int i = 0; i < static_cast<int>(tk.blobs.size()); ++i) {
+                int ov = std::min(tk.blobs[static_cast<size_t>(i)].end_frame, d.end_frame) -
+                         std::max(tk.blobs[static_cast<size_t>(i)].start_frame, d.start_frame);
+                if (ov > best_ov) { best_ov = ov; target = i; }
+            }
+        }
+        if (target < 0 && tk.blobs.empty()) {
+            PitchBlob pb;
+            pb.start_frame = d.start_frame;
+            pb.end_frame = d.end_frame;
+            pb.orig_midi = d.orig_midi;
+            tk.blobs.push_back(pb);
+            target = static_cast<int>(tk.blobs.size()) - 1;
+        }
+        if (target >= 0) {
+            auto& b = tk.blobs[static_cast<size_t>(target)];
+            b.pitch_offset_st = d.pitch_offset_st;
+            b.pitch_snap_pct = d.pitch_snap_pct;
+            b.drift_smooth_pct = d.drift_smooth_pct;
+            b.vibrato_scale_pct = d.vibrato_scale_pct;
+            b.vib_add_depth_c = d.vib_add_depth_c;
+            b.vib_add_rate_hz = d.vib_add_rate_hz;
+            b.vib_add_delay_ms = d.vib_add_delay_ms;
+            b.formant_shift_st = d.formant_shift_st;
+            b.gain_db = d.gain_db;
+            b.time_start_offset_ms = d.time_start_offset_ms;
+            b.time_end_offset_ms = d.time_end_offset_ms;
+            b.transition_pct = d.transition_pct;
+        }
+    }
+}
+
+void write_mic_coaching_json(std::ostringstream& os, const MicCoaching& mc) {
+    os << "{\"delivery_mode\":\"" << json_escape(mc.delivery_mode)
+       << "\",\"distance_in\":\"" << json_escape(mc.distance_in)
+       << "\",\"angle_deg\":\"" << json_escape(mc.angle_deg)
+       << "\",\"hpf_300hz_on\":" << (mc.hpf_300hz_on ? "true" : "false")
+       << ",\"pad_20db_on\":" << (mc.pad_20db_on ? "true" : "false")
+       << ",\"preamp_gain_hint\":\"" << json_escape(mc.preamp_gain_hint)
+       << "\",\"technique_cue\":\"" << json_escape(mc.technique_cue) << "\"}";
+}
+
+void parse_mic_coaching_json(const JsonVal* obj, MicCoaching& mc) {
+    if (!obj || obj->type != JsonVal::Object) return;
+    if (!obj->str("delivery_mode").empty()) mc.delivery_mode = obj->str("delivery_mode");
+    if (!obj->str("distance_in").empty()) mc.distance_in = obj->str("distance_in");
+    if (!obj->str("angle_deg").empty()) mc.angle_deg = obj->str("angle_deg");
+    mc.hpf_300hz_on = obj->boolean("hpf_300hz_on", mc.hpf_300hz_on);
+    mc.pad_20db_on = obj->boolean("pad_20db_on", mc.pad_20db_on);
+    if (!obj->str("preamp_gain_hint").empty()) mc.preamp_gain_hint = obj->str("preamp_gain_hint");
+    if (!obj->str("technique_cue").empty()) mc.technique_cue = obj->str("technique_cue");
+}
+
+void write_phrase_audit_array_json(std::ostringstream& os, const std::vector<PhraseAuditOverlay>& overlays) {
+    os << "[";
+    for (size_t i = 0; i < overlays.size(); ++i) {
+        const auto& ov = overlays[i];
+        if (i > 0) os << ",";
+        os << "{\"start_beat\":" << ov.start_beat
+           << ",\"end_beat\":" << ov.end_beat
+           << ",\"verdict\":\"" << json_escape(ov.verdict)
+           << "\",\"diction_score\":" << ov.diction_score
+           << ",\"vowel_score\":" << ov.vowel_score
+           << ",\"short_cue\":\"" << json_escape(ov.short_cue)
+           << "\",\"fx_rack_hint\":\"" << json_escape(ov.fx_rack_hint)
+           << "\",\"mic_flag\":\"" << json_escape(ov.mic_flag) << "\"}";
+    }
+    os << "]";
+}
+
+void parse_phrase_audit_array_json(const JsonVal* arr, std::vector<PhraseAuditOverlay>& out) {
+    if (!arr || arr->type != JsonVal::Array) return;
+    out.clear();
+    for (const auto& o : arr->arr) {
+        if (o.type != JsonVal::Object) continue;
+        PhraseAuditOverlay ov;
+        ov.start_beat = o.num("start_beat", 0.0);
+        ov.end_beat = o.num("end_beat", 0.0);
+        ov.verdict = o.str("verdict", "KEEP");
+        ov.diction_score = static_cast<float>(o.num("diction_score", 100.0));
+        ov.vowel_score = static_cast<float>(o.num("vowel_score", 100.0));
+        ov.short_cue = o.str("short_cue");
+        ov.fx_rack_hint = o.str("fx_rack_hint");
+        ov.mic_flag = o.str("mic_flag");
+        out.push_back(std::move(ov));
+    }
+}
+
+void write_vocal_guide_json_into(std::ostringstream& os, const VocalGuide& vg) {
+    os << "{\"active_variation_id\":\"" << json_escape(vg.active_variation_id)
+       << "\",\"active_layer_id\":\"" << json_escape(vg.active_layer_id)
+       << "\",\"guide_synth_mode\":\"" << guide_synth_mode_name(vg.guide_synth_mode)
+       << "\",\"guide_synth_timbre\":\"" << guide_synth_timbre_name(vg.guide_synth_timbre)
+       << "\",\"guide_gain_db\":" << vg.guide_gain_db
+       << ",\"tolerance_cents\":" << vg.tolerance_cents
+       << ",\"hear_lead_on_harmony\":" << (vg.hear_lead_on_harmony ? "true" : "false")
+       << ",\"default_mic_coaching\":";
+    write_mic_coaching_json(os, vg.default_mic_coaching);
+    os << ",\"variations\":[";
+    for (size_t vi = 0; vi < vg.variations.size(); ++vi) {
+        const auto& v = vg.variations[vi];
+        if (vi > 0) os << ",";
+        os << "{\"id\":\"" << json_escape(v.id)
+           << "\",\"name\":\"" << json_escape(v.name)
+           << "\",\"source\":\"" << json_escape(v.source)
+           << "\",\"vibe_tags\":[";
+        for (size_t ti = 0; ti < v.vibe_tags.size(); ++ti) {
+            if (ti > 0) os << ",";
+            os << "\"" << json_escape(v.vibe_tags[ti]) << "\"";
+        }
+        os << "],\"metrics\":{\"prosody_score\":" << v.metrics.prosody_score
+           << ",\"chord_tone_ratio\":" << v.metrics.chord_tone_ratio
+           << ",\"max_midi\":" << v.metrics.max_midi
+           << "},\"layers\":[";
+        for (size_t li = 0; li < v.layers.size(); ++li) {
+            const auto& l = v.layers[li];
+            if (li > 0) os << ",";
+            os << "{\"id\":\"" << json_escape(l.id)
+               << "\",\"role\":\"" << json_escape(l.role)
+               << "\",\"name\":\"" << json_escape(l.name)
+               << "\",\"default_pan\":" << l.default_pan
+               << ",\"default_gain_db\":" << l.default_gain_db
+               << ",\"delivery\":\"" << json_escape(l.delivery)
+               << "\",\"muted\":" << (l.muted ? "true" : "false")
+               << ",\"solo\":" << (l.solo ? "true" : "false")
+               << ",\"ghost_overlay\":" << (l.ghost_overlay ? "true" : "false")
+               << ",\"phrases\":[";
+            for (size_t pi = 0; pi < l.phrases.size(); ++pi) {
+                const auto& ph = l.phrases[pi];
+                if (pi > 0) os << ",";
+                os << "{\"id\":\"" << json_escape(ph.id)
+                   << "\",\"section\":\"" << json_escape(ph.section)
+                   << "\",\"bar\":" << ph.bar
+                   << ",\"bars\":" << ph.bars
+                   << ",\"entry_class\":\"" << json_escape(ph.entry_class)
+                   << "\",\"contour\":\"" << json_escape(ph.contour)
+                   << "\",\"lyric_display\":\"" << json_escape(ph.lyric_display)
+                   << "\",\"mic_coaching\":";
+                write_mic_coaching_json(os, ph.mic_coaching);
+                os << ",\"syllables\":[";
+                for (size_t si = 0; si < ph.syllables.size(); ++si) {
+                    const auto& sy = ph.syllables[si];
+                    if (si > 0) os << ",";
+                    os << "{\"text\":\"" << json_escape(sy.text)
+                       << "\",\"word_idx\":" << sy.word_idx
+                       << ",\"syl_idx\":" << sy.syl_idx
+                       << ",\"p_center_beat\":" << sy.p_center_beat
+                       << ",\"pre_beat_offset_ms\":" << sy.pre_beat_offset_ms
+                       << ",\"duration_beats\":" << sy.duration_beats
+                       << ",\"midi_pitch\":" << sy.midi_pitch
+                       << ",\"stress\":" << sy.stress
+                       << ",\"vowel\":\"" << json_escape(sy.vowel)
+                       << "\",\"vowel_class\":\"" << json_escape(sy.vowel_class)
+                       << "\",\"onset_c\":\"" << json_escape(sy.onset_c)
+                       << "\",\"coda_c\":\"" << json_escape(sy.coda_c)
+                       << "\",\"is_pickup\":" << (sy.is_pickup ? "true" : "false")
+                       << ",\"is_anticipation\":" << (sy.is_anticipation ? "true" : "false")
+                       << ",\"vibrato_target\":" << (sy.vibrato_target ? "true" : "false")
+                       << ",\"breath_after_beats\":" << sy.breath_after_beats
+                       << ",\"vowel_mod_hint\":\"" << json_escape(sy.vowel_mod_hint) << "\"}";
+                }
+                os << "]}";
+            }
+            os << "]}";
+        }
+        os << "]}";
+    }
+    os << "],\"active_redo_overlays\":";
+    write_phrase_audit_array_json(os, vg.active_redo_overlays);
+    os << "}";
+}
+
+void parse_vocal_guide_json_from(const JsonVal* obj, VocalGuide& vg) {
+    if (!obj || obj->type != JsonVal::Object) return;
+    vg.active_variation_id = obj->str("active_variation_id", vg.active_variation_id);
+    vg.active_layer_id = obj->str("active_layer_id", vg.active_layer_id.empty() ? "lead" : vg.active_layer_id);
+
+    std::string gsm = obj->str("guide_synth_mode");
+    if (gsm == "off") vg.guide_synth_mode = GuideSynthMode::Off;
+    else if (gsm == "always_on") vg.guide_synth_mode = GuideSynthMode::AlwaysOn;
+    else if (gsm == "auto_duck") vg.guide_synth_mode = GuideSynthMode::AutoDuck;
+
+    std::string gst = obj->str("guide_synth_timbre");
+    if (gst == "formant_bright") vg.guide_synth_timbre = GuideSynthTimbre::FormantBright;
+    else if (gst == "soft_bell") vg.guide_synth_timbre = GuideSynthTimbre::SoftBell;
+    else if (gst == "formant_warm") vg.guide_synth_timbre = GuideSynthTimbre::FormantWarm;
+
+    vg.guide_gain_db = static_cast<float>(obj->num("guide_gain_db", vg.guide_gain_db));
+    vg.tolerance_cents = static_cast<float>(obj->num("tolerance_cents", vg.tolerance_cents));
+    vg.hear_lead_on_harmony = obj->boolean("hear_lead_on_harmony", vg.hear_lead_on_harmony);
+    parse_mic_coaching_json(obj->get("default_mic_coaching"), vg.default_mic_coaching);
+
+    if (const JsonVal* v_arr = obj->get("variations"); v_arr && v_arr->type == JsonVal::Array) {
+        vg.variations.clear();
+        for (const auto& vo : v_arr->arr) {
+            if (vo.type != JsonVal::Object) continue;
+            VocalVariation v;
+            v.id = vo.str("id", "var_a");
+            v.name = vo.str("name", v.id);
+            v.source = vo.str("source", "ai:nova");
+            if (const JsonVal* tags = vo.get("vibe_tags"); tags && tags->type == JsonVal::Array) {
+                for (const auto& t : tags->arr) {
+                    if (t.type == JsonVal::String) v.vibe_tags.push_back(t.sval);
+                }
+            }
+            if (const JsonVal* mo = vo.get("metrics"); mo && mo->type == JsonVal::Object) {
+                v.metrics.prosody_score = static_cast<float>(mo->num("prosody_score", 0.0));
+                v.metrics.chord_tone_ratio = static_cast<float>(mo->num("chord_tone_ratio", 0.0));
+                v.metrics.max_midi = static_cast<int>(mo->num("max_midi", 65));
+            }
+            if (const JsonVal* l_arr = vo.get("layers"); l_arr && l_arr->type == JsonVal::Array) {
+                for (const auto& lo : l_arr->arr) {
+                    if (lo.type != JsonVal::Object) continue;
+                    VocalLayer l;
+                    l.id = lo.str("id", "lead");
+                    l.role = lo.str("role", l.id);
+                    l.name = lo.str("name", l.id);
+                    l.default_pan = static_cast<float>(lo.num("default_pan", 0.0));
+                    l.default_gain_db = static_cast<float>(lo.num("default_gain_db", 0.0));
+                    l.delivery = lo.str("delivery", "sung_chest_mix");
+                    l.muted = lo.boolean("muted", false);
+                    l.solo = lo.boolean("solo", false);
+                    l.ghost_overlay = lo.boolean("ghost_overlay", false);
+                    if (const JsonVal* p_arr = lo.get("phrases"); p_arr && p_arr->type == JsonVal::Array) {
+                        for (const auto& po : p_arr->arr) {
+                            if (po.type != JsonVal::Object) continue;
+                            VocalPhrase ph;
+                            ph.id = po.str("id");
+                            ph.section = po.str("section", "verse");
+                            ph.bar = static_cast<int>(po.num("bar", 1));
+                            ph.bars = static_cast<int>(po.num("bars", 2));
+                            ph.entry_class = po.str("entry_class", "on_beat_1");
+                            ph.contour = po.str("contour", "arch");
+                            ph.lyric_display = po.str("lyric_display");
+                            parse_mic_coaching_json(po.get("mic_coaching"), ph.mic_coaching);
+                            if (const JsonVal* s_arr = po.get("syllables"); s_arr && s_arr->type == JsonVal::Array) {
+                                for (const auto& so : s_arr->arr) {
+                                    if (so.type != JsonVal::Object) continue;
+                                    VocalSyllable sy;
+                                    sy.text = so.str("text");
+                                    sy.word_idx = static_cast<int>(so.num("word_idx", 0));
+                                    sy.syl_idx = static_cast<int>(so.num("syl_idx", 0));
+                                    sy.p_center_beat = so.num("p_center_beat", 0.0);
+                                    sy.pre_beat_offset_ms = static_cast<float>(so.num("pre_beat_offset_ms", 0.0));
+                                    sy.duration_beats = so.num("duration_beats", 0.5);
+                                    sy.midi_pitch = static_cast<float>(so.num("midi_pitch", 60.0));
+                                    sy.stress = static_cast<int>(so.num("stress", 0));
+                                    sy.vowel = so.str("vowel");
+                                    sy.vowel_class = so.str("vowel_class");
+                                    sy.onset_c = so.str("onset_c");
+                                    sy.coda_c = so.str("coda_c");
+                                    sy.is_pickup = so.boolean("is_pickup", false);
+                                    sy.is_anticipation = so.boolean("is_anticipation", false);
+                                    sy.vibrato_target = so.boolean("vibrato_target", false);
+                                    sy.breath_after_beats = static_cast<float>(so.num("breath_after_beats", 0.0));
+                                    sy.vowel_mod_hint = so.str("vowel_mod_hint");
+                                    ph.syllables.push_back(std::move(sy));
+                                }
+                            }
+                            l.phrases.push_back(std::move(ph));
+                        }
+                    }
+                    v.layers.push_back(std::move(l));
+                }
+            }
+            vg.variations.push_back(std::move(v));
+        }
+    }
+    parse_phrase_audit_array_json(obj->get("active_redo_overlays"), vg.active_redo_overlays);
+}
+
+} // namespace
+
+std::string generate_session_uuid() {
+    std::random_device rd;
+    uint64_t t = static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    std::mt19937_64 rng(rd() ^ (t << 17));
+    uint64_t a = (rng() & 0xFFFFFFFFFFFF0FFFULL) | 0x0000000000004000ULL;
+    uint64_t b = (rng() & 0x3FFFFFFFFFFFFFFFULL) | 0x8000000000000000ULL;
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "%08x-%04x-%04x-%04x-%012llx",
+                  static_cast<uint32_t>(a >> 32),
+                  static_cast<uint32_t>((a >> 16) & 0xFFFFu),
+                  static_cast<uint32_t>(a & 0xFFFFu),
+                  static_cast<uint32_t>(b >> 48),
+                  static_cast<unsigned long long>(b & 0xFFFFFFFFFFFFULL));
+    return std::string(buf);
+}
+
+std::string compute_audio_sha256_16(const std::vector<float>& mono) {
+    if (mono.empty()) return "";
+    return sha256_hex_16(reinterpret_cast<const uint8_t*>(mono.data()), mono.size() * sizeof(float));
+}
+
+bool compress_zlib(const std::string& raw, std::vector<uint8_t>& out_comp) {
+    out_comp.clear();
+    if (raw.empty()) return true;
+    uLongf dest_len = compressBound(static_cast<uLong>(raw.size()));
+    out_comp.resize(dest_len);
+    if (compress2(out_comp.data(), &dest_len,
+                  reinterpret_cast<const Bytef*>(raw.data()), static_cast<uLong>(raw.size()),
+                  Z_DEFAULT_COMPRESSION) != Z_OK) {
+        out_comp.clear();
         return false;
     }
+    out_comp.resize(dest_len);
+    return true;
+}
+
+bool decompress_zlib(const uint8_t* comp, size_t comp_len, size_t expected_raw_len, std::string& out_raw) {
+    out_raw.clear();
+    if (!comp || comp_len == 0 || expected_raw_len == 0) return false;
+    if (expected_raw_len > 16u * 1024u * 1024u) return false;
+    out_raw.resize(expected_raw_len);
+    uLongf dest_len = static_cast<uLongf>(expected_raw_len);
+    if (uncompress(reinterpret_cast<Bytef*>(out_raw.data()), &dest_len,
+                   comp, static_cast<uLong>(comp_len)) != Z_OK) {
+        out_raw.clear();
+        return false;
+    }
+    out_raw.resize(dest_len);
+    return true;
+}
+
+bool persist_take_wav_dual(const Session& session, Take& take, std::string* err) {
+    if (take.raw_audio.empty()) {
+        if (err) *err = "No raw audio to persist";
+        return false;
+    }
+    namespace fs = std::filesystem;
+    std::string uuid = session.session_uuid.empty() ? generate_session_uuid() : session.session_uuid;
+    std::string short_uuid = uuid.substr(0, std::min<size_t>(8, uuid.size()));
+    std::string layer = take.layer_id.empty() ? "take" : take.layer_id;
+    for (char& c : layer) {
+        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '-') c = '_';
+    }
+    std::string fname = short_uuid + "_" + layer + "_t" + std::to_string(take.id) + ".wav";
+
+    // Strip leading timeline padding so persisted WAV starts cleanly at clip start
+    std::vector<float> clip_buf;
+    if (take.timeline_offset_samples > 0 && take.timeline_offset_samples < static_cast<int64_t>(take.raw_audio.size())) {
+        clip_buf.assign(take.raw_audio.begin() + take.timeline_offset_samples, take.raw_audio.end());
+    } else {
+        clip_buf = take.raw_audio;
+    }
+    take.sha256_16 = compute_audio_sha256_16(clip_buf);
+    take.sample_count = static_cast<int64_t>(clip_buf.size());
+
+    // 1. Always write to guaranteed local vault fallback (~/.local/share/nova-align/vault/<uuid>/)
+    const char* home = std::getenv("HOME");
+    fs::path vault_dir = home
+        ? (fs::path(home) / ".local" / "share" / "nova-align" / "vault" / uuid)
+        : (fs::path("/tmp/nova-align-vault") / uuid);
+    std::error_code ec;
+    fs::create_directories(vault_dir, ec);
+    fs::path vault_wav = vault_dir / fname;
+    if (!save_wav_24bit_48k(vault_wav.string(), clip_buf, err)) {
+        return false;
+    }
+    take.source_abs_fallback = vault_wav.string();
+
+    // 2. If Bitwig project_dir is known & exists, mirror into <project_dir>/recordings/nova-align/takes/
+    if (!session.project_dir.empty() && fs::exists(session.project_dir)) {
+        fs::path rel = fs::path("recordings") / "nova-align" / "takes" / fname;
+        fs::path proj_wav = fs::path(session.project_dir) / rel;
+        fs::create_directories(proj_wav.parent_path(), ec);
+        fs::remove(proj_wav, ec);
+        fs::create_hard_link(vault_wav, proj_wav, ec);
+        if (ec) {
+            ec.clear();
+            fs::copy_file(vault_wav, proj_wav, fs::copy_options::overwrite_existing, ec);
+        }
+        if (!ec) {
+            take.source_rel_path = rel.string();
+            take.source_wav_path = proj_wav.string();
+            return true;
+        }
+    }
+    take.source_wav_path = vault_wav.string();
+    return true;
+}
+
+std::string resolve_take_wav_path(const Session& session, const Take& take) {
+    namespace fs = std::filesystem;
+    if (!session.project_dir.empty() && !take.source_rel_path.empty()) {
+        fs::path p = fs::path(session.project_dir) / take.source_rel_path;
+        if (fs::exists(p)) return p.string();
+    }
+    if (!take.source_wav_path.empty() && fs::exists(take.source_wav_path)) {
+        return take.source_wav_path;
+    }
+    if (!take.source_abs_fallback.empty() && fs::exists(take.source_abs_fallback)) {
+        return take.source_abs_fallback;
+    }
+    return "";
+}
+
+bool load_take_audio_and_apply_deltas(const Session& session, Take& take, std::string* err) {
+    std::string path = resolve_take_wav_path(session, take);
+    if (path.empty()) {
+        if (err) *err = "WAV not found for take " + take.name;
+        return false;
+    }
+    std::vector<float> clip_audio;
+    if (!load_audio_file_mono_48k(path, clip_audio, err)) return false;
+
+    float saved_breath = take.breath_gain_db;
+    bool saved_tail = take.match_guide_tail;
+    auto saved_pins = take.warp_pins;
+    auto saved_chords = take.chords;
+
+    if (take.timeline_offset_samples > 0) {
+        take.raw_audio.assign(static_cast<size_t>(take.timeline_offset_samples), 0.0f);
+        take.raw_audio.insert(take.raw_audio.end(), clip_audio.begin(), clip_audio.end());
+    } else {
+        take.raw_audio = std::move(clip_audio);
+    }
+    take.source_wav_path = path;
+    take.audio_loaded = true;
+
+    analyze_take(take, session.key_root_pc, session.scale_kind);
+    take.breath_gain_db = saved_breath;
+    take.match_guide_tail = saved_tail;
+
+    if (!take.pending_blob_deltas.empty()) {
+        apply_blob_deltas_to_take(take, take.pending_blob_deltas);
+        take.pending_blob_deltas.clear();
+    }
+    if (!saved_chords.empty()) take.chords = std::move(saved_chords);
+    if (!saved_pins.empty()) take.warp_pins = std::move(saved_pins);
+    take.dirty_render = true;
+    return true;
+}
+
+void load_session_audio_async(Session& session, std::mutex& sess_mutex, std::function<void()> on_done) {
+    struct Job { int idx; std::string path; int64_t offset; int32_t root_pc; int32_t scale; };
+    std::vector<Job> jobs;
+    {
+        std::lock_guard<std::mutex> lk(sess_mutex);
+        for (int i = 0; i < static_cast<int>(session.takes.size()); ++i) {
+            const auto& tk = session.takes[static_cast<size_t>(i)];
+            if (tk.audio_loaded && !tk.raw_audio.empty()) continue;
+            std::string p = resolve_take_wav_path(session, tk);
+            if (!p.empty()) {
+                jobs.push_back({i, p, tk.timeline_offset_samples, session.key_root_pc, session.scale_kind});
+            }
+        }
+    }
+    if (jobs.empty()) {
+        if (on_done) on_done();
+        return;
+    }
+    std::thread([&session, &sess_mutex, jobs = std::move(jobs), on_done = std::move(on_done)]() {
+        for (const auto& jb : jobs) {
+            std::vector<float> clip;
+            if (!load_audio_file_mono_48k(jb.path, clip)) continue;
+            Take temp;
+            if (jb.offset > 0) {
+                temp.raw_audio.assign(static_cast<size_t>(jb.offset), 0.0f);
+                temp.raw_audio.insert(temp.raw_audio.end(), clip.begin(), clip.end());
+            } else {
+                temp.raw_audio = std::move(clip);
+            }
+            analyze_take(temp, jb.root_pc, jb.scale);
+            {
+                std::lock_guard<std::mutex> lk(sess_mutex);
+                if (jb.idx >= 0 && jb.idx < static_cast<int>(session.takes.size())) {
+                    auto& tk = session.takes[static_cast<size_t>(jb.idx)];
+                    tk.raw_audio = std::move(temp.raw_audio);
+                    tk.num_frames = temp.num_frames;
+                    tk.features = std::move(temp.features);
+                    tk.chroma = std::move(temp.chroma);
+                    tk.rms_db = std::move(temp.rms_db);
+                    tk.hf_ratio = std::move(temp.hf_ratio);
+                    tk.zcr = std::move(temp.zcr);
+                    tk.voiced_conf = std::move(temp.voiced_conf);
+                    tk.raw_midi = std::move(temp.raw_midi);
+                    tk.smooth_midi = std::move(temp.smooth_midi);
+                    tk.edited_midi = std::move(temp.edited_midi);
+                    tk.zones = std::move(temp.zones);
+                    tk.noise_floor_rms = temp.noise_floor_rms;
+                    if (tk.blobs.empty()) tk.blobs = std::move(temp.blobs);
+                    if (!tk.pending_blob_deltas.empty()) {
+                        apply_blob_deltas_to_take(tk, tk.pending_blob_deltas);
+                        tk.pending_blob_deltas.clear();
+                    }
+                    tk.audio_loaded = true;
+                    tk.dirty_render = true;
+                }
+            }
+        }
+        if (on_done) on_done();
+    }).detach();
+}
+
+// ---------------------------------------------------------------------------
+// Vocal Guide Scoring, Phrase-Boundary Guide-Aware Auto-Comp, Snap-to-Guide & Ceiling-Safe Harmony
+// ---------------------------------------------------------------------------
+GuideScore score_take_against_guide(const Session& session, const Take& take, const VocalLayer* layer) {
+    GuideScore gs;
+    if (!layer) {
+        layer = session.vocal_guide.find_layer(take.variation_id, take.layer_id);
+    }
+    if (!layer || take.num_frames <= 0 || take.smooth_midi.empty()) return gs;
+
+    const double bpm = std::max(40.0, session.bpm);
+    const double spb = 60.0 / bpm;
+    const float tol_c = std::max(15.0f, session.vocal_guide.tolerance_cents);
+
+    int total_syl = 0;
+    int hit_syl = 0;
+    double cents_err_sum = 0.0;
+    double pocket_ms_sum = 0.0;
+    int pocket_cnt = 0;
+
+    for (const auto& ph : layer->phrases) {
+        for (const auto& syl : ph.syllables) {
+            if (syl.midi_pitch <= 12.0f || syl.duration_beats <= 0.0) continue;
+            double t0_sec = (syl.p_center_beat - session.timeline_start_beat) * spb;
+            double t1_sec = (syl.p_center_beat + syl.duration_beats - session.timeline_start_beat) * spb;
+            int f0 = std::clamp(static_cast<int>(std::round(t0_sec / HOP_SEC)), 0, take.num_frames);
+            int f1 = std::clamp(static_cast<int>(std::round(t1_sec / HOP_SEC)), f0, take.num_frames);
+            if (f1 <= f0) continue;
+
+            std::vector<float> pitches;
+            for (int f = f0; f < f1; ++f) {
+                float m = (!take.edited_midi.empty() && f < static_cast<int>(take.edited_midi.size()))
+                    ? take.edited_midi[static_cast<size_t>(f)]
+                    : take.smooth_midi[static_cast<size_t>(f)];
+                if (m > 24.0f) pitches.push_back(m);
+            }
+            if (pitches.empty()) continue;
+
+            ++total_syl;
+            std::sort(pitches.begin(), pitches.end());
+            float med_m = pitches[pitches.size() / 2];
+            float abs_cents = std::fabs((med_m - syl.midi_pitch) * 100.0f);
+            cents_err_sum += abs_cents;
+            float eff_tol = syl.vibrato_target ? std::max(tol_c, 50.0f) : tol_c;
+            if (abs_cents <= eff_tol) ++hit_syl;
+
+            // Measure P-center vowel onset timing error within +/- 150ms search window around f0
+            int search_lo = std::max(0, f0 - 30);
+            int search_hi = std::min(take.num_frames - 1, f0 + 30);
+            int onset_f = -1;
+            for (int f = search_lo; f <= search_hi; ++f) {
+                bool is_v = (f < static_cast<int>(take.zones.size()) && take.zones[static_cast<size_t>(f)] == ZONE_VOWEL);
+                bool prev_v = (f > 0 && (f - 1) < static_cast<int>(take.zones.size()) &&
+                               take.zones[static_cast<size_t>(f - 1)] == ZONE_VOWEL);
+                if (is_v && !prev_v) {
+                    if (onset_f < 0 || std::abs(f - f0) < std::abs(onset_f - f0)) onset_f = f;
+                }
+            }
+            if (onset_f >= 0) {
+                pocket_ms_sum += std::fabs(static_cast<double>(onset_f - f0) * HOP_SEC * 1000.0);
+                ++pocket_cnt;
+            }
+        }
+    }
+
+    gs.scored_syllables = total_syl;
+    if (total_syl > 0) {
+        gs.pitch_pct = 100.0f * static_cast<float>(hit_syl) / static_cast<float>(total_syl);
+        gs.mean_cents_err = static_cast<float>(cents_err_sum / total_syl);
+        gs.pocket_ms = (pocket_cnt > 0) ? static_cast<float>(pocket_ms_sum / pocket_cnt) : 0.0f;
+        float pitch_s = std::clamp(1.0f - (gs.mean_cents_err / 100.0f), 0.0f, 1.0f);
+        float hit_s = gs.pitch_pct * 0.01f;
+        float pocket_s = std::clamp(1.0f - (gs.pocket_ms / 80.0f), 0.0f, 1.0f);
+        float clip_pen = (take.mic_diag.clip_samples >= 3) ? 0.15f : 0.0f;
+        gs.composite = std::clamp(0.35f * hit_s + 0.30f * pitch_s + 0.35f * pocket_s - clip_pen, 0.0f, 1.0f);
+    }
+    return gs;
+}
+
+std::vector<PhraseAuditOverlay> build_basic_phrase_audits(const Session& session, const Take& take) {
+    std::vector<PhraseAuditOverlay> out;
+    const VocalLayer* vlayer = session.vocal_guide.find_layer(take.variation_id, take.layer_id);
+    const double bpm = std::max(40.0, session.bpm);
+    const double spb = 60.0 / bpm;
+
+    // Ensure take-level C++ VocalAuditMetrics is available as baseline
+    VocalAuditMetrics take_va = take.vocal_audit;
+    if (!take_va.valid && !take.raw_audio.empty()) {
+        take_va = analyze_vocal_diction_and_vowels(
+            take.raw_audio, SAMPLE_RATE, static_cast<float>(bpm),
+            session.timeline_start_beat, &take.mic_diag, &take);
+    }
+
+    // Derive primary mic flag from 8-metric MicDiag
+    std::string base_mic_flag;
+    if (take.mic_diag.clip_samples >= 3 || take.mic_diag.peak_dbfs > -3.0f) base_mic_flag = "CLIP";
+    else if (take.mic_diag.plosive_count >= 2) base_mic_flag = "PLOSIVE";
+    else if (take.mic_diag.proximity_ratio_db > 8.5f) base_mic_flag = "PROX_BOOM";
+    else if (take.mic_diag.sibilance_ratio_db > 2.5f) base_mic_flag = "SIBILANT";
+    else if (take.mic_diag.room_decay_ms > 110.0f && take.mic_diag.rms_dbfs < -22.0f) base_mic_flag = "ROOM_BLEED";
+    else if (take.mic_diag.passaggio_sag_cents < -18.0f) base_mic_flag = "PASSAGGIO_SAG";
+
+    auto make_overlay = [&](double b0, double b1, const GuideScore& gs) {
+        PhraseAuditOverlay ov;
+        ov.start_beat = b0;
+        ov.end_beat = b1;
+
+        // Slice exact phrase audio for real C++ calibrated diction & vowel analysis
+        VocalAuditMetrics ph_va = take_va;
+        bool phrase_clipped = false;
+        if (!take.raw_audio.empty()) {
+            int64_t s0 = std::clamp<int64_t>(
+                static_cast<int64_t>(std::llround((b0 - session.timeline_start_beat) * spb * SAMPLE_RATE)),
+                0, static_cast<int64_t>(take.raw_audio.size()));
+            int64_t s1 = std::clamp<int64_t>(
+                static_cast<int64_t>(std::llround((b1 - session.timeline_start_beat) * spb * SAMPLE_RATE)),
+                s0, static_cast<int64_t>(take.raw_audio.size()));
+            if (s1 - s0 >= 2048) {
+                int consec = 0;
+                float slice_pk = 0.0f;
+                for (int64_t i = s0; i < s1; ++i) {
+                    float a = std::fabs(take.raw_audio[static_cast<size_t>(i)]);
+                    if (a > slice_pk) slice_pk = a;
+                    if (a >= 0.999f) {
+                        if (++consec >= 3) phrase_clipped = true;
+                    } else {
+                        consec = 0;
+                    }
+                }
+                if (slice_pk >= 1e-4f) {
+                    std::vector<float> slice(take.raw_audio.begin() + s0, take.raw_audio.begin() + s1);
+                    ph_va = analyze_vocal_diction_and_vowels(
+                        slice, SAMPLE_RATE, static_cast<float>(bpm), b0, &take.mic_diag, nullptr);
+                }
+            }
+        }
+
+        ov.diction_score = std::clamp(ph_va.diction_score, 0.0f, 100.0f);
+        ov.vowel_score = std::clamp(ph_va.vowel_score, 0.0f, 100.0f);
+        ov.fx_rack_hint = !ph_va.best_fx_rack.empty() ? ph_va.best_fx_rack : "nsfx-punk-shout-vocal";
+
+        if (phrase_clipped || take.mic_diag.clip_samples >= 3) {
+            ov.mic_flag = "CLIP";
+        } else if (ph_va.diction_tag == "over_sibilant_consonants") {
+            ov.mic_flag = "SIBILANT";
+        } else if (ph_va.vowel_tag == "thin_passaggio_vowels" && take.mic_diag.passaggio_sag_cents < -18.0f) {
+            ov.mic_flag = "PASSAGGIO_SAG";
+        } else {
+            ov.mic_flag = base_mic_flag;
+        }
+
+        // Decide verdict & concise producer coaching cue (matching daemon/vocal_audit.py thresholds!)
+        bool hard_mic_redo = phrase_clipped || (take.mic_diag.clip_samples >= 3 || take.mic_diag.peak_dbfs > -0.5f);
+        if (hard_mic_redo) {
+            ov.verdict = "REDO_PUNCH_IN";
+            ov.short_cue = "Clipped peak — drop UMC Ch 1 gain -3 dB or flip P120 -20 dB pad ON and punch in.";
+        } else if (ph_va.diction_tag == "mumbled_consonants" && (ph_va.diction_score < 60.0f || ph_va.cvr_db < -13.5f)) {
+            ov.verdict = "REDO_PUNCH_IN";
+            ov.short_cue = "Soft consonants — punch in crisp T/K/P/S attacks 25 ms ahead of the beat.";
+        } else if (ph_va.vowel_tag == "overly_breathy_for_rock" && ph_va.hnr_db < 13.0f) {
+            ov.verdict = "REDO_PUNCH_IN";
+            ov.short_cue = "Too breathy for rock compression — re-track with firmer chest cord closure.";
+        } else if (ph_va.vowel_tag == "thin_passaggio_vowels" && ph_va.vowel_score < 68.0f) {
+            ov.verdict = "REDO_PUNCH_IN";
+            ov.short_cue = "Upper E4-G4 vowel pinched — round AH/EE toward UH/AW and punch in.";
+        } else if (ph_va.vowel_tag == "nasal_pinched_vowels" && ph_va.vowel_score < 62.0f) {
+            ov.verdict = "REDO_PUNCH_IN";
+            ov.short_cue = "Strong 1 kHz nasal pinch — drop jaw space and punch in open throat.";
+        } else if (ph_va.vowel_tag == "dark_muffled_vowels" && ph_va.vowel_score < 58.0f) {
+            ov.verdict = "REDO_PUNCH_IN";
+            ov.short_cue = "Dark/muffled vowel tone — aim resonance forward 6-8 in into P120 capsule.";
+        } else if (gs.scored_syllables > 0 && (gs.pitch_pct < 55.0f || gs.pocket_ms > 65.0f)) {
+            ov.verdict = "REDO_PUNCH_IN";
+            ov.short_cue = "Pitch/pocket drifted off guide — punch in this phrase cleanly.";
+        } else if (ph_va.diction_score < 55.0f || ph_va.vowel_score < 55.0f) {
+            ov.verdict = "REDO_PUNCH_IN";
+            ov.short_cue = "Weak diction/tone balance — punch in focused take at 6-8 in distance.";
+        } else if ((gs.scored_syllables > 0 && (gs.pitch_pct < 82.0f || gs.pocket_ms > 28.0f)) ||
+                   take.mic_diag.passaggio_sag_cents < -18.0f) {
+            ov.verdict = "FIX_IN_ALIGN";
+            ov.short_cue = "Strong tone — minor pitch/pocket drift fixable transparently in NOVA Align.";
+        } else if (ph_va.diction_tag == "swallowed_word_endings") {
+            ov.verdict = "FIX_IN_ALIGN";
+            ov.short_cue = "Ending consonant faded — lift phrase tail gain or quick punch-in.";
+        } else if (ph_va.diction_tag == "over_sibilant_consonants") {
+            ov.verdict = "FIX_IN_ALIGN";
+            ov.short_cue = "Sharp P120 sibilance — tame 6.5 kHz de-esser or angle mic 15 deg off-axis.";
+        } else if (ph_va.diction_score < 72.0f || ph_va.vowel_score < 72.0f) {
+            ov.verdict = "FIX_IN_ALIGN";
+            ov.short_cue = "Mild tone/diction dip — polish presence/1.2 kHz in " + ov.fx_rack_hint + ".";
+        } else {
+            ov.verdict = "KEEP";
+            ov.short_cue = "Crisp diction & resonant vowels — keeper for " + ov.fx_rack_hint + "!";
+        }
+        out.push_back(std::move(ov));
+    };
+
+    if (vlayer && !vlayer->phrases.empty()) {
+        for (const auto& ph : vlayer->phrases) {
+            double b0 = static_cast<double>((ph.bar - 1) * 4);
+            double b1 = b0 + static_cast<double>(std::max(1, ph.bars) * 4);
+            if (!ph.syllables.empty()) {
+                b0 = ph.syllables.front().p_center_beat;
+                b1 = ph.syllables.back().p_center_beat + ph.syllables.back().duration_beats;
+            }
+            VocalLayer single;
+            single.phrases.push_back(ph);
+            GuideScore gs = score_take_against_guide(session, take, &single);
+            make_overlay(b0, b1, gs);
+        }
+    } else {
+        double b0 = take.bw_clip_start_beat;
+        double len_b = (take.bw_clip_length_beats > 0.0)
+            ? take.bw_clip_length_beats
+            : ((static_cast<double>(take.raw_audio.size()) / static_cast<double>(SAMPLE_RATE)) * (bpm / 60.0));
+        make_overlay(b0, b0 + std::max(1.0, len_b), take.guide_score);
+    }
+    return out;
+}
+
+bool apply_audit_overlays_json(Session& session, const std::string& json_body, int take_id, std::string* err) {
+    JsonParser parser{json_body, 0};
+    JsonVal root;
+    if (!parser.parse_val(root)) {
+        if (err) *err = "Invalid JSON for audit overlays";
+        return false;
+    }
+    const JsonVal* arr = nullptr;
+    int target_tid = take_id;
+    if (root.type == JsonVal::Array) {
+        arr = &root;
+    } else if (root.type == JsonVal::Object) {
+        arr = root.get("overlays");
+        if (!arr) arr = root.get("phrase_audits");
+        if (target_tid < 0 && root.get("take_id")) {
+            target_tid = static_cast<int>(root.num("take_id", -1));
+        }
+    }
+    if (!arr || arr->type != JsonVal::Array) {
+        if (err) *err = "Missing overlays array";
+        return false;
+    }
+    std::vector<PhraseAuditOverlay> parsed;
+    parse_phrase_audit_array_json(arr, parsed);
+
+    // Attach to matching Take (by take_id, else selected take, else latest take)
+    Take* target_tk = nullptr;
+    if (target_tid >= 0) {
+        for (auto& tk : session.takes) {
+            if (tk.id == target_tid) { target_tk = &tk; break; }
+        }
+    }
+    if (!target_tk && session.selected_take_idx >= 0 && session.selected_take_idx < static_cast<int>(session.takes.size())) {
+        target_tk = &session.takes[static_cast<size_t>(session.selected_take_idx)];
+    }
+    if (!target_tk && !session.takes.empty()) {
+        target_tk = &session.takes.back();
+    }
+    if (target_tk) {
+        target_tk->phrase_audits = parsed;
+    }
+
+    // Store active overlays on VocalGuide for immediate SingGuide / Comp coaching rendering
+    session.vocal_guide.active_redo_overlays = std::move(parsed);
+    return true;
+}
+
+void render_layer_comp(Session& session, const std::string& layer_id) {
+    LayerCompState* target = nullptr;
+    for (auto& lc : session.comp_by_layer) {
+        if (lc.layer_id == layer_id) { target = &lc; break; }
+    }
+    if (!target || target->slices.empty()) return;
+
+    int64_t total_len = 0;
+    for (const auto& sl : target->slices) {
+        total_len = std::max(total_len, sl.end_sample);
+        if (sl.take_idx >= 0 && sl.take_idx < static_cast<int>(session.takes.size())) {
+            const auto& t = session.takes[static_cast<size_t>(sl.take_idx)];
+            const auto& b = t.rendered_audio.empty() ? t.raw_audio : t.rendered_audio;
+            total_len = std::max<int64_t>(total_len, static_cast<int64_t>(b.size()));
+        }
+    }
+    if (total_len <= 0) {
+        target->rendered_audio.clear();
+        return;
+    }
+
+    target->rendered_audio.assign(static_cast<size_t>(total_len), 0.0f);
+    std::vector<float> wsum(static_cast<size_t>(total_len), 0.0f);
+    const int xfade = 864; // 18 ms equal-power raised-cosine crossfade
+
+    for (const auto& sl : target->slices) {
+        if (sl.take_idx < 0 || sl.take_idx >= static_cast<int>(session.takes.size())) continue;
+        const auto& tk = session.takes[static_cast<size_t>(sl.take_idx)];
+        const auto& src = tk.rendered_audio.empty() ? tk.raw_audio : tk.rendered_audio;
+        int64_t s0 = std::max<int64_t>(0, sl.start_sample - xfade / 2);
+        int64_t s1 = std::min<int64_t>(total_len, sl.end_sample + xfade / 2);
+        int64_t len = s1 - s0;
+        if (len <= 0) continue;
+        for (int64_t i = 0; i < len; ++i) {
+            int64_t gi = s0 + i;
+            if (gi >= static_cast<int64_t>(src.size())) break;
+            float w = 1.0f;
+            if (i < xfade && sl.start_sample > 0) {
+                w = 0.5f * (1.0f - std::cos(PI_F * static_cast<float>(i) / static_cast<float>(xfade)));
+            }
+            if (i >= len - xfade && sl.end_sample < total_len) {
+                w = std::min(w, 0.5f * (1.0f - std::cos(PI_F * static_cast<float>(len - 1 - i) / static_cast<float>(xfade))));
+            }
+            target->rendered_audio[static_cast<size_t>(gi)] += src[static_cast<size_t>(gi)] * w;
+            wsum[static_cast<size_t>(gi)] += w;
+        }
+    }
+    for (int64_t i = 0; i < total_len; ++i) {
+        if (wsum[static_cast<size_t>(i)] > 1e-4f) {
+            target->rendered_audio[static_cast<size_t>(i)] /= wsum[static_cast<size_t>(i)];
+        }
+    }
+    sanitize_and_softlimit(target->rendered_audio);
+
+    if (layer_id == "lead" || layer_id == session.vocal_guide.active_layer_id) {
+        session.comp_enabled = target->comp_enabled;
+        session.comp_slices = target->slices;
+        session.master_comp_audio = target->rendered_audio;
+    }
+}
+
+void auto_comp_layer_guide_aware(Session& session, const std::string& layer_id) {
+    ensure_blood_thread();
+    if (session.takes.empty()) return;
+
+    std::string lid = layer_id.empty() ? session.vocal_guide.active_layer_id : layer_id;
+    if (lid.empty()) lid = "lead";
+
+    // Gather candidate takes matching this layer (skip trashed, muted & harmony clones!)
+    std::vector<int> cands;
+    for (int i = 0; i < static_cast<int>(session.takes.size()); ++i) {
+        const auto& tk = session.takes[static_cast<size_t>(i)];
+        if (tk.muted || tk.trashed || tk.is_harmony_clone) continue;
+        if (!tk.layer_id.empty() && tk.layer_id == lid) {
+            cands.push_back(i);
+        }
+    }
+    if (cands.empty()) {
+        for (int i = 0; i < static_cast<int>(session.takes.size()); ++i) {
+            const auto& tk = session.takes[static_cast<size_t>(i)];
+            if (!tk.muted && !tk.trashed && !tk.is_harmony_clone) cands.push_back(i);
+        }
+    }
+    if (cands.empty()) return;
+
+    int64_t total_len = 0;
+    for (int ti : cands) {
+        const auto& b = session.takes[static_cast<size_t>(ti)].rendered_audio.empty()
+            ? session.takes[static_cast<size_t>(ti)].raw_audio
+            : session.takes[static_cast<size_t>(ti)].rendered_audio;
+        total_len = std::max<int64_t>(total_len, static_cast<int64_t>(b.size()));
+    }
+    if (total_len <= 0) return;
+
+    const double bpm = std::max(40.0, session.bpm);
+    const double spb = 60.0 / bpm;
+    const VocalLayer* vlayer = session.vocal_guide.find_layer(session.vocal_guide.active_variation_id, lid);
+
+    // Build phrase-boundary slice splits (snapped cleanly to midpoints of inter-phrase breath gaps!)
+    struct Span { int64_t s0; int64_t s1; const VocalPhrase* ph; };
+    std::vector<Span> spans;
+    if (vlayer && !vlayer->phrases.empty()) {
+        struct PhRange { double b0; double b1; const VocalPhrase* ph; };
+        std::vector<PhRange> prs;
+        for (const auto& ph : vlayer->phrases) {
+            double b0 = static_cast<double>((ph.bar - 1) * 4);
+            double b1 = b0 + static_cast<double>(std::max(1, ph.bars) * 4);
+            if (!ph.syllables.empty()) {
+                b0 = ph.syllables.front().p_center_beat;
+                b1 = ph.syllables.back().p_center_beat + ph.syllables.back().duration_beats;
+            }
+            prs.push_back({b0, b1, &ph});
+        }
+        std::sort(prs.begin(), prs.end(), [](const PhRange& a, const PhRange& b) { return a.b0 < b.b0; });
+        int64_t prev_cut = 0;
+        for (size_t i = 0; i < prs.size(); ++i) {
+            int64_t next_cut = total_len;
+            if (i + 1 < prs.size()) {
+                double mid_beat = 0.5 * (prs[i].b1 + prs[i + 1].b0);
+                next_cut = std::clamp<int64_t>(
+                    static_cast<int64_t>(std::llround((mid_beat - session.timeline_start_beat) * spb * SAMPLE_RATE)),
+                    prev_cut + SAMPLE_RATE / 4, total_len);
+            }
+            if (next_cut > prev_cut) {
+                spans.push_back({prev_cut, next_cut, prs[i].ph});
+                prev_cut = next_cut;
+            }
+        }
+    }
+    if (spans.empty()) {
+        int64_t bar_samps = std::max<int64_t>(SAMPLE_RATE, static_cast<int64_t>(std::llround(4.0 * spb * SAMPLE_RATE)));
+        for (int64_t s0 = 0; s0 < total_len; s0 += bar_samps) {
+            spans.push_back({s0, std::min(total_len, s0 + bar_samps), nullptr});
+        }
+    }
+
+    std::vector<CompSlice> slices;
+    for (const auto& sp : spans) {
+        int best_ti = cands[0];
+        float best_sc = -1e9f;
+
+        float max_rms = 0.0f;
+        for (int ti : cands) {
+            const auto& tk = session.takes[static_cast<size_t>(ti)];
+            const auto& buf = tk.rendered_audio.empty() ? tk.raw_audio : tk.rendered_audio;
+            if (sp.s0 >= static_cast<int64_t>(buf.size())) continue;
+            int64_t e = std::min<int64_t>(sp.s1, static_cast<int64_t>(buf.size()));
+            double sq = 0.0;
+            for (int64_t i = sp.s0; i < e; i += 4) sq += buf[static_cast<size_t>(i)] * buf[static_cast<size_t>(i)];
+            float r = std::sqrt(static_cast<float>(sq / std::max<int64_t>(1, (e - sp.s0) / 4)));
+            if (r > max_rms) max_rms = r;
+        }
+
+        for (int ti : cands) {
+            const auto& tk = session.takes[static_cast<size_t>(ti)];
+            const auto& buf = tk.rendered_audio.empty() ? tk.raw_audio : tk.rendered_audio;
+            if (sp.s0 >= static_cast<int64_t>(buf.size())) continue;
+            int64_t e = std::min<int64_t>(sp.s1, static_cast<int64_t>(buf.size()));
+
+            float pk = 0.0f;
+            double sq = 0.0;
+            for (int64_t i = sp.s0; i < e; ++i) {
+                float av = std::fabs(buf[static_cast<size_t>(i)]);
+                if (av > pk) pk = av;
+                sq += static_cast<double>(av) * av;
+            }
+            float rms = std::sqrt(static_cast<float>(sq / std::max<int64_t>(1, e - sp.s0)));
+            if (max_rms > 0.01f && rms < max_rms * 0.30f) continue;
+
+            float snr_db = std::max(0.0f, lin_to_db(rms) - lin_to_db(tk.noise_floor_rms));
+            float score = 0.0f;
+
+            // Lookup phrase-specific (or take-level) C++ diction & vowel scores
+            double sp_b0 = session.timeline_start_beat + (static_cast<double>(sp.s0) / static_cast<double>(SAMPLE_RATE)) / spb;
+            double sp_b1 = session.timeline_start_beat + (static_cast<double>(sp.s1) / static_cast<double>(SAMPLE_RATE)) / spb;
+            float dic_s = tk.vocal_audit.valid ? (tk.vocal_audit.diction_score * 0.01f) : 0.80f;
+            float vow_s = tk.vocal_audit.valid ? (tk.vocal_audit.vowel_score * 0.01f) : 0.80f;
+            if (!tk.phrase_audits.empty()) {
+                double best_ov = 0.0;
+                for (const auto& ov : tk.phrase_audits) {
+                    double overlap = std::min(sp_b1, ov.end_beat) - std::max(sp_b0, ov.start_beat);
+                    if (overlap > best_ov) {
+                        best_ov = overlap;
+                        dic_s = std::clamp(ov.diction_score * 0.01f, 0.0f, 1.0f);
+                        vow_s = std::clamp(ov.vowel_score * 0.01f, 0.0f, 1.0f);
+                    }
+                }
+            }
+            const float star_bonus = tk.starred ? 0.08f : 0.0f;
+
+            if (sp.ph && !sp.ph->syllables.empty() && !tk.smooth_midi.empty()) {
+                // Phrase-specific guide-aware pitch + P-center pocket + diction/vowel + star priority!
+                VocalLayer tmp_layer;
+                tmp_layer.phrases.push_back(*sp.ph);
+                GuideScore gs = score_take_against_guide(session, tk, &tmp_layer);
+                float snr_s = std::clamp(snr_db / 35.0f, 0.0f, 1.0f);
+                float clip_pen = (pk >= 0.995f) ? 20.0f : 0.0f;
+                float norm_score = 0.65f * gs.composite + 0.13f * snr_s + 0.11f * dic_s + 0.11f * vow_s + star_bonus;
+                score = norm_score * 100.0f - clip_pen;
+            } else {
+                int f0 = std::clamp(static_cast<int>(sp.s0 / HOP_SAMPLES), 0, tk.num_frames);
+                int f1 = std::clamp(static_cast<int>(e / HOP_SAMPLES), f0, tk.num_frames);
+                int voiced = 0, in_key = 0;
+                for (int f = f0; f < f1; ++f) {
+                    float m = tk.edited_midi.empty() ? tk.smooth_midi[static_cast<size_t>(f)] : tk.edited_midi[static_cast<size_t>(f)];
+                    if (m > 24.0f) {
+                        ++voiced;
+                        float sn = nova_align_snap_midi(m, session.key_root_pc, session.scale_kind);
+                        if (std::fabs(m - sn) <= 0.35f) ++in_key;
+                    }
+                }
+                float ik_ratio = (voiced > 3) ? (static_cast<float>(in_key) / static_cast<float>(voiced)) : 0.78f;
+                float lag = tk.is_guide ? 0.0f : tk.metrics.after_lag_ms;
+                score = nova_align_score_comp_region(ik_ratio, lag, snr_db, pk)
+                      + 10.0f * (0.5f * (dic_s + vow_s) - 0.80f)
+                      + star_bonus * 100.0f;
+            }
+
+            if (score > best_sc) {
+                best_sc = score;
+                best_ti = ti;
+            }
+        }
+        slices.push_back({sp.s0, sp.s1, best_ti, best_sc, false});
+    }
+
+    LayerCompState* slot = nullptr;
+    for (auto& lc : session.comp_by_layer) {
+        if (lc.layer_id == lid) { slot = &lc; break; }
+    }
+    if (!slot) {
+        session.comp_by_layer.push_back(LayerCompState{lid, true, {}, {}, ""});
+        slot = &session.comp_by_layer.back();
+    }
+    slot->comp_enabled = true;
+    slot->slices = std::move(slices);
+    render_layer_comp(session, lid);
+}
+
+bool snap_to_vocal_guide(Session& session, int take_idx, float amount_pct, float drift_pct, float preserve_vibrato_pct) {
+    if (take_idx < 0 || take_idx >= static_cast<int>(session.takes.size())) return false;
+    Take& tk = session.takes[static_cast<size_t>(take_idx)];
+    const VocalLayer* vlayer = session.vocal_guide.find_layer(tk.variation_id, tk.layer_id);
+    if (!vlayer || vlayer->phrases.empty() || tk.blobs.empty()) return false;
+
+    const double bpm = std::max(40.0, session.bpm);
+    const double spb = 60.0 / bpm;
+    const float amt = std::clamp(amount_pct, 0.0f, 100.0f) * 0.01f;
+    const float drf = std::clamp(drift_pct, 0.0f, 100.0f);
+    const float vib = std::clamp(preserve_vibrato_pct, 0.0f, 200.0f);
+
+    // Flatten target syllables with beat spans
+    struct SylSpan { double b0; double b1; float midi; bool vib_target; };
+    std::vector<SylSpan> syls;
+    for (const auto& ph : vlayer->phrases) {
+        for (const auto& s : ph.syllables) {
+            if (s.midi_pitch > 12.0f && s.duration_beats > 0.0) {
+                syls.push_back({s.p_center_beat, s.p_center_beat + s.duration_beats, s.midi_pitch, s.vibrato_target});
+            }
+        }
+    }
+    if (syls.empty()) return false;
+
+    int snapped_blobs = 0;
+    for (auto& b : tk.blobs) {
+        double b0 = session.timeline_start_beat + (static_cast<double>(b.start_frame) * HOP_SEC) / spb;
+        double b1 = session.timeline_start_beat + (static_cast<double>(b.end_frame) * HOP_SEC) / spb;
+        double bmid = 0.5 * (b0 + b1);
+
+        int best_si = -1;
+        double best_ov = 0.0;
+        for (size_t i = 0; i < syls.size(); ++i) {
+            double ov = std::min(b1, syls[i].b1) - std::max(b0, syls[i].b0);
+            if (ov > best_ov) { best_ov = ov; best_si = static_cast<int>(i); }
+        }
+        if (best_si < 0) {
+            double best_dist = 0.35; // allow up to 0.35 beat snap tolerance
+            for (size_t i = 0; i < syls.size(); ++i) {
+                double d = std::fabs(bmid - 0.5 * (syls[i].b0 + syls[i].b1));
+                if (d < best_dist) { best_dist = d; best_si = static_cast<int>(i); }
+            }
+        }
+        if (best_si >= 0) {
+            const auto& sy = syls[static_cast<size_t>(best_si)];
+            float delta = sy.midi - b.orig_midi;
+            // Guard against wild octave-snap artifacts (> 7 st)
+            if (std::fabs(delta) <= 7.0f) {
+                b.pitch_offset_st = delta * amt;
+                b.pitch_snap_pct = 0.0f; // Exact melody target takes precedence over generic scale snap
+                b.drift_smooth_pct = drf;
+                b.vibrato_scale_pct = sy.vib_target ? std::max(vib, 85.0f) : vib;
+                ++snapped_blobs;
+            }
+        }
+    }
+
+    if (snapped_blobs > 0) {
+        const Take* guide = nullptr;
+        for (const auto& t : session.takes) { if (t.is_guide) { guide = &t; break; } }
+        render_take(tk, guide, session.key_root_pc, session.scale_kind);
+        tk.guide_score = score_take_against_guide(session, tk, vlayer);
+        return true;
+    }
+    return false;
+}
+
+int snap_layer_to_vocal_guide(Session& session, const std::string& layer_id,
+                              float amount_pct, float drift_pct, float preserve_vibrato_pct) {
+    int count = 0;
+    for (int i = 0; i < static_cast<int>(session.takes.size()); ++i) {
+        const auto& tk = session.takes[static_cast<size_t>(i)];
+        if (tk.locked) continue;
+        if (!layer_id.empty() && layer_id != "all" && tk.layer_id != layer_id) continue;
+        if (snap_to_vocal_guide(session, i, amount_pct, drift_pct, preserve_vibrato_pct)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+int duplicate_take_as_ceiling_safe_harmony(Session& session, int source_idx, int32_t requested_harmony_mode, float pan) {
+    if (source_idx < 0 || source_idx >= static_cast<int>(session.takes.size())) return -1;
+    const Take& src = session.takes[static_cast<size_t>(source_idx)];
+
+    const float sweet_cap = static_cast<float>(session.vocal_profile.sweet_ceiling_midi); // F4 = 65
+    const float hard_cap = static_cast<float>(session.vocal_profile.hard_ceiling_midi);   // G4 = 67
+
+    // Inspect source take's 90th-percentile pitch to enforce ceiling-safe harmony routing:
+    // If lead has D4..G4 (MIDI >= 62), upward sung harmonies (+3rd/+5th/+6th) breach F4/G4 -> route below!
+    float p90_midi = 60.0f;
+    if (!src.blobs.empty()) {
+        std::vector<float> ms;
+        ms.reserve(src.blobs.size());
+        for (const auto& b : src.blobs) {
+            if (b.orig_midi > 24.0f) ms.push_back(b.orig_midi + b.pitch_offset_st);
+        }
+        if (!ms.empty()) {
+            std::sort(ms.begin(), ms.end());
+            size_t idx = std::min(ms.size() - 1, static_cast<size_t>(std::floor(0.90 * (ms.size() - 1))));
+            p90_midi = ms[idx];
+        }
+    }
+
+    int32_t safe_mode = requested_harmony_mode;
+    bool is_dsp_sheen = (requested_harmony_mode == HARM_OCTAVE_UP);
+    if (!is_dsp_sheen && p90_midi >= 62.0f) {
+        if (requested_harmony_mode == HARM_THIRD_UP) {
+            float est = nova_align_harmony_midi(p90_midi, session.key_root_pc, session.scale_kind, HARM_THIRD_UP);
+            if (est > sweet_cap + 0.2f) safe_mode = HARM_THIRD_DOWN;
+        } else if (requested_harmony_mode == HARM_FIFTH_UP) {
+            float est = nova_align_harmony_midi(p90_midi, session.key_root_pc, session.scale_kind, HARM_FIFTH_UP);
+            if (est > hard_cap) safe_mode = HARM_FIFTH_DOWN;
+        } else if (requested_harmony_mode == HARM_SIXTH_UP) {
+            float est = nova_align_harmony_midi(p90_midi, session.key_root_pc, session.scale_kind, HARM_SIXTH_UP);
+            if (est > hard_cap) safe_mode = HARM_SIXTH_DOWN;
+        }
+    }
+
+    int new_idx = duplicate_take_as_harmony(session, source_idx, safe_mode, pan);
+    if (new_idx < 0) return -1;
+
+    Take& clone = session.takes[static_cast<size_t>(new_idx)];
+    if (is_dsp_sheen) {
+        // Hyperpop/electronic DSP +12 st formant sheen tucked cleanly at -11 dB
+        clone.gain_db = -11.0f;
+        clone.formant_shift_st = 2.0f;
+        clone.layer_id = "sheen";
+    } else {
+        // Clamp any isolated sung harmony blob that would still exceed hard_cap (G4) down an octave
+        bool clamped = false;
+        for (auto& b : clone.blobs) {
+            float hm = nova_align_harmony_midi(b.orig_midi + b.pitch_offset_st,
+                                               session.key_root_pc, session.scale_kind, safe_mode);
+            if (hm > hard_cap + 0.1f) {
+                b.pitch_offset_st -= 12.0f;
+                clamped = true;
+            }
+        }
+        if (safe_mode == HARM_THIRD_DOWN) clone.layer_id = "harm_lo3";
+        else if (safe_mode == HARM_THIRD_UP) clone.layer_id = "harm_hi3";
+        else clone.layer_id = "harmony";
+        clone.gain_db = -8.0f;
+        if (clamped) {
+            const Take* guide = nullptr;
+            for (const auto& t : session.takes) { if (t.is_guide) { guide = &t; break; } }
+            render_take(clone, guide, session.key_root_pc, session.scale_kind);
+        }
+    }
+    return new_idx;
+}
+
+bool generate_ceiling_safe_layer_in_guide(Session& sess, const std::string& target_role) {
+    ensure_blood_thread();
+    VocalVariation* var = sess.vocal_guide.active_variation();
+    if (!var || var->layers.empty()) return false;
+
+    // Locate Lead layer in active variation (fallback to first layer)
+    const VocalLayer* lead = nullptr;
+    for (const auto& l : var->layers) {
+        if (l.id == "lead" || l.role == "lead") { lead = &l; break; }
+    }
+    if (!lead) lead = &var->layers[0];
+    if (lead->phrases.empty()) return false;
+
+    std::string role = target_role;
+    for (char& c : role) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (role.empty()) role = "harm_lo3";
+
+    const float floor_m = static_cast<float>(sess.vocal_profile.floor_midi);           // A2 = 45
+    const float sweet_cap = static_cast<float>(sess.vocal_profile.sweet_ceiling_midi); // F4 = 65
+    const float hard_cap = static_cast<float>(sess.vocal_profile.hard_ceiling_midi);   // G4 = 67
+
+    // Inspect Lead p90 pitch to enforce ceiling-safe auto-down routing when Lead >= D4 (62)
+    std::vector<float> lead_pitches;
+    for (const auto& ph : lead->phrases) {
+        for (const auto& sy : ph.syllables) {
+            if (sy.midi_pitch > 12.0f) lead_pitches.push_back(sy.midi_pitch);
+        }
+    }
+    float lead_p90 = 60.0f;
+    if (!lead_pitches.empty()) {
+        std::sort(lead_pitches.begin(), lead_pitches.end());
+        size_t i90 = std::min(lead_pitches.size() - 1, static_cast<size_t>(std::floor(0.90 * (lead_pitches.size() - 1))));
+        lead_p90 = lead_pitches[i90];
+    }
+
+    // Resolve role metadata & Chorus Mix Map defaults
+    LayerMixDefaults mm = default_mix_map_for_layer(role);
+    VocalLayer nl;
+    nl.id = role;
+    nl.role = role;
+    nl.default_pan = mm.pan;
+    nl.default_gain_db = mm.gain_db;
+    nl.delivery = "sung_chest_mix";
+    nl.ghost_overlay = false;
+
+    int32_t harm_mode = HARM_UNISON;
+    bool is_oohs = (role == "oohs" || role == "ooh_pad");
+    if (role == "double_l") {
+        nl.name = "Double L";
+        harm_mode = HARM_UNISON;
+    } else if (role == "double_r") {
+        nl.name = "Double R";
+        harm_mode = HARM_UNISON;
+    } else if (role == "harm_lo3" || role == "harmony") {
+        nl.id = "harm_lo3";
+        nl.role = "harm_lo3";
+        nl.name = "Harmony -3rd";
+        harm_mode = HARM_THIRD_DOWN;
+    } else if (role == "harm_hi3") {
+        // Enforce ceiling-safe auto-down rule when lead >= D4 (62) or +3rd breaches F4 (65)!
+        float est_hi = nova_align_harmony_midi(lead_p90, sess.key_root_pc, sess.scale_kind, HARM_THIRD_UP);
+        if (lead_p90 >= 62.0f || est_hi > sweet_cap + 0.1f) {
+            nl.id = "harm_lo3";
+            nl.role = "harm_lo3";
+            nl.name = "Harmony -3rd (Safe)";
+            harm_mode = HARM_THIRD_DOWN;
+        } else {
+            nl.name = "Harmony +3rd";
+            harm_mode = HARM_THIRD_UP;
+        }
+    } else if (is_oohs) {
+        nl.id = "oohs";
+        nl.role = "oohs";
+        nl.name = "Oohs Pad";
+        nl.delivery = "ooh_ah_pad";
+        harm_mode = (lead_p90 >= 62.0f) ? HARM_THIRD_DOWN : HARM_THIRD_UP;
+    } else {
+        nl.name = role;
+        harm_mode = HARM_THIRD_DOWN;
+    }
+
+    nl.phrases = lead->phrases;
+
+    auto clamp_ceiling_safe = [&](float m, float cap_hi) -> float {
+        if (m <= 12.0f) return m;
+        while (m > cap_hi + 0.05f && m - 12.0f >= floor_m) m -= 12.0f;
+        if (m > cap_hi + 0.05f) {
+            m = nova_align_harmony_midi(cap_hi, sess.key_root_pc, sess.scale_kind, HARM_UNISON);
+            if (m > cap_hi + 0.05f) m = cap_hi;
+        }
+        while (m < floor_m - 0.05f && m + 12.0f <= cap_hi) m += 12.0f;
+        return std::round(m);
+    };
+
+    for (auto& ph : nl.phrases) {
+        if (is_oohs) {
+            // Convert phrase into lush sustained Ooh pad note(s) capped strictly <= F4 (65)
+            double b0 = static_cast<double>((ph.bar - 1) * 4);
+            double b1 = b0 + static_cast<double>(std::max(1, ph.bars) * 4);
+            std::vector<float> pms;
+            if (!ph.syllables.empty()) {
+                b0 = ph.syllables.front().p_center_beat;
+                b1 = ph.syllables.back().p_center_beat + ph.syllables.back().duration_beats;
+                for (const auto& s : ph.syllables) {
+                    if (s.midi_pitch > 12.0f) pms.push_back(s.midi_pitch);
+                }
+            }
+            float base_m = 60.0f;
+            if (!pms.empty()) {
+                std::sort(pms.begin(), pms.end());
+                base_m = pms[pms.size() / 2];
+            }
+            float pad_m = nova_align_harmony_midi(base_m, sess.key_root_pc, sess.scale_kind, harm_mode);
+            if (pad_m > sweet_cap + 0.05f) {
+                pad_m = nova_align_harmony_midi(base_m, sess.key_root_pc, sess.scale_kind, HARM_THIRD_DOWN);
+            }
+            pad_m = clamp_ceiling_safe(pad_m, sweet_cap);
+
+            ph.lyric_display = "Ooh";
+            ph.syllables.clear();
+            VocalSyllable pad;
+            pad.text = "Ooh";
+            pad.word_idx = 0;
+            pad.syl_idx = 0;
+            pad.p_center_beat = b0;
+            pad.pre_beat_offset_ms = 0.0f;
+            pad.duration_beats = std::max(1.0, b1 - b0);
+            pad.midi_pitch = pad_m;
+            pad.stress = 1;
+            pad.vowel = "OO";
+            pad.vowel_class = "closed";
+            pad.vibrato_target = true;
+            ph.syllables.push_back(std::move(pad));
+        } else {
+            const float cap = (harm_mode == HARM_UNISON) ? hard_cap : sweet_cap;
+            for (auto& sy : ph.syllables) {
+                if (sy.midi_pitch <= 12.0f) continue;
+                float dst_m = sy.midi_pitch;
+                if (harm_mode != HARM_UNISON) {
+                    dst_m = nova_align_harmony_midi(sy.midi_pitch, sess.key_root_pc, sess.scale_kind, harm_mode);
+                    if (dst_m > sweet_cap + 0.05f && harm_mode == HARM_THIRD_UP) {
+                        dst_m = nova_align_harmony_midi(sy.midi_pitch, sess.key_root_pc, sess.scale_kind, HARM_THIRD_DOWN);
+                    }
+                }
+                sy.midi_pitch = clamp_ceiling_safe(dst_m, cap);
+            }
+        }
+    }
+
+    // Update existing layer with same id or append new layer
+    bool replaced = false;
+    for (auto& existing : var->layers) {
+        if (existing.id == nl.id) {
+            existing = std::move(nl);
+            replaced = true;
+            break;
+        }
+    }
+    if (!replaced) {
+        var->layers.push_back(std::move(nl));
+    }
+    return true;
+}
+
+float compute_pre_beat_offset_ms_for_text(const std::string& text, std::string* out_onset_c) {
+    // Extract leading ASCII alphabetic token
+    size_t i = 0;
+    while (i < text.size() && !std::isalpha(static_cast<unsigned char>(text[i]))) ++i;
+    std::string word;
+    while (i < text.size() && std::isalpha(static_cast<unsigned char>(text[i]))) {
+        word.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(text[i]))));
+        ++i;
+    }
+    if (word.empty()) {
+        if (out_onset_c) out_onset_c->clear();
+        return 0.0f;
+    }
+
+    auto is_vowel = [](char c, bool allow_y) {
+        return c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || (allow_y && c == 'y');
+    };
+
+    // Collect leading consonant cluster before first vowel nucleus
+    std::string onset;
+    for (size_t k = 0; k < word.size(); ++k) {
+        char c = word[k];
+        if (is_vowel(c, k > 0)) break;
+        onset.push_back(c);
+        // Handle "qu" as a 2-consonant labialized onset ("kw")
+        if (c == 'q' && k + 1 < word.size() && word[k + 1] == 'u') {
+            onset.push_back('u');
+            ++k;
+            break;
+        }
+    }
+
+    if (out_onset_c) {
+        std::string upper = onset;
+        for (char& c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        *out_onset_c = std::move(upper);
+    }
+
+    if (onset.empty()) return 0.0f;
+
+    // 3+ consonant clusters (str, spr, scr, spl, squ, thr, shr, sch) -> 125 ms
+    if (onset.size() >= 3) {
+        return 125.0f;
+    }
+
+    // 2-letter clusters / digraphs
+    if (onset.size() == 2) {
+        // Soft single-phoneme digraphs -> 60 ms
+        if (onset == "th" || onset == "wh" || onset == "ph" || onset == "rh" || onset == "gh" || onset == "kn" || onset == "wr") {
+            return 60.0f;
+        }
+        // Affricates / sibilant / plosive+liquid clusters (st, sp, sk, sh, ch, tr, dr, pr, br, cr, gr, fl, sl, qu...) -> 95 ms
+        return 95.0f;
+    }
+
+    // Single consonant: voiceless stop/fricative (p, t, k, c, q, f, s) -> 60 ms; soft/voiced/liquid/nasal/glide -> 35 ms
+    char c0 = onset[0];
+    if (c0 == 'p' || c0 == 't' || c0 == 'k' || c0 == 'c' || c0 == 'q' || c0 == 'f' || c0 == 's') {
+        return 60.0f;
+    }
+    return 35.0f;
+}
+
+// ---------------------------------------------------------------------------
+// Unified nova.align.session.v3 Serialization & Deserialization (with v2 Backwards Compatibility!)
+// ---------------------------------------------------------------------------
+std::string serialize_vocal_guide_json(const VocalGuide& guide) {
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(4);
+    write_vocal_guide_json_into(os, guide);
+    return os.str();
+}
+
+bool deserialize_vocal_guide_json_str(VocalGuide& out_guide, const std::string& json_body, std::string* err) {
+    JsonParser parser{json_body, 0};
+    JsonVal root;
+    if (!parser.parse_val(root) || root.type != JsonVal::Object) {
+        if (err) *err = "Invalid vocal_guide JSON";
+        return false;
+    }
+    const JsonVal* vg = root.get("vocal_guide");
+    if (!vg) vg = &root;
+    parse_vocal_guide_json_from(vg, out_guide);
+    return true;
+}
+
+std::string serialize_session_v3_json(const Session& session, bool sparse_for_clap_state) {
+    std::ostringstream ofs;
     ofs << std::fixed << std::setprecision(4);
+    std::string uuid = session.session_uuid.empty() ? generate_session_uuid() : session.session_uuid;
+
     ofs << "{\n";
-    ofs << "  \"schema\": \"nova.align.session.v2\",\n";
+    ofs << "  \"schema\": \"nova.align.session.v3\",\n";
+    ofs << "  \"session_uuid\": \"" << json_escape(uuid) << "\",\n";
     ofs << "  \"title\": \"" << json_escape(session.title) << "\",\n";
     ofs << "  \"project_dir\": \"" << json_escape(session.project_dir) << "\",\n";
+    ofs << "  \"bw_project_dir\": \"" << json_escape(session.bw_project_dir.empty() ? session.project_dir : session.bw_project_dir) << "\",\n";
+    ofs << "  \"practice_speed\": " << session.practice_speed << ",\n";
+    ofs << "  \"guide_gain_db\": " << session.vocal_guide.guide_gain_db << ",\n";
+    ofs << "  \"preferred_output_device\": \"" << json_escape(session.preferred_output_device) << "\",\n";
     ofs << "  \"bpm\": " << session.bpm << ",\n";
+    ofs << "  \"time_sig\": [" << session.time_sig_num << ", " << session.time_sig_denom << "],\n";
     ofs << "  \"timeline_start_beat\": " << session.timeline_start_beat << ",\n";
     ofs << "  \"key_root_pc\": " << session.key_root_pc << ",\n";
     ofs << "  \"scale_kind\": " << session.scale_kind << ",\n";
     ofs << "  \"return_mode\": " << static_cast<int>(session.return_mode) << ",\n";
     ofs << "  \"view_mode\": " << static_cast<int>(session.view_mode) << ",\n";
+    ofs << "  \"active_view\": \"" << view_mode_name(session.view_mode) << "\",\n";
     ofs << "  \"bypass_processed\": " << (session.bypass_processed ? "true" : "false") << ",\n";
     ofs << "  \"show_ghost_takes\": " << (session.show_ghost_takes ? "true" : "false") << ",\n";
     ofs << "  \"selected_take_idx\": " << session.selected_take_idx << ",\n";
@@ -3413,11 +5095,22 @@ bool save_session_json(const Session& session, const std::string& path, std::str
     ofs << "  \"sel_end_sample\": " << session.sel_end_sample << ",\n";
     ofs << "  \"comp_enabled\": " << (session.comp_enabled ? "true" : "false") << ",\n";
     ofs << "  \"comp_solo\": " << (session.comp_solo ? "true" : "false") << ",\n";
+    ofs << "  \"grit_takes_count\": " << session.grit_takes_count << ",\n";
+    ofs << "  \"grit_cumulative_sec\": " << session.grit_cumulative_sec << ",\n";
+    ofs << "  \"export_template_track_id\": \"" << json_escape(session.export_template_track_id) << "\",\n";
     ofs << "  \"backing_path\": \"" << json_escape(session.backing_path) << "\",\n";
     ofs << "  \"backing_gain_db\": " << session.backing_gain_db << ",\n";
     ofs << "  \"backing_muted\": " << (session.backing_muted ? "true" : "false") << ",\n";
 
-    // Comp slices
+    ofs << "  \"vocal_profile\": {\"floor_midi\": " << session.vocal_profile.floor_midi
+        << ", \"sweet_ceiling_midi\": " << session.vocal_profile.sweet_ceiling_midi
+        << ", \"hard_ceiling_midi\": " << session.vocal_profile.hard_ceiling_midi << "},\n";
+
+    ofs << "  \"vocal_guide\": ";
+    write_vocal_guide_json_into(ofs, session.vocal_guide);
+    ofs << ",\n";
+
+    // Legacy comp_slices
     ofs << "  \"comp_slices\": [\n";
     for (size_t i = 0; i < session.comp_slices.size(); ++i) {
         const auto& cs = session.comp_slices[i];
@@ -3430,7 +5123,27 @@ bool save_session_json(const Session& session, const std::string& path, std::str
     }
     ofs << "  ],\n";
 
-    // Takes
+    // Per-layer comp states
+    ofs << "  \"comp_by_layer\": {";
+    for (size_t li = 0; li < session.comp_by_layer.size(); ++li) {
+        const auto& lc = session.comp_by_layer[li];
+        if (li > 0) ofs << ", ";
+        ofs << "\"" << json_escape(lc.layer_id) << "\": {\"comp_enabled\": "
+            << (lc.comp_enabled ? "true" : "false") << ", \"slices\": [";
+        for (size_t si = 0; si < lc.slices.size(); ++si) {
+            const auto& cs = lc.slices[si];
+            if (si > 0) ofs << ", ";
+            ofs << "{\"start_sample\": " << cs.start_sample
+                << ", \"end_sample\": " << cs.end_sample
+                << ", \"take_idx\": " << cs.take_idx
+                << ", \"score\": " << cs.score
+                << ", \"user_manual\": " << (cs.user_manual ? "true" : "false") << "}";
+        }
+        ofs << "]}";
+    }
+    ofs << "},\n";
+
+    // Takes (v3 uses sparse `blob_deltas[]` for clap.state so chunk stays ~10-40 KB!)
     ofs << "  \"takes\": [\n";
     for (size_t i = 0; i < session.takes.size(); ++i) {
         const auto& t = session.takes[i];
@@ -3438,6 +5151,58 @@ bool save_session_json(const Session& session, const std::string& path, std::str
         ofs << "      \"id\": " << t.id << ",\n";
         ofs << "      \"name\": \"" << json_escape(t.name) << "\",\n";
         ofs << "      \"source_wav_path\": \"" << json_escape(t.source_wav_path) << "\",\n";
+        ofs << "      \"source_rel_path\": \"" << json_escape(t.source_rel_path) << "\",\n";
+        ofs << "      \"source_abs_fallback\": \"" << json_escape(t.source_abs_fallback) << "\",\n";
+        ofs << "      \"sha256_16\": \"" << json_escape(t.sha256_16) << "\",\n";
+        ofs << "      \"sample_count\": " << t.sample_count << ",\n";
+        ofs << "      \"variation_id\": \"" << json_escape(t.variation_id) << "\",\n";
+        ofs << "      \"layer_id\": \"" << json_escape(t.layer_id) << "\",\n";
+        ofs << "      \"guide_score\": {\"pitch_pct\": " << t.guide_score.pitch_pct
+            << ", \"pocket_ms\": " << t.guide_score.pocket_ms
+            << ", \"mean_cents_err\": " << t.guide_score.mean_cents_err
+            << ", \"composite\": " << t.guide_score.composite
+            << ", \"scored_syllables\": " << t.guide_score.scored_syllables << "},\n";
+        ofs << "      \"mic_diag\": {\"peak_dbfs\": " << t.mic_diag.peak_dbfs
+            << ", \"rms_dbfs\": " << t.mic_diag.rms_dbfs
+            << ", \"clip_samples\": " << t.mic_diag.clip_samples
+            << ", \"proximity_ratio_db\": " << t.mic_diag.proximity_ratio_db
+            << ", \"room_decay_ms\": " << t.mic_diag.room_decay_ms
+            << ", \"sibilance_ratio_db\": " << t.mic_diag.sibilance_ratio_db
+            << ", \"plosive_count\": " << t.mic_diag.plosive_count
+            << ", \"passaggio_sag_cents\": " << t.mic_diag.passaggio_sag_cents
+            << ", \"passaggio_sag_bar\": " << t.mic_diag.passaggio_sag_bar
+            << ", \"dynamic_swing_db\": " << t.mic_diag.dynamic_swing_db
+            << ", \"is_grit_take\": " << (t.mic_diag.is_grit_take ? "true" : "false")
+            << ", \"centroid_hz\": " << t.mic_diag.centroid_hz
+            << ", \"warnings\": [";
+        for (size_t wi = 0; wi < t.mic_diag.warnings.size(); ++wi) {
+            if (wi > 0) ofs << ", ";
+            ofs << "\"" << json_escape(t.mic_diag.warnings[wi]) << "\"";
+        }
+        ofs << "]},\n";
+        ofs << "      \"phrase_audits\": ";
+        write_phrase_audit_array_json(ofs, t.phrase_audits);
+        ofs << ",\n";
+        ofs << "      \"starred\": " << (t.starred ? "true" : "false") << ",\n";
+        ofs << "      \"trashed\": " << (t.trashed ? "true" : "false") << ",\n";
+        ofs << "      \"vocal_audit\": {\"valid\": " << (t.vocal_audit.valid ? "true" : "false")
+            << ", \"diction_score\": " << t.vocal_audit.diction_score
+            << ", \"vowel_score\": " << t.vocal_audit.vowel_score
+            << ", \"cvr_db\": " << t.vocal_audit.cvr_db
+            << ", \"onset_flux\": " << t.vocal_audit.onset_flux
+            << ", \"sibilance_ratio_db\": " << t.vocal_audit.sibilance_ratio_db
+            << ", \"swallowed_endings_ratio\": " << t.vocal_audit.swallowed_endings_ratio
+            << ", \"body_db\": " << t.vocal_audit.body_db
+            << ", \"boxy_db\": " << t.vocal_audit.boxy_db
+            << ", \"nasal_db\": " << t.vocal_audit.nasal_db
+            << ", \"presence_db\": " << t.vocal_audit.presence_db
+            << ", \"air_db\": " << t.vocal_audit.air_db
+            << ", \"hnr_db\": " << t.vocal_audit.hnr_db
+            << ", \"best_fx_rack\": \"" << json_escape(t.vocal_audit.best_fx_rack) << "\""
+            << ", \"fx_scores\": [" << t.vocal_audit.fx_scores[0] << ", " << t.vocal_audit.fx_scores[1]
+            << ", " << t.vocal_audit.fx_scores[2] << ", " << t.vocal_audit.fx_scores[3] << "]"
+            << ", \"diction_tag\": \"" << json_escape(t.vocal_audit.diction_tag) << "\""
+            << ", \"vowel_tag\": \"" << json_escape(t.vocal_audit.vowel_tag) << "\"},\n";
         ofs << "      \"bw_track_id\": \"" << json_escape(t.bw_track_id) << "\",\n";
         ofs << "      \"bw_track_name\": \"" << json_escape(t.bw_track_name) << "\",\n";
         ofs << "      \"bw_clip_name\": \"" << json_escape(t.bw_clip_name) << "\",\n";
@@ -3476,7 +5241,6 @@ bool save_session_json(const Session& session, const std::string& path, std::str
         ofs << "      \"micro_detune_cents\": " << t.micro_detune_cents << ",\n";
         ofs << "      \"timeline_offset_samples\": " << t.timeline_offset_samples << ",\n";
 
-        // Multi-clip origins
         ofs << "      \"bw_clips\": [";
         for (size_t c = 0; c < t.bw_clips.size(); ++c) {
             const auto& cl = t.bw_clips[c];
@@ -3487,17 +5251,18 @@ bool save_session_json(const Session& session, const std::string& path, std::str
         }
         ofs << "],\n";
 
-        // Pitch blobs (full non-destructive edit state)
-        ofs << "      \"blobs\": [\n";
+        // Sparse user-edited blob deltas ONLY (never bloats clap.state with regeneratable baseline blobs!)
+        ofs << "      \"blob_deltas\": [";
+        bool first_d = true;
         for (size_t b = 0; b < t.blobs.size(); ++b) {
             const auto& pb = t.blobs[b];
-            ofs << "        {\"start_frame\": " << pb.start_frame
+            if (!blob_has_user_edits(pb)) continue;
+            if (!first_d) ofs << ", ";
+            first_d = false;
+            ofs << "{\"blob_index\": " << b
+                << ", \"start_frame\": " << pb.start_frame
                 << ", \"end_frame\": " << pb.end_frame
                 << ", \"orig_midi\": " << pb.orig_midi
-                << ", \"drift_cents\": " << pb.drift_cents
-                << ", \"vib_rate_hz\": " << pb.vib_rate_hz
-                << ", \"vib_depth_c\": " << pb.vib_depth_c
-                << ", \"avg_rms_db\": " << pb.avg_rms_db
                 << ", \"pitch_offset_st\": " << pb.pitch_offset_st
                 << ", \"pitch_snap_pct\": " << pb.pitch_snap_pct
                 << ", \"drift_smooth_pct\": " << pb.drift_smooth_pct
@@ -3509,16 +5274,26 @@ bool save_session_json(const Session& session, const std::string& path, std::str
                 << ", \"gain_db\": " << pb.gain_db
                 << ", \"time_start_offset_ms\": " << pb.time_start_offset_ms
                 << ", \"time_end_offset_ms\": " << pb.time_end_offset_ms
-                << ", \"transition_pct\": " << pb.transition_pct
-                << "}" << (b + 1 < t.blobs.size() ? "," : "") << "\n";
+                << ", \"transition_pct\": " << pb.transition_pct << "}";
         }
-        ofs << "      ],\n";
+        ofs << "],\n";
 
-        // Polyphonic chord blobs
-        ofs << "      \"chords\": [\n";
+        // Polyphonic chord blobs (only emit full chords when not sparse OR when edited)
+        ofs << "      \"chords\": [";
+        bool first_c = true;
         for (size_t c = 0; c < t.chords.size(); ++c) {
             const auto& cb = t.chords[c];
-            ofs << "        {\"start_frame\": " << cb.start_frame
+            bool has_edit = (std::fabs(cb.pitch_shift_st) > 1e-3f || std::fabs(cb.gain_db) > 1e-3f);
+            for (const auto& cn : cb.notes) {
+                if (std::fabs(cn.pitch_offset_st) > 1e-3f || std::fabs(cn.gain_db) > 1e-3f || cn.muted) {
+                    has_edit = true;
+                    break;
+                }
+            }
+            if (sparse_for_clap_state && !has_edit) continue;
+            if (!first_c) ofs << ", ";
+            first_c = false;
+            ofs << "{\"start_frame\": " << cb.start_frame
                 << ", \"end_frame\": " << cb.end_frame
                 << ", \"root_pc\": " << cb.root_pc
                 << ", \"quality\": " << cb.quality
@@ -3537,54 +5312,70 @@ bool save_session_json(const Session& session, const std::string& path, std::str
                     << ", \"gain_db\": " << cn.gain_db
                     << ", \"muted\": " << (cn.muted ? "true" : "false") << "}";
             }
-            ofs << "]}" << (c + 1 < t.chords.size() ? "," : "") << "\n";
+            ofs << "]}";
         }
-        ofs << "      ],\n";
+        ofs << "],\n";
 
-        // Warp pins (all pins, preserving manual user overrides!)
-        ofs << "      \"warp_pins\": [\n";
+        // Warp pins (in sparse clap.state mode, persist ONLY user_manual == true overrides!)
+        ofs << "      \"warp_pins\": [";
+        bool first_p = true;
         for (size_t p_i = 0; p_i < t.warp_pins.size(); ++p_i) {
             const auto& wp = t.warp_pins[p_i];
-            ofs << "        {\"src_sample\": " << wp.src_sample
+            if (sparse_for_clap_state && !wp.user_manual) continue;
+            if (!first_p) ofs << ", ";
+            first_p = false;
+            ofs << "{\"src_sample\": " << wp.src_sample
                 << ", \"dst_sample\": " << wp.dst_sample
                 << ", \"zone_kind\": " << static_cast<int>(wp.zone_kind)
-                << ", \"user_manual\": " << (wp.user_manual ? "true" : "false")
-                << "}" << (p_i + 1 < t.warp_pins.size() ? "," : "") << "\n";
+                << ", \"user_manual\": " << (wp.user_manual ? "true" : "false") << "}";
         }
-        ofs << "      ]\n";
+        ofs << "]\n";
         ofs << "    }" << (i + 1 < session.takes.size() ? "," : "") << "\n";
     }
     ofs << "  ]\n}\n";
-    return ofs.good();
+    return ofs.str();
 }
 
-bool load_session_json(Session& session, const std::string& path, std::string* err) {
-    std::ifstream ifs(path);
-    if (!ifs) {
-        if (err) *err = "Cannot open session file: " + path;
-        return false;
-    }
-    std::stringstream ss;
-    ss << ifs.rdbuf();
-    std::string body = ss.str();
-
+bool deserialize_session_json_str(Session& session, const std::string& body, bool lazy_audio, std::string* err) {
     JsonParser parser{body, 0};
     JsonVal root;
     if (!parser.parse_val(root) || root.type != JsonVal::Object) {
-        if (err) *err = "Invalid JSON in session file: " + path;
+        if (err) *err = "Invalid JSON in session payload";
         return false;
     }
 
-    session.session_file = path;
+    std::string uuid = root.str("session_uuid");
+    if (!uuid.empty()) session.session_uuid = uuid;
+    else if (session.session_uuid.empty()) session.session_uuid = generate_session_uuid();
+
     std::string title = root.str("title");
     if (!title.empty()) session.title = title;
-    session.project_dir = root.str("project_dir");
-    session.bpm = root.num("bpm", 128.0);
+    session.project_dir = root.str("project_dir", session.project_dir);
+    session.bw_project_dir = root.str("bw_project_dir", session.project_dir);
+    if (session.project_dir.empty() && !session.bw_project_dir.empty()) session.project_dir = session.bw_project_dir;
+    session.practice_speed = std::clamp(static_cast<float>(root.num("practice_speed", session.practice_speed)), 0.5f, 1.5f);
+    session.preferred_output_device = root.str("preferred_output_device", session.preferred_output_device);
+    if (root.get("guide_gain_db")) {
+        session.vocal_guide.guide_gain_db = std::clamp(static_cast<float>(root.num("guide_gain_db", session.vocal_guide.guide_gain_db)), -24.0f, 6.0f);
+    }
+    session.bpm = root.num("bpm", session.bpm > 20.0 ? session.bpm : 128.0);
+    if (const JsonVal* ts = root.get("time_sig"); ts && ts->type == JsonVal::Array && ts->arr.size() >= 2) {
+        session.time_sig_num = std::max(1, static_cast<int>(ts->arr[0].nval));
+        session.time_sig_denom = std::max(1, static_cast<int>(ts->arr[1].nval));
+    }
     session.timeline_start_beat = root.num("timeline_start_beat", 0.0);
     session.key_root_pc = static_cast<int32_t>(root.num("key_root_pc", 0));
     session.scale_kind = static_cast<int32_t>(root.num("scale_kind", SCALE_MINOR));
     session.return_mode = static_cast<ReturnMode>(static_cast<int>(root.num("return_mode", 0)));
-    session.view_mode = static_cast<ViewMode>(static_cast<int>(root.num("view_mode", 0)));
+    if (root.get("view_mode")) {
+        session.view_mode = static_cast<ViewMode>(static_cast<int>(root.num("view_mode", 0)));
+    } else if (!root.str("active_view").empty()) {
+        std::string av = root.str("active_view");
+        if (av == "sing_guide") session.view_mode = ViewMode::SingGuide;
+        else if (av == "pitch_blobs") session.view_mode = ViewMode::PitchBlobs;
+        else if (av == "swipe_comp") session.view_mode = ViewMode::SwipeComp;
+        else session.view_mode = ViewMode::AlignLanes;
+    }
     session.bypass_processed = root.boolean("bypass_processed", false);
     session.show_ghost_takes = root.boolean("show_ghost_takes", true);
     session.selected_take_idx = static_cast<int>(root.num("selected_take_idx", -1));
@@ -3593,15 +5384,28 @@ bool load_session_json(Session& session, const std::string& path, std::string* e
     session.sel_end_sample = static_cast<int64_t>(root.num("sel_end_sample", 0));
     session.comp_enabled = root.boolean("comp_enabled", false);
     session.comp_solo = root.boolean("comp_solo", false);
+    session.grit_takes_count = static_cast<int>(root.num("grit_takes_count", 0));
+    session.grit_cumulative_sec = static_cast<float>(root.num("grit_cumulative_sec", 0.0));
+    session.export_template_track_id = root.str("export_template_track_id");
     session.backing_path = root.str("backing_path");
     session.backing_gain_db = static_cast<float>(root.num("backing_gain_db", -6.0));
     session.backing_muted = root.boolean("backing_muted", false);
     session.backing_audio.clear();
-    if (!session.backing_path.empty()) {
+    if (!lazy_audio && !session.backing_path.empty()) {
         std::vector<float> bg;
         if (load_audio_file_mono_48k(session.backing_path, bg)) {
             session.backing_audio = std::move(bg);
         }
+    }
+
+    if (const JsonVal* vp = root.get("vocal_profile"); vp && vp->type == JsonVal::Object) {
+        session.vocal_profile.floor_midi = static_cast<int>(vp->num("floor_midi", 45));
+        session.vocal_profile.sweet_ceiling_midi = static_cast<int>(vp->num("sweet_ceiling_midi", 65));
+        session.vocal_profile.hard_ceiling_midi = static_cast<int>(vp->num("hard_ceiling_midi", 67));
+    }
+
+    if (const JsonVal* vg = root.get("vocal_guide")) {
+        parse_vocal_guide_json_from(vg, session.vocal_guide);
     }
 
     session.comp_slices.clear();
@@ -3618,14 +5422,97 @@ bool load_session_json(Session& session, const std::string& path, std::string* e
         }
     }
 
-    session.takes.clear();
+    session.comp_by_layer.clear();
+    if (const JsonVal* cbl = root.get("comp_by_layer"); cbl && cbl->type == JsonVal::Object) {
+        for (size_t i = 0; i < cbl->obj_keys.size() && i < cbl->obj_vals.size(); ++i) {
+            const auto& lo = cbl->obj_vals[i];
+            if (lo.type != JsonVal::Object) continue;
+            LayerCompState lc;
+            lc.layer_id = cbl->obj_keys[i];
+            lc.comp_enabled = lo.boolean("comp_enabled", false);
+            if (const JsonVal* sl_arr = lo.get("slices"); sl_arr && sl_arr->type == JsonVal::Array) {
+                for (const auto& item : sl_arr->arr) {
+                    if (item.type != JsonVal::Object) continue;
+                    CompSlice cs;
+                    cs.start_sample = static_cast<int64_t>(item.num("start_sample", 0));
+                    cs.end_sample = static_cast<int64_t>(item.num("end_sample", 0));
+                    cs.take_idx = static_cast<int>(item.num("take_idx", 0));
+                    cs.score = static_cast<float>(item.num("score", 0.0));
+                    cs.user_manual = item.boolean("user_manual", false);
+                    lc.slices.push_back(cs);
+                }
+            }
+            session.comp_by_layer.push_back(std::move(lc));
+        }
+    }
+
     if (const JsonVal* takes_arr = root.get("takes"); takes_arr && takes_arr->type == JsonVal::Array) {
+        session.takes.clear();
         for (const auto& item : takes_arr->arr) {
             if (item.type != JsonVal::Object) continue;
             Take tk;
             tk.id = static_cast<int>(item.num("id", session.next_take_id++));
             tk.name = item.str("name");
             tk.source_wav_path = item.str("source_wav_path");
+            tk.source_rel_path = item.str("source_rel_path");
+            tk.source_abs_fallback = item.str("source_abs_fallback");
+            tk.sha256_16 = item.str("sha256_16");
+            tk.sample_count = static_cast<int64_t>(item.num("sample_count", 0));
+            tk.variation_id = item.str("variation_id");
+            tk.layer_id = item.str("layer_id");
+            if (const JsonVal* gs = item.get("guide_score"); gs && gs->type == JsonVal::Object) {
+                tk.guide_score.pitch_pct = static_cast<float>(gs->num("pitch_pct", 0.0));
+                tk.guide_score.pocket_ms = static_cast<float>(gs->num("pocket_ms", 0.0));
+                tk.guide_score.mean_cents_err = static_cast<float>(gs->num("mean_cents_err", 0.0));
+                tk.guide_score.composite = static_cast<float>(gs->num("composite", 0.0));
+                tk.guide_score.scored_syllables = static_cast<int>(gs->num("scored_syllables", 0));
+            }
+            if (const JsonVal* md = item.get("mic_diag"); md && md->type == JsonVal::Object) {
+                tk.mic_diag.peak_dbfs = static_cast<float>(md->num("peak_dbfs", -120.0));
+                tk.mic_diag.rms_dbfs = static_cast<float>(md->num("rms_dbfs", -120.0));
+                tk.mic_diag.clip_samples = static_cast<int>(md->num("clip_samples", 0));
+                tk.mic_diag.proximity_ratio_db = static_cast<float>(md->num("proximity_ratio_db", 0.0));
+                tk.mic_diag.room_decay_ms = static_cast<float>(md->num("room_decay_ms", 0.0));
+                tk.mic_diag.sibilance_ratio_db = static_cast<float>(md->num("sibilance_ratio_db", 0.0));
+                tk.mic_diag.plosive_count = static_cast<int>(md->num("plosive_count", 0));
+                tk.mic_diag.passaggio_sag_cents = static_cast<float>(md->num("passaggio_sag_cents", 0.0));
+                tk.mic_diag.passaggio_sag_bar = static_cast<int>(md->num("passaggio_sag_bar", 0));
+                tk.mic_diag.dynamic_swing_db = static_cast<float>(md->num("dynamic_swing_db", 0.0));
+                tk.mic_diag.is_grit_take = md->boolean("is_grit_take", false);
+                tk.mic_diag.centroid_hz = static_cast<float>(md->num("centroid_hz", 0.0));
+                if (const JsonVal* wa = md->get("warnings"); wa && wa->type == JsonVal::Array) {
+                    for (const auto& wv : wa->arr) {
+                        if (wv.type == JsonVal::String) tk.mic_diag.warnings.push_back(wv.sval);
+                    }
+                }
+            }
+
+            parse_phrase_audit_array_json(item.get("phrase_audits"), tk.phrase_audits);
+            tk.starred = item.boolean("starred", false);
+            tk.trashed = item.boolean("trashed", false);
+            if (const JsonVal* va = item.get("vocal_audit"); va && va->type == JsonVal::Object) {
+                tk.vocal_audit.valid = va->boolean("valid", true);
+                tk.vocal_audit.diction_score = static_cast<float>(va->num("diction_score", 100.0));
+                tk.vocal_audit.vowel_score = static_cast<float>(va->num("vowel_score", 100.0));
+                tk.vocal_audit.cvr_db = static_cast<float>(va->num("cvr_db", -10.0));
+                tk.vocal_audit.onset_flux = static_cast<float>(va->num("onset_flux", 0.08));
+                tk.vocal_audit.sibilance_ratio_db = static_cast<float>(va->num("sibilance_ratio_db", 0.0));
+                tk.vocal_audit.swallowed_endings_ratio = static_cast<float>(va->num("swallowed_endings_ratio", 0.0));
+                tk.vocal_audit.body_db = static_cast<float>(va->num("body_db", -6.0));
+                tk.vocal_audit.boxy_db = static_cast<float>(va->num("boxy_db", -8.0));
+                tk.vocal_audit.nasal_db = static_cast<float>(va->num("nasal_db", -14.0));
+                tk.vocal_audit.presence_db = static_cast<float>(va->num("presence_db", -18.0));
+                tk.vocal_audit.air_db = static_cast<float>(va->num("air_db", -26.0));
+                tk.vocal_audit.hnr_db = static_cast<float>(va->num("hnr_db", 18.5));
+                tk.vocal_audit.best_fx_rack = va->str("best_fx_rack", "nsfx-punk-shout-vocal");
+                tk.vocal_audit.diction_tag = va->str("diction_tag", "crisp_diction");
+                tk.vocal_audit.vowel_tag = va->str("vowel_tag", "balanced_resonant_vowels");
+                if (const JsonVal* fxs = va->get("fx_scores"); fxs && fxs->type == JsonVal::Array) {
+                    for (size_t fi = 0; fi < 4 && fi < fxs->arr.size(); ++fi) {
+                        tk.vocal_audit.fx_scores[fi] = static_cast<float>(fxs->arr[fi].nval);
+                    }
+                }
+            }
             tk.bw_track_id = item.str("bw_track_id");
             tk.bw_track_name = item.str("bw_track_name");
             tk.bw_clip_name = item.str("bw_clip_name");
@@ -3677,16 +5564,49 @@ bool load_session_json(Session& session, const std::string& path, std::string* e
                 }
             }
 
-            // Load audio & analyze if source WAV is reachable, preserving saved breath/tail settings
-            float saved_breath = tk.breath_gain_db;
-            bool saved_tail = tk.match_guide_tail;
-            if (!tk.source_wav_path.empty() && load_audio_file_mono_48k(tk.source_wav_path, tk.raw_audio)) {
-                analyze_take(tk, session.key_root_pc, session.scale_kind);
-                tk.breath_gain_db = saved_breath;
-                tk.match_guide_tail = saved_tail;
+            // Parse sparse v3 blob_deltas[]
+            if (const JsonVal* d_arr = item.get("blob_deltas"); d_arr && d_arr->type == JsonVal::Array) {
+                for (const auto& bo : d_arr->arr) {
+                    if (bo.type != JsonVal::Object) continue;
+                    BlobDelta bd;
+                    bd.blob_index = static_cast<int>(bo.num("blob_index", -1));
+                    bd.start_frame = static_cast<int>(bo.num("start_frame", 0));
+                    bd.end_frame = static_cast<int>(bo.num("end_frame", 0));
+                    bd.orig_midi = static_cast<float>(bo.num("orig_midi", 60.0));
+                    bd.pitch_offset_st = static_cast<float>(bo.num("pitch_offset_st", 0.0));
+                    bd.pitch_snap_pct = static_cast<float>(bo.num("pitch_snap_pct", 0.0));
+                    bd.drift_smooth_pct = static_cast<float>(bo.num("drift_smooth_pct", 0.0));
+                    bd.vibrato_scale_pct = static_cast<float>(bo.num("vibrato_scale_pct", 100.0));
+                    bd.vib_add_depth_c = static_cast<float>(bo.num("vib_add_depth_c", 0.0));
+                    bd.vib_add_rate_hz = static_cast<float>(bo.num("vib_add_rate_hz", 5.4));
+                    bd.vib_add_delay_ms = static_cast<float>(bo.num("vib_add_delay_ms", 120.0));
+                    bd.formant_shift_st = static_cast<float>(bo.num("formant_shift_st", 0.0));
+                    bd.gain_db = static_cast<float>(bo.num("gain_db", 0.0));
+                    bd.time_start_offset_ms = static_cast<float>(bo.num("time_start_offset_ms", 0.0));
+                    bd.time_end_offset_ms = static_cast<float>(bo.num("time_end_offset_ms", 0.0));
+                    bd.transition_pct = static_cast<float>(bo.num("transition_pct", 35.0));
+                    tk.pending_blob_deltas.push_back(bd);
+                }
             }
 
-            // Restore saved PitchBlobs (overrides auto-detected blobs so manual pitch/split/merge/gain edits survive 100%!)
+            if (lazy_audio) {
+                tk.audio_loaded = false;
+            } else {
+                float saved_breath = tk.breath_gain_db;
+                bool saved_tail = tk.match_guide_tail;
+                VocalAuditMetrics saved_va = tk.vocal_audit;
+                std::string resolved = resolve_take_wav_path(session, tk);
+                if (!resolved.empty() && load_audio_file_mono_48k(resolved, tk.raw_audio)) {
+                    tk.source_wav_path = resolved;
+                    analyze_take(tk, session.key_root_pc, session.scale_kind);
+                    tk.breath_gain_db = saved_breath;
+                    tk.match_guide_tail = saved_tail;
+                    if (saved_va.valid) tk.vocal_audit = saved_va;
+                    tk.audio_loaded = true;
+                }
+            }
+
+            // Legacy v2 full blobs[] override if present
             if (const JsonVal* b_arr = item.get("blobs"); b_arr && b_arr->type == JsonVal::Array && !b_arr->arr.empty()) {
                 tk.blobs.clear();
                 tk.blobs.reserve(b_arr->arr.size());
@@ -3714,6 +5634,12 @@ bool load_session_json(Session& session, const std::string& path, std::string* e
                     pb.transition_pct = static_cast<float>(bo.num("transition_pct", 35.0));
                     tk.blobs.push_back(pb);
                 }
+            }
+
+            // Apply sparse v3 blob_deltas onto analyzed (or synthetic fallback) blobs immediately if not lazy
+            if (!lazy_audio && !tk.pending_blob_deltas.empty()) {
+                apply_blob_deltas_to_take(tk, tk.pending_blob_deltas);
+                tk.pending_blob_deltas.clear();
             }
 
             // Restore saved ChordBlobs
@@ -3748,7 +5674,7 @@ bool load_session_json(Session& session, const std::string& path, std::string* e
                 }
             }
 
-            // Restore saved WarpPins (especially manual overrides!)
+            // Restore saved WarpPins
             if (const JsonVal* p_arr = item.get("warp_pins"); p_arr && p_arr->type == JsonVal::Array && !p_arr->arr.empty()) {
                 tk.warp_pins.clear();
                 tk.warp_pins.reserve(p_arr->arr.size());
@@ -3769,10 +5695,63 @@ bool load_session_json(Session& session, const std::string& path, std::string* e
         }
     }
 
-    if (session.comp_enabled && !session.comp_slices.empty()) {
-        render_master_comp(session);
+    if (!lazy_audio) {
+        for (const auto& lc : session.comp_by_layer) {
+            if (lc.comp_enabled && !lc.slices.empty()) render_layer_comp(session, lc.layer_id);
+        }
+        if (session.comp_enabled && !session.comp_slices.empty()) {
+            render_master_comp(session);
+        }
     }
-    return !session.takes.empty() || !session.backing_path.empty();
+    return !session.takes.empty() || !session.backing_path.empty() || !session.vocal_guide.variations.empty();
+}
+
+namespace {
+
+std::string infer_project_dir_from_session_path(const std::string& path) {
+    namespace fs = std::filesystem;
+    fs::path p(path);
+    fs::path cur = p.parent_path();
+    for (int depth = 0; depth < 4 && !cur.empty(); ++depth) {
+        if (cur.filename() == "recordings" && cur.has_parent_path()) {
+            std::error_code ec;
+            if (fs::is_directory(cur.parent_path(), ec)) return cur.parent_path().string();
+        }
+        cur = cur.parent_path();
+    }
+    return "";
+}
+
+} // namespace
+
+bool save_session_json(Session& session, const std::string& path, std::string* err) {
+    std::string inferred = infer_project_dir_from_session_path(path);
+    migrate_vault_takes_to_project(session, inferred);
+    std::ofstream ofs(path);
+    if (!ofs) {
+        if (err) *err = "Cannot open session file for write: " + path;
+        return false;
+    }
+    std::string body = serialize_session_v3_json(session, false);
+    ofs.write(body.data(), static_cast<std::streamsize>(body.size()));
+    return ofs.good();
+}
+
+bool save_session_json(const Session& session, const std::string& path, std::string* err) {
+    Session copy = session;
+    return save_session_json(copy, path, err);
+}
+
+bool load_session_json(Session& session, const std::string& path, std::string* err) {
+    std::ifstream ifs(path);
+    if (!ifs) {
+        if (err) *err = "Cannot open session file: " + path;
+        return false;
+    }
+    std::stringstream ss;
+    ss << ifs.rdbuf();
+    session.session_file = path;
+    return deserialize_session_json_str(session, ss.str(), false, err);
 }
 
 } // namespace nova_align

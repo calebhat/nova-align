@@ -50,12 +50,238 @@ enum class ViewMode : int32_t {
     AlignLanes = 0,
     PitchBlobs = 1,
     SwipeComp = 2,
+    SingGuide = 3,
 };
 
 enum class TrackMode : int32_t {
     VocalMono = 0,   // Formant-preserving TD-PSOLA + 3-zone vowel/consonant/breath
     GuitarPoly = 1,  // Polyphonic chord detection + pick-transient protected R3 Finer stretch
     BassMono = 2,    // Extended low-freq 38Hz YIN + pick-transient + sub-sample phase lock
+};
+
+enum class PitchBackend : int32_t {
+    Auto = 0,    // Uses SwiftF0 CPU ONNX when available, else pYIN Viterbi
+    Pyin = 1,    // Pure DSP Mauch & Dixon pYIN + Viterbi HMM
+    SwiftF0 = 2, // MIT SwiftF0 ~135 KB CPU ONNX (falls back to pYIN if unavailable)
+};
+
+enum class GuideSynthMode : int32_t {
+    Off = 0,
+    AutoDuck = 1,
+    AlwaysOn = 2,
+};
+
+enum class GuideSynthTimbre : int32_t {
+    FormantWarm = 0,
+    FormantBright = 1,
+    SoftBell = 2,
+};
+
+// ---------------------------------------------------------------------------
+// SingGuide Vocal Chart, Mic Coaching & Diagnostics Types (v3)
+// ---------------------------------------------------------------------------
+struct VocalProfile {
+    int floor_midi = 45;          // A2
+    int sweet_ceiling_midi = 65;  // F4 (default vocal chorus power ceiling)
+    int hard_ceiling_midi = 67;   // G4 (brief climax accent hard cap)
+};
+
+struct MicCoaching {
+    std::string delivery_mode = "conversational"; // whisper_breathy | conversational | full_anthemic | distorted_scream
+    std::string distance_in = "6-8 in";
+    std::string angle_deg = "0-10 deg off-axis";
+    bool hpf_300hz_on = false;
+    bool pad_20db_on = false;
+    std::string preamp_gain_hint = "baseline (peaks -10..-6 dBFS)";
+    std::string technique_cue = "Speak it on pitch; tall sternum, steady distance.";
+};
+
+struct VocalSyllable {
+    std::string text;
+    int word_idx = 0;
+    int syl_idx = 0;
+    double p_center_beat = 0.0;        // Vowel nucleus beat (visual bar start!)
+    float pre_beat_offset_ms = 0.0f;   // Consonant lead-in before p_center_beat
+    double duration_beats = 0.5;
+    float midi_pitch = 60.0f;          // Target MIDI pitch (<= 0 for unpitched/spoken)
+    int stress = 0;                    // 0=unstressed, 1=primary, 2=secondary
+    std::string vowel;                 // e.g. "AH", "EH", "EY", "OO"
+    std::string vowel_class;           // e.g. "open", "mid_open", "diphthong_open", "closed"
+    std::string onset_c;               // e.g. "ST", "P", ""
+    std::string coda_c;                // e.g. "T", "S", ""
+    bool is_pickup = false;
+    bool is_anticipation = false;
+    bool vibrato_target = false;
+    float breath_after_beats = 0.0f;
+    std::string vowel_mod_hint;        // e.g. "hold EH core 90%, snap Y glide late"
+};
+
+struct VocalPhrase {
+    std::string id;
+    std::string section = "verse";     // verse | pre_chorus | chorus | bridge | drop | outro
+    int bar = 1;
+    int bars = 2;
+    std::string entry_class = "on_beat_1"; // on_beat_1 | after_beat_1 | pickup
+    std::string contour = "arch";
+    std::string lyric_display;
+    MicCoaching mic_coaching;
+    std::vector<VocalSyllable> syllables;
+};
+
+struct VocalLayer {
+    std::string id = "lead";           // lead | double_l | double_r | harm_lo3 | harm_hi3 | oohs | counter | sweeps
+    std::string role = "lead";
+    std::string name = "Main Lead";
+    float default_pan = 0.0f;
+    float default_gain_db = 0.0f;
+    std::string delivery = "sung_chest_mix"; // sung_chest_mix | whisper | falsetto | ooh_ah_pad | sweep | gang_shout
+    bool muted = false;
+    bool solo = false;
+    bool ghost_overlay = false;
+    std::vector<VocalPhrase> phrases;
+};
+
+struct VocalVariationMetrics {
+    float prosody_score = 0.0f;
+    float chord_tone_ratio = 0.0f;
+    int max_midi = 65;
+};
+
+struct VocalVariation {
+    std::string id = "var_a";
+    std::string name = "Variation A";
+    std::string source = "ai:nova";
+    std::vector<std::string> vibe_tags;
+    VocalVariationMetrics metrics;
+    std::vector<VocalLayer> layers;
+};
+
+struct PhraseAuditOverlay {
+    double start_beat = 0.0;
+    double end_beat = 0.0;
+    std::string verdict = "KEEP"; // KEEP | FIX_IN_ALIGN | REDO_PUNCH_IN
+    float diction_score = 100.0f;
+    float vowel_score = 100.0f;
+    std::string short_cue;
+    std::string fx_rack_hint;
+    std::string mic_flag;
+};
+
+struct VocalGuide {
+    std::string active_variation_id;
+    std::string active_layer_id = "lead";
+    GuideSynthMode guide_synth_mode = GuideSynthMode::AutoDuck;
+    GuideSynthTimbre guide_synth_timbre = GuideSynthTimbre::FormantWarm;
+    float guide_gain_db = -9.0f;
+    float tolerance_cents = 35.0f;
+    bool hear_lead_on_harmony = true;
+    MicCoaching default_mic_coaching;
+    std::vector<VocalVariation> variations;
+    std::vector<PhraseAuditOverlay> active_redo_overlays;
+
+    const VocalVariation* active_variation() const {
+        if (variations.empty()) return nullptr;
+        for (const auto& v : variations) {
+            if (v.id == active_variation_id) return &v;
+        }
+        return &variations[0];
+    }
+    VocalVariation* active_variation() {
+        if (variations.empty()) return nullptr;
+        for (auto& v : variations) {
+            if (v.id == active_variation_id) return &v;
+        }
+        return &variations[0];
+    }
+    const VocalLayer* find_layer(const std::string& var_id, const std::string& layer_id) const {
+        const VocalVariation* var = nullptr;
+        for (const auto& v : variations) {
+            if (!var_id.empty() && v.id == var_id) { var = &v; break; }
+        }
+        if (!var) var = active_variation();
+        if (!var || var->layers.empty()) return nullptr;
+        for (const auto& l : var->layers) {
+            if (!layer_id.empty() && l.id == layer_id) return &l;
+        }
+        return &var->layers[0];
+    }
+    const VocalLayer* active_layer() const {
+        return find_layer(active_variation_id, active_layer_id);
+    }
+    VocalLayer* active_layer() {
+        VocalVariation* var = active_variation();
+        if (!var || var->layers.empty()) return nullptr;
+        for (auto& l : var->layers) {
+            if (l.id == active_layer_id) return &l;
+        }
+        return &var->layers[0];
+    }
+};
+
+struct GuideScore {
+    float pitch_pct = 0.0f;        // 0..100 % of target syllables within tolerance
+    float pocket_ms = 0.0f;        // mean abs P-center timing offset (ms)
+    float mean_cents_err = 0.0f;   // mean abs pitch error (cents)
+    float composite = 0.0f;        // 0..1 overall quality score
+    int scored_syllables = 0;
+};
+
+struct MicDiag {
+    float peak_dbfs = -120.0f;
+    float rms_dbfs = -120.0f;
+    int clip_samples = 0;              // samples with |x| >= 0.999
+    float proximity_ratio_db = 0.0f;   // dB(RMS[100..250Hz]) - dB(RMS[1..4kHz])
+    float room_decay_ms = 0.0f;        // blind DRR -15dB post-phonation tail time
+    float sibilance_ratio_db = 0.0f;   // p95 high-ZCR dB(RMS[5..9.5kHz]) - dB(RMS[0.3..4kHz])
+    int plosive_count = 0;             // 20..90Hz transient burst hits
+    float passaggio_sag_cents = 0.0f;  // worst E4+ sustain sag (negative = flat)
+    int passaggio_sag_bar = 0;
+    float dynamic_swing_db = 0.0f;     // p95 - p15 voiced frame RMS dB
+    bool is_grit_take = false;         // aggressive shout/grit take detector
+    float centroid_hz = 0.0f;
+    float systematic_lag_ms = 0.0f;    // constant timing offset across take (>12ms calibration hint)
+    std::vector<std::string> warnings; // actionable AKG P120 / UMC404HD coaching messages
+};
+
+struct VocalAuditMetrics {
+    bool valid = false;
+    float diction_score = 100.0f;           // 0..100 consonant articulation score
+    float vowel_score = 100.0f;             // 0..100 sustained vowel formant/HNR score
+    float cvr_db = -10.0f;                  // Consonant-to-Vowel Energy Ratio (dB)
+    float onset_flux = 0.08f;               // 2-6 kHz normalized positive onset spectral flux (p95)
+    float sibilance_ratio_db = 0.0f;        // 5.5-9.5 kHz vs 2-5 kHz diction separation (dB)
+    float swallowed_endings_ratio = 0.0f;   // 0..1 fraction of phrases with swallowed endings
+    float body_db = -6.0f;                  // 140-320 Hz relative to total (dB)
+    float boxy_db = -8.0f;                  // 320-650 Hz relative to total (dB)
+    float nasal_db = -14.0f;                // 850-1800 Hz relative to total (dB)
+    float presence_db = -18.0f;             // 2.2-4.2 kHz relative to total (dB)
+    float air_db = -26.0f;                  // 6-12 kHz relative to total (dB)
+    float hnr_db = 18.5f;                   // Full-band short-window Harmonic-to-Noise Ratio (dB)
+    std::string best_fx_rack = "nsfx-punk-shout-vocal";
+    // [0]=pop_punk_rock_wall, [1]=velvet_dream_relic, [2]=hyperpop_glaive_chop, [3]=gritty_punk_shout
+    float fx_scores[4] = {88.0f, 88.0f, 88.0f, 85.0f};
+    std::string diction_tag = "crisp_diction";
+    std::string vowel_tag = "balanced_resonant_vowels";
+};
+
+// Sparse user-edit delta persisted in clap.state ('NAV3') instead of full baseline blobs[]
+struct BlobDelta {
+    int blob_index = -1;
+    int start_frame = 0;
+    int end_frame = 0;
+    float orig_midi = 60.0f;
+    float pitch_offset_st = 0.0f;
+    float pitch_snap_pct = 0.0f;
+    float drift_smooth_pct = 0.0f;
+    float vibrato_scale_pct = 100.0f;
+    float vib_add_depth_c = 0.0f;
+    float vib_add_rate_hz = 5.4f;
+    float vib_add_delay_ms = 120.0f;
+    float formant_shift_st = 0.0f;
+    float gain_db = 0.0f;
+    float time_start_offset_ms = 0.0f;
+    float time_end_offset_ms = 0.0f;
+    float transition_pct = 35.0f;
 };
 
 struct ChordNote {
@@ -65,6 +291,13 @@ struct ChordNote {
     float gain_db = 0.0f;         // -18..+12 dB individual note level inside the chord
     bool muted = false;           // remove/mute this single note from the chord
     bool selected = false;
+    // Phase 2 polyphonic NMF & ring-out metadata (appended to preserve aggregate initializers)
+    float inharmonicity_b = 0.0f; // fitted quadratic string inharmonicity coefficient B
+    float decay_slope_db = 0.0f;  // natural per-frame decay slope (dB/frame, negative for decaying plucks)
+    int start_frame = -1;         // optional note-specific start frame (-1 = inherit chord start)
+    int end_frame = -1;           // optional note-specific end frame (-1 = inherit chord end)
+    float time_stretch = 1.0f;    // 0.5..2.0 per-note length scale (uses natural decay ring-out when >1 on plucks)
+    bool take_background = true;  // attach proportional unpitched/pick-attack energy when muting/moving
 };
 
 struct ChordBlob {
@@ -83,6 +316,18 @@ struct ChordBlob {
 
     // Individual editable polyphonic notes inside this chord / vocal stack!
     std::vector<ChordNote> notes;
+    // Phase 2/4 extensions (appended to preserve aggregate initializers)
+    int bass_pc = -1;           // 0..11 lowest sounding pitch class (-1 or == root_pc for root position, else slash chord!)
+    std::string display_symbol; // key-aware note-driven chord symbol with inversions (e.g. "Bb/D", "F#m7")
+    std::vector<ChordNote> inactive_candidates; // rejected candidates kept for View 2 Note Assignment Mode
+};
+
+struct BreathBlob {
+    int start_frame = 0;
+    int end_frame = 0;       // exclusive
+    float anchor_midi = 60.0f;
+    float gain_db = 0.0f;    // -24..+6 dB individual breath gain ride (stacks with take.breath_gain_db)
+    bool selected = false;
 };
 
 struct CompSlice {
@@ -91,6 +336,14 @@ struct CompSlice {
     int take_idx = 0;
     float score = 0.0f;
     bool user_manual = false;
+};
+
+struct LayerCompState {
+    std::string layer_id;
+    bool comp_enabled = false;
+    std::vector<CompSlice> slices;
+    std::vector<float> rendered_audio;
+    std::string rendered_wav_path;
 };
 
 struct ClipOrigin {
@@ -109,7 +362,7 @@ struct WarpPin {
 
 struct PitchBlob {
     int start_frame = 0;
-    int end_frame = 0;          // exclusive
+    int end_frame = 0;          // exclusive (voiced vowel nucleus)
     float orig_midi = 60.0f;    // detected median MIDI pitch
     float drift_cents = 0.0f;   // detected linear drift across blob
     float vib_rate_hz = 0.0f;   // detected natural vibrato rate
@@ -130,6 +383,9 @@ struct PitchBlob {
     float time_end_offset_ms = 0.0f;   // manual blob right-edge micro-trim
     float transition_pct = 35.0f;      // 0..100% smooth pitch glide entering/exiting adjacent blobs
     bool selected = false;
+    // Phase 1/4 consonant-anchored syllable bounds (appended to preserve aggregate initializers)
+    int onset_start_frame = -1; // consonant-anchored syllable start (<= start_frame; -1 = same as start_frame)
+    int coda_end_frame = -1;    // consonant-anchored phrase coda end (>= end_frame; -1 = same as end_frame)
 };
 
 struct AlignMetrics {
@@ -150,6 +406,22 @@ struct Take {
     std::string source_wav_path;
     std::string rendered_wav_path;
 
+    // v3 Dual-path audio persistence & SingGuide tagging
+    std::string source_rel_path;       // project-relative: recordings/nova-align/takes/...
+    std::string source_abs_fallback;   // ~/.local/share/nova-align/vault/<uuid>/...
+    std::string sha256_16;             // 16-hex audio integrity fingerprint
+    int64_t sample_count = 0;
+    std::string variation_id;          // VocalVariation::id (e.g. "var_a")
+    std::string layer_id;              // VocalLayer::id (e.g. "lead", "double_l")
+    GuideScore guide_score;
+    MicDiag mic_diag;
+    VocalAuditMetrics vocal_audit;
+    std::vector<PhraseAuditOverlay> phrase_audits;
+    std::vector<BlobDelta> pending_blob_deltas;
+    bool audio_loaded = true;
+    bool starred = false;
+    bool trashed = false;
+
     // Bitwig home-track metadata (for exact round-trip Return Back)
     std::string bw_track_id;
     std::string bw_track_name;
@@ -166,6 +438,7 @@ struct Take {
 
     // Mixer & workflow state
     TrackMode track_mode = TrackMode::VocalMono;
+    PitchBackend pitch_backend = PitchBackend::Auto;
     bool is_guide = false;
     bool is_harmony_clone = false;
     bool muted = false;
@@ -225,6 +498,7 @@ struct Take {
     std::vector<float> dtw_map_src;    // ref_frame -> continuous src_frame
     std::vector<WarpPin> warp_pins;
     std::vector<PitchBlob> blobs;
+    std::vector<BreathBlob> breaths;
     std::vector<ChordBlob> chords;
     AlignMetrics metrics;
     bool dirty_render = true;
@@ -232,9 +506,15 @@ struct Take {
 
 struct Session {
     std::string title = "NOVA Align Session";
+    std::string session_uuid;
     std::string project_dir;
+    std::string bw_project_dir;
     std::string session_file;
+    float practice_speed = 1.0f;
+    std::string preferred_output_device;
     double bpm = 128.0;
+    int time_sig_num = 4;
+    int time_sig_denom = 4;
     double timeline_start_beat = 0.0;
     int32_t key_root_pc = 0;           // 0=C .. 11=B
     int32_t scale_kind = SCALE_MINOR;
@@ -242,6 +522,14 @@ struct Session {
     ViewMode view_mode = ViewMode::AlignLanes;
     bool bypass_processed = false;     // Instant A/B raw vs processed
     bool show_ghost_takes = true;      // Overlay other takes' pitch curves in Blob View
+
+    // v3 SingGuide Vocal Chart, Profile & Per-Layer Comping
+    VocalProfile vocal_profile;
+    VocalGuide vocal_guide;
+    std::vector<LayerCompState> comp_by_layer;
+    int grit_takes_count = 0;
+    float grit_cumulative_sec = 0.0f;
+    std::string export_template_track_id; // Optional unarmed template track with NOVASynthFX (no NOVAAlign.clap)
 
     std::vector<Take> takes;
     int selected_take_idx = -1;
@@ -309,6 +597,31 @@ inline const char* harmony_name(int32_t hm) {
         case HARM_OCTAVE_UP: return "+Oct";
         case HARM_OCTAVE_DOWN: return "-Oct";
         default: return "Unison";
+    }
+}
+
+inline const char* view_mode_name(ViewMode vm) {
+    switch (vm) {
+        case ViewMode::SingGuide: return "sing_guide";
+        case ViewMode::PitchBlobs: return "pitch_blobs";
+        case ViewMode::SwipeComp: return "swipe_comp";
+        default: return "align_lanes";
+    }
+}
+
+inline const char* guide_synth_mode_name(GuideSynthMode m) {
+    switch (m) {
+        case GuideSynthMode::AlwaysOn: return "always_on";
+        case GuideSynthMode::Off: return "off";
+        default: return "auto_duck";
+    }
+}
+
+inline const char* guide_synth_timbre_name(GuideSynthTimbre t) {
+    switch (t) {
+        case GuideSynthTimbre::FormantBright: return "formant_bright";
+        case GuideSynthTimbre::SoftBell: return "soft_bell";
+        default: return "formant_warm";
     }
 }
 

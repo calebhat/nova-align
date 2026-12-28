@@ -1,6 +1,8 @@
 #pragma once
 
 #include "nova_align_types.h"
+#include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -22,6 +24,12 @@ void analyze_take(Take& take, int32_t root_pc = 0, int32_t scale_kind = SCALE_MI
 
 // Auto-infer VocalMono / GuitarPoly / BassMono from take/track name
 TrackMode infer_track_mode(const std::string& name);
+
+// Audio-content auto-classification (Basic Pitch polyphony gate + pitch cues + filename fallback)
+TrackMode auto_detect_track_mode(const std::vector<float>& mono_48k, const std::string& name_hint);
+
+// Expose shared FFTW plan mutex for clean-room DSP submodules & tests
+std::mutex& dsp_fftw_mutex();
 
 // Sub-sample phase alignment + polarity flip check (for Guitar DI+Amp or tight L/R doubles!)
 void apply_subsample_phase_lock(Take& take, const Take& guide);
@@ -52,6 +60,22 @@ void align_and_render_session(Session& session, bool only_selected = false);
 // Duplicate an existing take into a new Harmony Clone lane ready for instant harmony shaping
 int duplicate_take_as_harmony(Session& session, int source_idx, int32_t harmony_mode, float pan = 0.0f);
 
+// Ceiling-safe Harmony Clone: auto-avoids sung notes > F4/G4 by routing to -3rd/-6th below or DSP sheen
+int duplicate_take_as_ceiling_safe_harmony(Session& session, int source_idx, int32_t requested_harmony_mode, float pan = 0.0f);
+
+// Clone active Lead phrases/syllables into a ceiling-safe VocalLayer inside VocalGuide
+// (target_role: "harm_lo3" | "double_l" | "double_r" | "oohs" | "harm_hi3")
+bool generate_ceiling_safe_layer_in_guide(Session& sess, const std::string& target_role);
+
+// Auto-compute consonant lead-in pre_beat_offset_ms (0/35/60/95/125 ms) & optional onset_c from lyric text
+float compute_pre_beat_offset_ms_for_text(const std::string& text, std::string* out_onset_c = nullptr);
+
+// Auto-migrate vault takes into <project_dir>/recordings/nova-align/takes/ (hardlink or copy fallback)
+#ifndef NOVA_ALIGN_MIGRATE_VAULT_DECLARED
+#define NOVA_ALIGN_MIGRATE_VAULT_DECLARED
+int migrate_vault_takes_to_project(Session& sess, const std::string& project_dir = "");
+#endif
+
 // Interactive blob editing helpers
 bool split_blob_at_frame(Take& take, int frame);
 bool merge_blob_with_next(Take& take, int blob_idx);
@@ -59,7 +83,43 @@ bool merge_blob_with_next(Take& take, int blob_idx);
 // Diagnostic alignment lag & phase correlation verifier
 AlignMetrics measure_alignment_metrics(const Take& guide, const Take& take, bool use_rendered);
 
-// Session JSON persistence (.novaalign sidecar)
+// ---------------------------------------------------------------------------
+// SingGuide v3 Engine: Scoring, Guide-Aware Auto-Comp, Snap-to-Guide, Vault & v3 State
+// ---------------------------------------------------------------------------
+std::string generate_session_uuid();
+std::string compute_audio_sha256_16(const std::vector<float>& mono);
+
+bool compress_zlib(const std::string& raw, std::vector<uint8_t>& out_comp);
+bool decompress_zlib(const uint8_t* comp, size_t comp_len, size_t expected_raw_len, std::string& out_raw);
+
+// Dual-path WAV vault persistence (<project_dir>/recordings/nova-align/takes/ + ~/.local/share/nova-align/vault/<uuid>/)
+bool persist_take_wav_dual(const Session& session, Take& take, std::string* err = nullptr);
+std::string resolve_take_wav_path(const Session& session, const Take& take);
+bool load_take_audio_and_apply_deltas(const Session& session, Take& take, std::string* err = nullptr);
+void load_session_audio_async(Session& session, std::mutex& sess_mutex, std::function<void()> on_done = nullptr);
+
+// Score a recorded take against its target VocalGuide layer (pitch %, P-center pocket ms, composite 0..1)
+GuideScore score_take_against_guide(const Session& session, const Take& take, const VocalLayer* layer = nullptr);
+
+// In-Take / In-Comp / In-Process Phrase Audit Overlays (auto-populated after capture or pushed via audit.set IPC)
+std::vector<PhraseAuditOverlay> build_basic_phrase_audits(const Session& session, const Take& take);
+bool apply_audit_overlays_json(Session& session, const std::string& json_body, int take_id = -1, std::string* err = nullptr);
+
+// Phrase-boundary Guide-Aware Auto-Comp per layer (updates session.comp_by_layer and mirrors lead -> master_comp)
+void auto_comp_layer_guide_aware(Session& session, const std::string& layer_id);
+void render_layer_comp(Session& session, const std::string& layer_id);
+
+// 1-Click "Snap to Vocal Guide" tuning preserving organic vibrato & applying drift smoothing
+bool snap_to_vocal_guide(Session& session, int take_idx, float amount_pct = 80.0f, float drift_pct = 50.0f, float preserve_vibrato_pct = 85.0f);
+int snap_layer_to_vocal_guide(Session& session, const std::string& layer_id, float amount_pct = 80.0f, float drift_pct = 50.0f, float preserve_vibrato_pct = 85.0f);
+
+// Session JSON v3 persistence (.novaalign sidecar + compact sparse string for CLAP 'NAV3' state)
+std::string serialize_session_v3_json(const Session& session, bool sparse_for_clap_state = false);
+bool deserialize_session_json_str(Session& session, const std::string& json_body, bool lazy_audio = false, std::string* err = nullptr);
+std::string serialize_vocal_guide_json(const VocalGuide& guide);
+bool deserialize_vocal_guide_json_str(VocalGuide& out_guide, const std::string& json_body, std::string* err = nullptr);
+
+bool save_session_json(Session& session, const std::string& path, std::string* err = nullptr);
 bool save_session_json(const Session& session, const std::string& path, std::string* err = nullptr);
 bool load_session_json(Session& session, const std::string& path, std::string* err = nullptr);
 

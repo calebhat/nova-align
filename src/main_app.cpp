@@ -5,7 +5,9 @@
 #include "ui_renderer.h"
 
 #include <SDL3/SDL.h>
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -16,6 +18,8 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <mutex>
 #include <sstream>
@@ -35,6 +39,7 @@ std::string json_escape(const std::string& s) {
         else if (c == '"') out += "\\\"";
         else if (c == '\n') out += "\\n";
         else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
         else out.push_back(c);
     }
     return out;
@@ -64,7 +69,7 @@ std::string extract_json_string(const std::string& json, const std::string& key)
     return out;
 }
 
-int extract_json_int(const std::string& json, const std::string& key, int fallback) {
+double extract_json_double(const std::string& json, const std::string& key, double fallback) {
     std::string needle = "\"" + key + "\"";
     size_t pos = json.find(needle);
     if (pos == std::string::npos) return fallback;
@@ -73,14 +78,115 @@ int extract_json_int(const std::string& json, const std::string& key, int fallba
     ++pos;
     while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
     try {
-        return std::stoi(json.substr(pos));
+        return std::stod(json.substr(pos));
     } catch (...) {
         return fallback;
     }
 }
 
-// Non-blocking AF_UNIX IPC server (/tmp/nova-align.sock) so NOVA CLI or voice commands
-// can pull Bitwig takes, align, comp, save, export MIDI, or render back cleanly!
+int extract_json_int(const std::string& json, const std::string& key, int fallback) {
+    return static_cast<int>(std::llround(extract_json_double(json, key, static_cast<double>(fallback))));
+}
+
+bool extract_json_bool(const std::string& json, const std::string& key, bool fallback) {
+    std::string needle = "\"" + key + "\"";
+    size_t pos = json.find(needle);
+    if (pos == std::string::npos) return fallback;
+    pos = json.find(':', pos + needle.size());
+    if (pos == std::string::npos) return fallback;
+    ++pos;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
+    if (json.compare(pos, 4, "true") == 0) return true;
+    if (json.compare(pos, 5, "false") == 0) return false;
+    return fallback;
+}
+
+// Extract balanced JSON object/array substring for `"key": {...}` or `[...]`
+std::string extract_json_sub(const std::string& json, const std::string& key) {
+    std::string needle = "\"" + key + "\"";
+    size_t pos = json.find(needle);
+    if (pos == std::string::npos) return "";
+    pos = json.find(':', pos + needle.size());
+    if (pos == std::string::npos) return "";
+    ++pos;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n' || json[pos] == '\r')) ++pos;
+    if (pos >= json.size() || (json[pos] != '{' && json[pos] != '[')) return "";
+    char open_c = json[pos];
+    char close_c = (open_c == '{') ? '}' : ']';
+    int depth = 0;
+    bool in_str = false;
+    for (size_t i = pos; i < json.size(); ++i) {
+        char c = json[i];
+        if (in_str) {
+            if (c == '\\') { ++i; continue; }
+            if (c == '"') in_str = false;
+            continue;
+        }
+        if (c == '"') { in_str = true; continue; }
+        if (c == open_c) ++depth;
+        else if (c == close_c) {
+            --depth;
+            if (depth == 0) return json.substr(pos, i - pos + 1);
+        }
+    }
+    return "";
+}
+
+std::vector<std::string> extract_json_str_array(const std::string& json, const std::string& key) {
+    std::vector<std::string> out;
+    std::string sub = extract_json_sub(json, key);
+    if (sub.size() < 2 || sub.front() != '[') return out;
+    size_t p = 1;
+    while (p < sub.size()) {
+        size_t q0 = sub.find('"', p);
+        if (q0 == std::string::npos) break;
+        size_t q1 = q0 + 1;
+        std::string val;
+        while (q1 < sub.size() && sub[q1] != '"') {
+            if (sub[q1] == '\\' && q1 + 1 < sub.size()) ++q1;
+            val.push_back(sub[q1++]);
+        }
+        out.push_back(val);
+        p = q1 + 1;
+    }
+    return out;
+}
+
+// Cue Bitwig transport loop over :61172 native TCP NDJSON (non-blocking / quick timeout)
+void cue_bitwig_transport_loop(double start_beat, double end_beat) {
+    if (end_beat <= start_beat) return;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return;
+    struct timeval tv{};
+    tv.tv_sec = 2;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(61172);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        close(fd);
+        return;
+    }
+    std::ostringstream req;
+    req << std::fixed << std::setprecision(4)
+        << "{\"jsonrpc\":\"2.0\",\"id\":9101,\"method\":\"transport.set\",\"params\":{"
+        << "\"loopEnabled\":true,\"loop\":{\"start\":" << start_beat
+        << ",\"length\":" << (end_beat - start_beat)
+        << "},\"position\":" << start_beat << "}}\n";
+    std::string payload = req.str();
+    ssize_t w = send(fd, payload.data(), payload.size(), MSG_NOSIGNAL);
+    (void)w;
+    char buf[1024];
+    ssize_t r = recv(fd, buf, sizeof(buf), 0);
+    (void)r;
+    close(fd);
+}
+
+// Non-blocking AF_UNIX IPC server (/tmp/nova-align.sock) supporting ALL legacy & SingGuide v3 commands!
 class AlignIpcServer {
 public:
     AlignIpcServer(Session& sess, std::mutex& mtx, WorkbenchUI* ui, AudioPreviewEngine* audio)
@@ -117,33 +223,66 @@ private:
         while (running_.load()) {
             int cfd = accept(fd_, nullptr, nullptr);
             if (cfd < 0) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
                 continue;
             }
-            char buf[8192];
-            ssize_t n = read(cfd, buf, sizeof(buf) - 1);
-            if (n > 0) {
-                buf[n] = '\0';
-                std::string cmd(buf);
+            struct timeval tv{};
+            tv.tv_sec = 2;
+            tv.tv_usec = 0;
+            setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+            std::string cmd;
+            char chunk[8192];
+            while (cmd.size() < 1024u * 1024u) {
+                ssize_t n = recv(cfd, chunk, sizeof(chunk), 0);
+                if (n <= 0) break;
+                cmd.append(chunk, static_cast<size_t>(n));
+                if (cmd.find('\n') != std::string::npos) break;
+            }
+            if (!cmd.empty()) {
+                size_t nl = cmd.find('\n');
+                if (nl != std::string::npos) cmd.resize(nl);
                 std::string reply = handle(cmd);
-                ssize_t w = write(cfd, reply.data(), reply.size());
-                (void)w;
+                size_t sent = 0;
+                while (sent < reply.size()) {
+                    ssize_t w = send(cfd, reply.data() + sent, reply.size() - sent, MSG_NOSIGNAL);
+                    if (w <= 0) break;
+                    sent += static_cast<size_t>(w);
+                }
             }
             close(cfd);
         }
     }
 
-    std::string handle(const std::string& cmd) {
-        if (cmd.find("\"ping\"") != std::string::npos || cmd.find("ping") == 0) {
+    void push_shm_after_edit() {
+        if (audio_) audio_->sync_state_with_clap_shm(sess_, mtx_, true);
+    }
+
+    std::string handle(const std::string& raw) {
+        std::string cmd = extract_json_string(raw, "cmd");
+        if (cmd.empty()) cmd = extract_json_string(raw, "method");
+        if (cmd.empty()) {
+            if (raw.find("ping") == 0) cmd = "ping";
+            else if (raw.find("status") == 0) cmd = "status";
+        }
+
+        if (cmd == "ping") {
             return "{\"ok\":true,\"app\":\"nova-align\"}\n";
         }
-        if (cmd.find("\"status\"") != std::string::npos || cmd.find("status") == 0) {
+        if (cmd == "status") {
             std::lock_guard<std::mutex> lk(mtx_);
             std::ostringstream oss;
             oss << "{\"ok\":true,\"takes\":" << sess_.takes.size()
                 << ",\"bpm\":" << sess_.bpm
                 << ",\"key\":\"" << note_name_pc(sess_.key_root_pc) << " " << scale_name(sess_.scale_kind)
-                << "\",\"backing_loaded\":" << (!sess_.backing_audio.empty() ? "true" : "false")
+                << "\",\"view_mode\":\"" << view_mode_name(sess_.view_mode)
+                << "\",\"active_variation_id\":\"" << json_escape(sess_.vocal_guide.active_variation_id)
+                << "\",\"active_layer_id\":\"" << json_escape(sess_.vocal_guide.active_layer_id)
+                << "\",\"variations\":" << sess_.vocal_guide.variations.size()
+                << ",\"redo_overlays\":" << sess_.vocal_guide.active_redo_overlays.size()
+                << ",\"capture_armed\":" << ((audio_ && audio_->capture_armed()) ? "true" : "false")
+                << ",\"backing_loaded\":" << (!sess_.backing_audio.empty() ? "true" : "false")
                 << ",\"comp_slices\":" << sess_.comp_slices.size()
                 << ",\"session_file\":\"" << json_escape(sess_.session_file) << "\""
                 << ",\"return_mode\":\""
@@ -151,28 +290,296 @@ private:
                 << "\"}\n";
             return oss.str();
         }
-        if (cmd.find("\"pull_bitwig\"") != std::string::npos) {
+        if (cmd == "guide.get") {
+            std::lock_guard<std::mutex> lk(mtx_);
+            return "{\"ok\":true,\"vocal_guide\":" + serialize_vocal_guide_json(sess_.vocal_guide) + "}\n";
+        }
+        if (cmd == "guide.set") {
+            bool ok = false;
+            std::string err;
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                std::string vg_sub = extract_json_sub(raw, "vocal_guide");
+                if (vg_sub.empty()) vg_sub = extract_json_sub(raw, "guide");
+                if (vg_sub.empty()) vg_sub = raw;
+                ok = deserialize_vocal_guide_json_str(sess_.vocal_guide, vg_sub, &err);
+                double b = extract_json_double(raw, "bpm", 0.0);
+                if (b > 20.0 && b <= 300.0) sess_.bpm = b;
+                if (raw.find("\"key_root_pc\"") != std::string::npos) {
+                    sess_.key_root_pc = extract_json_int(raw, "key_root_pc", sess_.key_root_pc);
+                }
+                if (raw.find("\"scale_kind\"") != std::string::npos) {
+                    sess_.scale_kind = extract_json_int(raw, "scale_kind", sess_.scale_kind);
+                }
+                if (ok && ui_) ui_->set_status("Loaded Vocal Guide via IPC (" + std::to_string(sess_.vocal_guide.variations.size()) + " variation(s)).");
+            }
+            if (ok) push_shm_after_edit();
+            return std::string("{\"ok\":") + (ok ? "true" : "false") +
+                   (err.empty() ? "" : (",\"error\":\"" + json_escape(err) + "\"")) + "}\n";
+        }
+        if (cmd == "guide.upsert_variation") {
+            std::string sub = extract_json_sub(raw, "variation");
+            if (sub.empty()) sub = raw;
+            VocalGuide tmp;
+            std::string wrapped = "{\"variations\":[" + sub + "]}";
+            if (!deserialize_vocal_guide_json_str(tmp, wrapped) || tmp.variations.empty()) {
+                return "{\"ok\":false,\"error\":\"invalid_variation\"}\n";
+            }
+            VocalVariation v_in = std::move(tmp.variations[0]);
+            std::string vid = v_in.id;
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                bool found = false;
+                for (auto& existing : sess_.vocal_guide.variations) {
+                    if (existing.id == vid) { existing = std::move(v_in); found = true; break; }
+                }
+                if (!found) sess_.vocal_guide.variations.push_back(std::move(v_in));
+                if (sess_.vocal_guide.active_variation_id.empty()) sess_.vocal_guide.active_variation_id = vid;
+                if (ui_) ui_->set_status("Upserted vocal variation '" + vid + "'.");
+            }
+            push_shm_after_edit();
+            return "{\"ok\":true,\"variation_id\":\"" + json_escape(vid) + "\"}\n";
+        }
+        if (cmd == "guide.upsert_layer") {
+            std::string sub = extract_json_sub(raw, "layer");
+            if (sub.empty()) sub = raw;
+            std::string vid = extract_json_string(raw, "variation_id");
+            VocalGuide tmp;
+            std::string wrapped = "{\"variations\":[{\"id\":\"tmp\",\"layers\":[" + sub + "]}]}";
+            if (!deserialize_vocal_guide_json_str(tmp, wrapped) || tmp.variations.empty() || tmp.variations[0].layers.empty()) {
+                return "{\"ok\":false,\"error\":\"invalid_layer\"}\n";
+            }
+            VocalLayer l_in = std::move(tmp.variations[0].layers[0]);
+            std::string lid = l_in.id;
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                VocalVariation* target = nullptr;
+                for (auto& v : sess_.vocal_guide.variations) {
+                    if (!vid.empty() && v.id == vid) { target = &v; break; }
+                }
+                if (!target) target = sess_.vocal_guide.active_variation();
+                if (!target) {
+                    sess_.vocal_guide.variations.push_back(VocalVariation{vid.empty() ? "var_a" : vid, "Variation A", "ai:nova", {}, {}, {}});
+                    target = &sess_.vocal_guide.variations.back();
+                }
+                bool found = false;
+                for (auto& l : target->layers) {
+                    if (l.id == lid) { l = std::move(l_in); found = true; break; }
+                }
+                if (!found) target->layers.push_back(std::move(l_in));
+                if (ui_) ui_->set_status("Upserted vocal layer '" + lid + "'.");
+            }
+            push_shm_after_edit();
+            return "{\"ok\":true,\"layer_id\":\"" + json_escape(lid) + "\"}\n";
+        }
+        if (cmd == "guide.patch_phrase") {
+            std::string pid = extract_json_string(raw, "phrase_id");
+            if (pid.empty()) pid = extract_json_string(raw, "id");
+            std::string new_lyric = extract_json_string(raw, "lyric_display");
+            std::string sub_ph = extract_json_sub(raw, "phrase");
+            bool patched = false;
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                VocalPhrase replacement;
+                bool has_full_ph = false;
+                if (!sub_ph.empty()) {
+                    VocalGuide tmp;
+                    std::string wrapped = "{\"variations\":[{\"id\":\"t\",\"layers\":[{\"id\":\"t\",\"phrases\":[" + sub_ph + "]}]}]}";
+                    if (deserialize_vocal_guide_json_str(tmp, wrapped) && !tmp.variations.empty() &&
+                        !tmp.variations[0].layers.empty() && !tmp.variations[0].layers[0].phrases.empty()) {
+                        replacement = std::move(tmp.variations[0].layers[0].phrases[0]);
+                        has_full_ph = true;
+                        if (pid.empty()) pid = replacement.id;
+                    }
+                }
+                for (auto& v : sess_.vocal_guide.variations) {
+                    for (auto& l : v.layers) {
+                        for (auto& ph : l.phrases) {
+                            if (ph.id == pid) {
+                                if (has_full_ph) {
+                                    if (!replacement.lyric_display.empty()) ph.lyric_display = replacement.lyric_display;
+                                    if (!replacement.syllables.empty()) ph.syllables = replacement.syllables;
+                                    if (!replacement.section.empty()) ph.section = replacement.section;
+                                    if (!replacement.contour.empty()) ph.contour = replacement.contour;
+                                }
+                                if (!new_lyric.empty()) ph.lyric_display = new_lyric;
+                                patched = true;
+                                break;
+                            }
+                        }
+                        if (patched) break;
+                    }
+                    if (patched) break;
+                }
+                if (patched && ui_) ui_->set_status("Patched phrase '" + pid + "' live via IPC.");
+            }
+            if (patched) push_shm_after_edit();
+            return std::string("{\"ok\":") + (patched ? "true" : "false") +
+                   ",\"phrase_id\":\"" + json_escape(pid) + "\"}\n";
+        }
+        if (cmd == "guide.select") {
+            std::string vid = extract_json_string(raw, "variation_id");
+            std::string lid = extract_json_string(raw, "layer_id");
+            std::string vm = extract_json_string(raw, "view_mode");
+            if (vm.empty()) vm = extract_json_string(raw, "active_view");
+            std::string gsm = extract_json_string(raw, "guide_synth_mode");
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (!vid.empty()) sess_.vocal_guide.active_variation_id = vid;
+                if (!lid.empty()) sess_.vocal_guide.active_layer_id = lid;
+                if (vm == "sing_guide") sess_.view_mode = ViewMode::SingGuide;
+                else if (vm == "swipe_comp") sess_.view_mode = ViewMode::SwipeComp;
+                else if (vm == "align_lanes") sess_.view_mode = ViewMode::AlignLanes;
+                else if (vm == "pitch_blobs") sess_.view_mode = ViewMode::PitchBlobs;
+                if (gsm == "off") sess_.vocal_guide.guide_synth_mode = GuideSynthMode::Off;
+                else if (gsm == "always_on") sess_.vocal_guide.guide_synth_mode = GuideSynthMode::AlwaysOn;
+                else if (gsm == "auto_duck") sess_.vocal_guide.guide_synth_mode = GuideSynthMode::AutoDuck;
+            }
+            push_shm_after_edit();
+            return "{\"ok\":true}\n";
+        }
+        if (cmd == "audit.get") {
+            std::lock_guard<std::mutex> lk(mtx_);
+            std::ostringstream os;
+            os << "{\"ok\":true,\"overlays\":[";
+            for (size_t i = 0; i < sess_.vocal_guide.active_redo_overlays.size(); ++i) {
+                const auto& ov = sess_.vocal_guide.active_redo_overlays[i];
+                if (i > 0) os << ",";
+                os << "{\"start_beat\":" << ov.start_beat
+                   << ",\"end_beat\":" << ov.end_beat
+                   << ",\"verdict\":\"" << json_escape(ov.verdict)
+                   << "\",\"diction_score\":" << ov.diction_score
+                   << ",\"vowel_score\":" << ov.vowel_score
+                   << ",\"short_cue\":\"" << json_escape(ov.short_cue)
+                   << "\",\"fx_rack_hint\":\"" << json_escape(ov.fx_rack_hint)
+                   << "\",\"mic_flag\":\"" << json_escape(ov.mic_flag) << "\"}";
+            }
+            os << "]}\n";
+            return os.str();
+        }
+        if (cmd == "audit.set") {
+            int tid = extract_json_int(raw, "take_id", -1);
+            bool ok = false;
+            std::string err;
+            size_t cnt = 0;
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                ok = apply_audit_overlays_json(sess_, raw, tid, &err);
+                cnt = sess_.vocal_guide.active_redo_overlays.size();
+                if (ok && ui_) {
+                    ui_->set_status("Loaded " + std::to_string(cnt) + " vocal audit coaching overlay(s) onto timeline.");
+                }
+            }
+            if (ok) push_shm_after_edit();
+            return std::string("{\"ok\":") + (ok ? "true" : "false") +
+                   ",\"overlays_count\":" + std::to_string(cnt) +
+                   (err.empty() ? "" : (",\"error\":\"" + json_escape(err) + "\"")) + "}\n";
+        }
+        if (cmd == "takes.list") {
+            std::lock_guard<std::mutex> lk(mtx_);
+            std::ostringstream os;
+            os << std::fixed << std::setprecision(2) << "{\"ok\":true,\"takes\":[";
+            for (size_t i = 0; i < sess_.takes.size(); ++i) {
+                const auto& tk = sess_.takes[i];
+                if (i > 0) os << ",";
+                os << "{\"id\":" << tk.id
+                   << ",\"name\":\"" << json_escape(tk.name)
+                   << "\",\"variation_id\":\"" << json_escape(tk.variation_id)
+                   << "\",\"layer_id\":\"" << json_escape(tk.layer_id)
+                   << "\",\"guide_score\":{\"pitch_pct\":" << tk.guide_score.pitch_pct
+                   << ",\"pocket_ms\":" << tk.guide_score.pocket_ms
+                   << ",\"composite\":" << tk.guide_score.composite
+                   << "},\"mic_diag\":{\"peak_dbfs\":" << tk.mic_diag.peak_dbfs
+                   << ",\"clip_samples\":" << tk.mic_diag.clip_samples
+                   << ",\"warnings_count\":" << tk.mic_diag.warnings.size()
+                   << "},\"starred\":" << (tk.starred ? "true" : "false")
+                   << ",\"trashed\":" << (tk.trashed ? "true" : "false")
+                   << ",\"vocal_audit\":{\"valid\":" << (tk.vocal_audit.valid ? "true" : "false")
+                   << ",\"diction_score\":" << tk.vocal_audit.diction_score
+                   << ",\"vowel_score\":" << tk.vocal_audit.vowel_score
+                   << ",\"best_fx_rack\":\"" << json_escape(tk.vocal_audit.best_fx_rack) << "\""
+                   << "},\"phrase_audits_count\":" << tk.phrase_audits.size() << "}";
+            }
+            os << "]}\n";
+            return os.str();
+        }
+        if (cmd == "takes.record") {
+            bool arm = extract_json_bool(raw, "arm", true);
+            if (audio_) audio_->set_capture_armed(arm);
+            double lb0 = extract_json_double(raw, "loop_start_beat", -1.0);
+            double lb1 = extract_json_double(raw, "loop_end_beat", -1.0);
+            if (lb0 >= 0.0 && lb1 > lb0) {
+                cue_bitwig_transport_loop(lb0, lb1);
+            }
+            if (ui_) ui_->set_status(arm ? "Capture Armed via IPC." : "Capture Disarmed via IPC.");
+            return std::string("{\"ok\":true,\"capture_armed\":") + (arm ? "true" : "false") + "}\n";
+        }
+        if (cmd == "comp.auto") {
+            std::string lid = extract_json_string(raw, "layer_id");
+            size_t sl_cnt = 0;
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                auto_comp_layer_guide_aware(sess_, lid);
+                sl_cnt = sess_.comp_slices.size();
+                if (ui_) ui_->set_status("Guide-Aware Auto-Comp completed via IPC (" + std::to_string(sl_cnt) + " phrases).");
+            }
+            push_shm_after_edit();
+            return "{\"ok\":true,\"slices\":" + std::to_string(sl_cnt) + "}\n";
+        }
+        if (cmd == "pitch.snap_to_guide") {
+            std::string lid = extract_json_string(raw, "layer_id");
+            int take_i = extract_json_int(raw, "take", -1);
+            float amt = static_cast<float>(extract_json_double(raw, "amount_pct", 80.0));
+            float drf = static_cast<float>(extract_json_double(raw, "drift_pct", 50.0));
+            float vib = static_cast<float>(extract_json_double(raw, "preserve_vibrato_pct", 85.0));
+            int snapped = 0;
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (take_i >= 0) {
+                    snapped = snap_to_vocal_guide(sess_, take_i, amt, drf, vib) ? 1 : 0;
+                } else {
+                    snapped = snap_layer_to_vocal_guide(sess_, lid, amt, drf, vib);
+                }
+                if (ui_) ui_->set_status("Snapped " + std::to_string(snapped) + " take(s) to Vocal Guide via IPC.");
+            }
+            push_shm_after_edit();
+            return "{\"ok\":" + std::string(snapped > 0 ? "true" : "false") +
+                   ",\"snapped_takes\":" + std::to_string(snapped) + "}\n";
+        }
+        if (cmd == "export.to_bitwig") {
+            auto layers = extract_json_str_array(raw, "layers");
+            bool apply_mm = extract_json_bool(raw, "apply_mix_map", true);
+            std::lock_guard<std::mutex> lk(mtx_);
+            auto r = export_layers_to_bitwig(sess_, layers, apply_mm);
+            if (ui_) ui_->set_status(r.message);
+            return std::string("{\"ok\":") + (r.ok ? "true" : "false") +
+                   ",\"tracks\":" + std::to_string(r.tracks_processed) +
+                   ",\"created\":" + std::to_string(r.tracks_created) +
+                   ",\"message\":\"" + json_escape(r.message) + "\"}\n";
+        }
+        if (cmd == "pull_bitwig") {
             std::lock_guard<std::mutex> lk(mtx_);
             auto r = pull_takes_from_bitwig(sess_, true);
+            if (r.ok) migrate_vault_takes_to_project(sess_);
             if (ui_) ui_->set_status(r.message);
             return std::string("{\"ok\":") + (r.ok ? "true" : "false") +
                    ",\"tracks\":" + std::to_string(r.tracks_processed) + "}\n";
         }
-        if (cmd.find("\"align\"") != std::string::npos) {
+        if (cmd == "align") {
             std::lock_guard<std::mutex> lk(mtx_);
             align_and_render_session(sess_, false);
             if (ui_) ui_->set_status("NOVA aligned all takes via IPC.");
             return "{\"ok\":true,\"aligned\":true}\n";
         }
-        if (cmd.find("\"comp\"") != std::string::npos) {
+        if (cmd == "comp") {
             std::lock_guard<std::mutex> lk(mtx_);
             auto_pick_swipe_comp(sess_, 4.0);
             if (ui_) ui_->set_status("Auto-Comp stitched best takes via IPC.");
             return "{\"ok\":true,\"slices\":" + std::to_string(sess_.comp_slices.size()) + "}\n";
         }
-        if (cmd.find("\"export_midi\"") != std::string::npos) {
+        if (cmd == "export_midi") {
             std::lock_guard<std::mutex> lk(mtx_);
-            int ti = extract_json_int(cmd, "take", sess_.selected_take_idx >= 0 ? sess_.selected_take_idx : 0);
+            int ti = extract_json_int(raw, "take", sess_.selected_take_idx >= 0 ? sess_.selected_take_idx : 0);
             std::string out_path;
             auto r = export_midi_to_bitwig(sess_, ti, &out_path);
             if (ui_) ui_->set_status(r.message);
@@ -180,9 +587,9 @@ private:
                    ",\"path\":\"" + json_escape(out_path) +
                    "\",\"message\":\"" + json_escape(r.message) + "\"}\n";
         }
-        if (cmd.find("\"save\"") != std::string::npos) {
+        if (cmd == "save") {
             std::lock_guard<std::mutex> lk(mtx_);
-            std::string path = extract_json_string(cmd, "path");
+            std::string path = extract_json_string(raw, "path");
             if (path.empty()) path = sess_.session_file;
             if (path.empty()) {
                 path = !sess_.project_dir.empty()
@@ -206,12 +613,132 @@ private:
             return std::string("{\"ok\":") + (ok ? "true" : "false") +
                    ",\"path\":\"" + json_escape(path) + "\"}\n";
         }
-        if (cmd.find("\"render_back\"") != std::string::npos) {
+        if (cmd == "render_back") {
             std::lock_guard<std::mutex> lk(mtx_);
             auto r = render_back_to_bitwig(sess_);
             if (ui_) ui_->set_status(r.message);
             return std::string("{\"ok\":") + (r.ok ? "true" : "false") +
                    ",\"tracks\":" + std::to_string(r.tracks_processed) + "}\n";
+        }
+        if (cmd == "device.list") {
+            std::vector<std::string> devs = audio_ ? audio_->list_playback_devices() : std::vector<std::string>{};
+            std::string act = audio_ ? audio_->active_playback_device() : "Default";
+            std::string pref = audio_ ? audio_->preferred_playback_device() : "";
+            std::ostringstream os;
+            os << "{\"ok\":true,\"active\":\"" << json_escape(act)
+               << "\",\"preferred\":\"" << json_escape(pref) << "\",\"devices\":[";
+            for (size_t i = 0; i < devs.size(); ++i) {
+                if (i > 0) os << ",";
+                os << "\"" << json_escape(devs[i]) << "\"";
+            }
+            os << "]}\n";
+            return os.str();
+        }
+        if (cmd == "device.select") {
+            std::string name = extract_json_string(raw, "name");
+            if (name.empty()) name = extract_json_string(raw, "device");
+            bool ok = audio_ ? audio_->select_playback_device(name) : false;
+            std::string act = audio_ ? audio_->active_playback_device() : "Default";
+            if (ok && ui_) ui_->set_status("Switched headphone output -> " + act);
+            return std::string("{\"ok\":") + (ok ? "true" : "false") +
+                   ",\"active\":\"" + json_escape(act) + "\"}\n";
+        }
+        if (cmd == "guide.generate_layer") {
+            std::string role = extract_json_string(raw, "role");
+            if (role.empty()) role = extract_json_string(raw, "layer_id");
+            if (role.empty()) role = "harm_lo3";
+            bool ok = false;
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                ok = generate_ceiling_safe_layer_in_guide(sess_, role);
+                if (ok && ui_) ui_->set_status("Generated ceiling-safe SingGuide layer '" + role + "' (<= F4/G4).");
+            }
+            if (ok) push_shm_after_edit();
+            return std::string("{\"ok\":") + (ok ? "true" : "false") +
+                   ",\"role\":\"" + json_escape(role) + "\"}\n";
+        }
+        if (cmd == "take.star" || cmd == "take.trash") {
+            bool is_star = (cmd == "take.star");
+            int tid = extract_json_int(raw, "take_id", -1);
+            int tidx = extract_json_int(raw, "take", -1);
+            bool has_val = (raw.find(is_star ? "\"starred\"" : "\"trashed\"") != std::string::npos);
+            bool set_val = extract_json_bool(raw, is_star ? "starred" : "trashed", true);
+            bool ok = false;
+            bool final_val = false;
+            int out_tid = -1;
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                int found = -1;
+                if (tid >= 0) {
+                    for (int i = 0; i < static_cast<int>(sess_.takes.size()); ++i) {
+                        if (sess_.takes[static_cast<size_t>(i)].id == tid) { found = i; break; }
+                    }
+                } else if (tidx >= 0 && tidx < static_cast<int>(sess_.takes.size())) {
+                    found = tidx;
+                } else if (sess_.selected_take_idx >= 0 && sess_.selected_take_idx < static_cast<int>(sess_.takes.size())) {
+                    found = sess_.selected_take_idx;
+                } else if (!sess_.takes.empty()) {
+                    found = static_cast<int>(sess_.takes.size()) - 1;
+                }
+                if (found >= 0) {
+                    auto& tk = sess_.takes[static_cast<size_t>(found)];
+                    if (is_star) {
+                        tk.starred = has_val ? set_val : !tk.starred;
+                        if (tk.starred) tk.trashed = false;
+                        final_val = tk.starred;
+                    } else {
+                        tk.trashed = has_val ? set_val : !tk.trashed;
+                        if (tk.trashed) tk.starred = false;
+                        final_val = tk.trashed;
+                    }
+                    out_tid = tk.id;
+                    ok = true;
+                    if (ui_) {
+                        ui_->set_status(tk.name + (is_star ? (final_val ? " starred ★" : " unstarred")
+                                                           : (final_val ? " trashed ✕ (excluded from Auto-Comp)" : " restored")));
+                    }
+                }
+            }
+            if (ok) push_shm_after_edit();
+            return std::string("{\"ok\":") + (ok ? "true" : "false") +
+                   ",\"take_id\":" + std::to_string(out_tid) +
+                   (is_star ? ",\"starred\":" : ",\"trashed\":") + (final_val ? "true" : "false") + "}\n";
+        }
+        if (cmd == "take.replay") {
+            bool stop_req = extract_json_bool(raw, "stop", false);
+            int tid = extract_json_int(raw, "take_id", -1);
+            int tidx = extract_json_int(raw, "take", -1);
+            if (stop_req) {
+                if (audio_) audio_->stop_replay();
+                return "{\"ok\":true,\"replaying\":false}\n";
+            }
+            int resolved = tidx;
+            if (tid >= 0) {
+                std::lock_guard<std::mutex> lk(mtx_);
+                for (int i = 0; i < static_cast<int>(sess_.takes.size()); ++i) {
+                    if (sess_.takes[static_cast<size_t>(i)].id == tid) { resolved = i; break; }
+                }
+            }
+            bool ok = audio_ ? audio_->replay_take(resolved) : false;
+            return std::string("{\"ok\":") + (ok ? "true" : "false") +
+                   ",\"replaying\":" + (ok ? "true" : "false") +
+                   ",\"take_idx\":" + std::to_string(audio_ ? audio_->replaying_take_idx() : -1) + "}\n";
+        }
+        if (cmd == "project.migrate_vault") {
+            std::string pdir = extract_json_string(raw, "project_dir");
+            int migrated = 0;
+            std::string resolved_dir;
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                migrated = migrate_vault_takes_to_project(sess_, pdir);
+                resolved_dir = sess_.project_dir;
+                if (ui_ && migrated > 0) {
+                    ui_->set_status("Migrated " + std::to_string(migrated) + " vault take(s) into project recordings.");
+                }
+            }
+            if (migrated > 0) push_shm_after_edit();
+            return "{\"ok\":true,\"migrated\":" + std::to_string(migrated) +
+                   ",\"project_dir\":\"" + json_escape(resolved_dir) + "\"}\n";
         }
         return "{\"ok\":false,\"error\":\"unknown command\"}\n";
     }
@@ -230,17 +757,26 @@ private:
 int main(int argc, char** argv) {
     std::vector<std::string> initial_wavs;
     std::string session_file;
+    std::string shm_name;
+    std::string guide_file;
     std::string backing_file;
     std::string screenshot_align;
     std::string screenshot_pitch;
     std::string screenshot_comp;
     std::string screenshot_guitar;
+    std::string screenshot_sing;
     bool auto_pull = false;
     bool auto_align = false;
     bool auto_harmony = false;
     bool auto_comp = false;
+    bool auto_comp_guide = false;
+    bool auto_snap_guide = false;
+    bool auto_export_layers = false;
     bool auto_export_midi = false;
+    bool open_sing_guide = false;
     bool headless_only = false;
+    float snap_guide_pct = 80.0f;
+    std::string comp_layer_id = "lead";
     std::string key_override;
     double bpm_override = 0.0;
     int win_w = 1440;
@@ -255,9 +791,21 @@ int main(int argc, char** argv) {
         else if (arg == "--align") auto_align = true;
         else if (arg == "--add-harmony") auto_harmony = true;
         else if (arg == "--auto-comp") auto_comp = true;
+        else if (arg == "--comp-auto") {
+            auto_comp_guide = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') comp_layer_id = argv[++i];
+        } else if (arg == "--snap-guide") {
+            auto_snap_guide = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                try { snap_guide_pct = std::clamp(std::stof(argv[++i]), 0.0f, 100.0f); } catch (...) {}
+            }
+        } else if (arg == "--export-layers") auto_export_layers = true;
         else if (arg == "--export-midi") auto_export_midi = true;
+        else if (arg == "--sing-guide") open_sing_guide = true;
         else if (arg == "--headless") headless_only = true;
+        else if (arg == "--shm" && i + 1 < argc) shm_name = argv[++i];
         else if (arg == "--session" && i + 1 < argc) session_file = argv[++i];
+        else if (arg == "--guide" && i + 1 < argc) guide_file = argv[++i];
         else if (arg == "--backing" && i + 1 < argc) backing_file = argv[++i];
         else if (arg == "--key" && i + 1 < argc) key_override = argv[++i];
         else if (arg == "--bpm" && i + 1 < argc) {
@@ -288,10 +836,13 @@ int main(int argc, char** argv) {
         else if (arg == "--screenshot-pitch" && i + 1 < argc) screenshot_pitch = argv[++i];
         else if (arg == "--screenshot-comp" && i + 1 < argc) screenshot_comp = argv[++i];
         else if (arg == "--screenshot-guitar" && i + 1 < argc) screenshot_guitar = argv[++i];
+        else if (arg == "--screenshot-sing" && i + 1 < argc) screenshot_sing = argv[++i];
         else if (arg == "--help" || arg == "-h") {
-            std::cout << "Usage: nova-align-app [wav1.wav wav2.wav ...] [--backing bed.wav] [--pull-bitwig] "
-                         "[--align] [--add-harmony] [--auto-comp] [--export-midi] [--key F#m] [--bpm 134] "
-                         "[--session file.novaalign] [--width 1440] [--height 860] [--loop s0:s1]\n";
+            std::cout << "Usage: nova-align-app [wav1.wav wav2.wav ...] [--backing bed.wav] [--guide chart.json] "
+                         "[--sing-guide] [--pull-bitwig] [--align] [--add-harmony] [--auto-comp] [--comp-auto layer] "
+                         "[--snap-guide pct] [--export-layers] [--export-midi] [--key F#m] [--bpm 134] "
+                         "[--shm /nova-align-sync-pid-idx] [--session file.novaalign] [--headless] "
+                         "[--width 1440] [--height 860] [--loop s0:s1]\n";
             return 0;
         } else {
             initial_wavs.push_back(arg);
@@ -299,6 +850,7 @@ int main(int argc, char** argv) {
     }
 
     Session session;
+    session.session_uuid = generate_session_uuid();
     std::mutex sess_mutex;
     sync_session_context_from_nova(session);
     if (!key_override.empty()) parse_key_string(key_override, session.key_root_pc, session.scale_kind);
@@ -308,6 +860,13 @@ int main(int argc, char** argv) {
         load_session_json(session, session_file);
         session.session_file = session_file;
     }
+    if (!guide_file.empty() && std::filesystem::exists(guide_file)) {
+        std::ifstream ifs(guide_file);
+        std::stringstream ss;
+        ss << ifs.rdbuf();
+        deserialize_vocal_guide_json_str(session.vocal_guide, ss.str());
+    }
+    if (open_sing_guide) session.view_mode = ViewMode::SingGuide;
 
     // Headless batch CLI mode (zero GUI, zero SDL window)
     if (headless_only) {
@@ -323,6 +882,7 @@ int main(int argc, char** argv) {
             tk.track_mode = infer_track_mode(tk.name);
             tk.is_guide = (session.takes.empty());
             if (tk.is_guide) {
+                tk.layer_id = "lead";
                 tk.sibilant_duck_db = 0.0f;
                 tk.breath_gain_db = 0.0f;
                 tk.match_guide_tail = false;
@@ -336,13 +896,18 @@ int main(int argc, char** argv) {
             load_backing_track(session, backing_file);
         }
         if (auto_harmony && !session.takes.empty()) {
-            duplicate_take_as_harmony(session, 0, HARM_THIRD_UP, 0.5f);
+            duplicate_take_as_ceiling_safe_harmony(session, 0, HARM_THIRD_UP, -0.45f);
+        }
+        if (auto_comp_guide && !session.takes.empty()) {
+            auto_comp_layer_guide_aware(session, comp_layer_id);
+        } else if (auto_comp && !session.takes.empty()) {
+            auto_pick_swipe_comp(session, 4.0);
         }
         if (auto_align && !session.takes.empty()) {
             align_and_render_session(session, false);
         }
-        if (auto_comp && !session.takes.empty()) {
-            auto_pick_swipe_comp(session, 4.0);
+        if (auto_snap_guide && !session.takes.empty()) {
+            snap_layer_to_vocal_guide(session, "all", snap_guide_pct, 50.0f, 85.0f);
         }
         if (auto_export_midi && !session.takes.empty()) {
             std::string out_mid;
@@ -350,13 +915,23 @@ int main(int argc, char** argv) {
             std::cout << mr.message << "\n";
             return mr.ok ? 0 : 1;
         }
+        if (auto_export_layers) {
+            auto er = export_layers_to_bitwig(session, {}, true);
+            std::cout << er.message << "\n";
+            return er.ok ? 0 : 1;
+        }
+        if (session.takes.empty()) {
+            std::cout << "NOVA Align headless ready (0 takes loaded).\n";
+            return 0;
+        }
         auto r = render_back_to_bitwig(session);
         std::cout << r.message << "\n";
         return r.ok ? 0 : 1;
     }
 
     bool screenshot_mode = (!screenshot_align.empty() || !screenshot_pitch.empty() ||
-                            !screenshot_comp.empty() || !screenshot_guitar.empty());
+                            !screenshot_comp.empty() || !screenshot_guitar.empty() ||
+                            !screenshot_sing.empty());
     if (!SDL_Init(SDL_INIT_VIDEO | (screenshot_mode ? 0 : SDL_INIT_AUDIO))) {
         std::cerr << "SDL_Init failed: " << SDL_GetError() << "\n";
         return 1;
@@ -370,17 +945,31 @@ int main(int argc, char** argv) {
     }
 
     AudioPreviewEngine audio;
-    audio.init(!screenshot_mode);
+    audio.init(!screenshot_mode, shm_name);
     audio.attach_session(&session, &sess_mutex);
     ui.attach(&session, &sess_mutex, &audio);
+    ui.set_on_cue_bitwig_loop([](double b0, double b1) {
+        std::thread([b0, b1]() { cue_bitwig_transport_loop(b0, b1); }).detach();
+    });
 
     if (!session.session_file.empty() && audio.shared_sync()) {
         std::snprintf(audio.shared_sync()->session_path,
                       sizeof(audio.shared_sync()->session_path), "%s", session.session_file.c_str());
     }
 
+    // Pull any existing VocalGuide pushed into CLAP SHM before GUI opened!
+    audio.sync_state_with_clap_shm(session, sess_mutex, false);
+    if (!session.bw_project_dir.empty() || !session.project_dir.empty()) {
+        std::lock_guard<std::mutex> lk(sess_mutex);
+        migrate_vault_takes_to_project(session);
+    }
+
     if (auto_pull) {
         auto r = pull_takes_from_bitwig(session, true);
+        if (r.ok) {
+            std::lock_guard<std::mutex> lk(sess_mutex);
+            migrate_vault_takes_to_project(session);
+        }
         ui.set_status(r.message);
     }
     if (!initial_wavs.empty()) {
@@ -390,14 +979,19 @@ int main(int argc, char** argv) {
         ui.load_backing_file(backing_file);
     }
     if (auto_harmony && !session.takes.empty()) {
-        duplicate_take_as_harmony(session, 0, HARM_THIRD_UP, 0.55f);
+        duplicate_take_as_ceiling_safe_harmony(session, 0, HARM_THIRD_UP, -0.45f);
     }
     if (auto_align && !session.takes.empty()) {
         align_and_render_session(session, false);
         ui.set_status("Aligned & rendered all takes — consonants rigid 1:1, vowels smooth.");
     }
-    if (auto_comp && !session.takes.empty()) {
+    if (auto_comp_guide && !session.takes.empty()) {
+        auto_comp_layer_guide_aware(session, comp_layer_id);
+    } else if (auto_comp && !session.takes.empty()) {
         auto_pick_swipe_comp(session, 4.0);
+    }
+    if (auto_snap_guide && !session.takes.empty()) {
+        snap_layer_to_vocal_guide(session, "all", snap_guide_pct, 50.0f, 85.0f);
     }
     if (auto_export_midi && !session.takes.empty()) {
         ui.export_selected_midi();
@@ -412,6 +1006,12 @@ int main(int argc, char** argv) {
 
     // Automated Visual QA screenshot capture mode
     if (screenshot_mode) {
+        if (!screenshot_sing.empty()) {
+            session.view_mode = ViewMode::SingGuide;
+            ui.render_frame();
+            ui.render_frame();
+            ui.save_screenshot_png(screenshot_sing);
+        }
         if (!screenshot_align.empty()) {
             session.view_mode = ViewMode::AlignLanes;
             if (session.takes.size() > 1) session.selected_take_idx = 1;
@@ -421,7 +1021,6 @@ int main(int argc, char** argv) {
         }
         if (!screenshot_pitch.empty()) {
             session.view_mode = ViewMode::PitchBlobs;
-            // Prefer a harmony or vocal take for pitch blob view
             int pick = session.takes.empty() ? -1 : 0;
             for (int i = static_cast<int>(session.takes.size()) - 1; i >= 0; --i) {
                 if (session.takes[i].track_mode != TrackMode::GuitarPoly) { pick = i; break; }
@@ -446,7 +1045,6 @@ int main(int argc, char** argv) {
             if (pick >= 0) {
                 session.selected_take_idx = pick;
                 const auto& gtk = session.takes[pick];
-                // Select a rich multi-note chord and zoom to a crisp 12-second window around it
                 int best_ci = -1;
                 for (int ci = 0; ci < static_cast<int>(gtk.chords.size()); ++ci) {
                     if (gtk.chords[ci].notes.size() >= 3) { best_ci = ci; break; }
@@ -483,16 +1081,87 @@ int main(int argc, char** argv) {
     AlignIpcServer ipc(session, sess_mutex, &ui, &audio);
     ipc.start();
 
+    uint64_t loop_tick = 0;
     while (!ui.should_quit()) {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
-            ui.process_event(ev);
+            if (ev.type == SDL_EVENT_TEXT_INPUT) {
+                ui.handle_text_input(ev.text.text);
+            } else {
+                ui.process_event(ev);
+            }
         }
+
+        // Poll CLAP->App pre-FX input ring & sync SingGuide active flag every frame
+        audio.poll_clap_input_ring();
         if (auto* shm = audio.shared_sync()) {
             if (shm->open_window_request.exchange(0u) != 0u) {
                 SDL_RaiseWindow(ui.window());
             }
+            bool sg_now = false;
+            {
+                std::lock_guard<std::mutex> lk(sess_mutex);
+                sg_now = (session.view_mode == ViewMode::SingGuide);
+            }
+            shm->sing_guide_active.store(sg_now ? 1u : 0u, std::memory_order_release);
         }
+
+        // Sync bidirectional CLAP inline state every ~4 frames (~33ms @ 120 Hz)
+        if ((++loop_tick & 3u) == 0u) {
+            audio.sync_state_with_clap_shm(session, sess_mutex, false);
+        }
+
+        // Offload newly completed loop-wrap takes to a background worker (WAV vault + pYIN + guide score + 8-metric mic coach!)
+        CompletedTakeCapture cap;
+        while (audio.pop_completed_capture(cap)) {
+            std::thread([&audio, &session, &sess_mutex, &ui, c = std::move(cap)]() mutable {
+                int new_idx = -1;
+                std::string toast;
+                {
+                    std::lock_guard<std::mutex> lk(sess_mutex);
+                    new_idx = audio.finalize_captured_take(session, std::move(c));
+                    if (new_idx >= 0 && new_idx < static_cast<int>(session.takes.size())) {
+                        auto& tk = session.takes[static_cast<size_t>(new_idx)];
+                        if (!tk.vocal_audit.valid && !tk.raw_audio.empty()) {
+                            tk.vocal_audit = analyze_vocal_diction_and_vowels(
+                                tk.raw_audio, SAMPLE_RATE, static_cast<float>(std::max(40.0, session.bpm)),
+                                session.timeline_start_beat, &tk.mic_diag, &tk);
+                        }
+                        if (!session.bw_project_dir.empty() || !session.project_dir.empty()) {
+                            migrate_vault_takes_to_project(session);
+                        }
+                        auto short_rack_label = [](const std::string& r) -> std::string {
+                            if (r.find("punk-shout") != std::string::npos) return "Rock Wall";
+                            if (r.find("velvet") != std::string::npos) return "Velvet Cloud";
+                            if (r.find("glaive") != std::string::npos) return "Glaive Chop";
+                            if (r.find("demon") != std::string::npos) return "Punk Shout";
+                            return r.empty() ? "NOVA FX" : r;
+                        };
+                        std::ostringstream ts;
+                        ts << std::fixed << std::setprecision(0)
+                           << tk.name << ": Pitch " << tk.guide_score.pitch_pct << "%, Pocket "
+                           << tk.guide_score.pocket_ms << "ms";
+                        if (tk.vocal_audit.valid) {
+                            ts << " | DIC " << tk.vocal_audit.diction_score
+                               << " VOW " << tk.vocal_audit.vowel_score
+                               << " | Fit: " << short_rack_label(tk.vocal_audit.best_fx_rack);
+                        }
+                        if (!tk.mic_diag.warnings.empty()) {
+                            ts << " — " << tk.mic_diag.warnings[0];
+                        } else {
+                            ts << " — Clean AKG P120 headroom!";
+                        }
+                        toast = ts.str();
+                    }
+                }
+                if (new_idx >= 0) {
+                    ui.notify_take_captured(toast);
+                    ui.set_status(toast);
+                    audio.sync_state_with_clap_shm(session, sess_mutex, true);
+                }
+            }).detach();
+        }
+
         ui.render_frame();
     }
 

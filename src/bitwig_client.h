@@ -14,6 +14,14 @@ struct BitwigResult {
     std::string exported_path;
 };
 
+struct LayerMixDefaults {
+    float pan = 0.0f;       // -1..+1
+    float gain_db = 0.0f;   // dB relative to 0 dB lead
+};
+
+// Default Chorus Mix Map pan/gain lookup (Lead 0/0dB, Doubles ±0.85/-8dB, Harmonies ±0.45/-8dB, Oohs ±0.90/-13dB)
+LayerMixDefaults default_mix_map_for_layer(const std::string& layer_id_or_name);
+
 // Read active session key & BPM from ~/.local/state/nova/session-context.json
 void sync_session_context_from_nova(Session& session);
 
@@ -23,12 +31,18 @@ void sync_session_context_from_nova(Session& session);
 BitwigResult pull_takes_from_bitwig(Session& session, bool vocal_tracks_only = true);
 
 // Render all unlocked takes to 24-bit 48 kHz WAVs and push back to Bitwig:
-//   - ReturnMode::ReplaceInPlace (default): mute ALL original raw clips in Take::bw_clips,
-//     import aligned WAVs onto exact same tracks at earliest clip beat with stretch="raw"
-//   - ReturnMode::DuplicateTracksWithFX: duplicate source tracks (preserving full FX chains),
-//     mute ALL duplicated raw clips, set track name & pan, and import rendered WAVs
-//   - Harmony Clones AND Master Comp ALWAYS duplicate their parent track to inherit the full vocal FX chain!
+//   - Stops Bitwig transport via :61172 before any clips.import(stretch="raw")
+//   - Strips cloned Slot 0 NOVAAlign.clap & disarms duplicated tracks via :61172 devices.list + UDP :50701
+//     (preserving Live Vocals arm and 100% of downstream NOVASynthFX!)
+//   - Applies Chorus Mix Map pan/gain defaults when duplicating layer/harmony tracks
 BitwigResult render_back_to_bitwig(Session& session);
+
+// Multi-layer SingGuide 1-click export: exports all comped/aligned layers (or specified layer_ids)
+// onto duplicated Live Vocals tracks (or optional session.export_template_track_id), strips Slot 0
+// NOVAAlign.clap, disarms duplicates, restores Live Vocals arm, and applies default Chorus Mix Map!
+BitwigResult export_layers_to_bitwig(Session& session,
+                                     const std::vector<std::string>& layer_ids = {},
+                                     bool apply_mix_map = true);
 
 // Export a take's vocal melody or guitar chords as a Standard MIDI File (.mid)
 // into <project_dir>/recordings/nova-align/ (or /tmp/nova-align-export/), and
@@ -37,5 +51,14 @@ BitwigResult export_midi_to_bitwig(Session& session, int take_idx, std::string* 
 
 // Quick health check for Bitwig native agent (:61172)
 bool is_bitwig_agent_reachable();
+
+// Query active Bitwig project directory via :61172 (or empty if offline/unsaved)
+std::string query_bitwig_project_dir();
+
+// Migrate vault takes into <project_dir>/recordings/nova-align/takes/ via hardlink (or copy fallback)
+#ifndef NOVA_ALIGN_MIGRATE_VAULT_DECLARED
+#define NOVA_ALIGN_MIGRATE_VAULT_DECLARED
+int migrate_vault_takes_to_project(Session& sess, const std::string& project_dir = "");
+#endif
 
 } // namespace nova_align

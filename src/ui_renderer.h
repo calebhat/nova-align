@@ -5,6 +5,7 @@
 
 #include <SDL3/SDL.h>
 #include <SDL3_ttf/SDL_ttf.h>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -43,6 +44,8 @@ public:
 
     void attach(Session* session, std::mutex* sess_mutex, AudioPreviewEngine* audio);
     void set_status(const std::string& msg);
+    void set_on_cue_bitwig_loop(std::function<void(double, double)> cb) { on_cue_bitwig_loop_ = std::move(cb); }
+    void notify_take_captured(const std::string& summary_toast);
 
     // Load WAV files dropped onto window or passed on CLI
     void load_audio_files(const std::vector<std::string>& paths);
@@ -55,6 +58,7 @@ public:
 
     // Event handling & frame rendering
     bool process_event(const SDL_Event& ev);
+    void handle_text_input(const char* utf8_text);
     void render_frame();
 
     // Capture current OpenGL backbuffer as PNG (for automated visual QA)
@@ -96,12 +100,14 @@ private:
     void render_align_lanes(RectF area);
     void render_pitch_blobs(RectF area);
     void render_swipe_comp(RectF area);
+    void render_sing_guide(RectF area);
     void render_bottom_bar();
 
     // Undo / Redo stack
     struct UndoEntry {
         int take_idx = -1;
         std::vector<PitchBlob> blobs;
+        std::vector<BreathBlob> breaths;
         std::vector<WarpPin> pins;
         std::vector<ChordBlob> chords;
         float consonant_tightness = 0.95f;
@@ -212,15 +218,18 @@ private:
     int drag_pin_take_ = -1;
     int drag_pin_idx_ = -1;
 
-    // Pitch / Chord blob drag & marquee multi-select state (View 2)
+    // Pitch / Chord / Breath blob drag & marquee multi-select state (View 2)
     int drag_blob_idx_ = -1;
     int drag_chord_note_idx_ = -1;
-    int drag_blob_mode_ = 0; // 1 = pitch vertical, 2 = vibrato edge, 3 = whole chord transpose, 4 = individual chord note pitch
+    int drag_blob_mode_ = 0; // 1=pitch, 2=vibrato, 3=chord transpose, 4=chord note pitch, 5=breath gain, 6=blob left time, 7=blob right time
+    float drag_blob_start_x_ = 0.0f;
     float drag_blob_start_y_ = 0.0f;
     float drag_blob_orig_val_ = 0.0f;
     std::vector<std::pair<int, float>> drag_multi_orig_vals_;
     int last_audition_st_ = -9999;
     uint64_t last_audition_ms_ = 0;
+    int selected_breath_idx_ = -1;
+    bool poly_assign_mode_ = false;
 
     bool marquee_active_ = false;
     float marquee_x0_ = 0.0f;
@@ -237,6 +246,36 @@ private:
     int pending_take_idx_ = -1;
     bool needs_re_render_take_ = false;
     int re_render_take_idx_ = -1;
+
+    // SingGuide & In-Comp coaching state
+    void commit_sg_lyric_edit();
+    void commit_sg_lyric_edit_locked();
+    void cancel_sg_lyric_edit();
+    float sing_min_midi_ = 48.0f;
+    float sing_max_midi_ = 69.0f;
+    std::string active_comp_layer_ = "lead";
+    std::function<void(double, double)> on_cue_bitwig_loop_;
+    PhraseAuditOverlay pending_redo_overlay_;
+    std::string pending_gen_layer_role_;
+    std::string pending_output_device_;
+    std::mutex toast_mutex_;
+    std::string coach_toast_;
+    uint64_t coach_toast_until_ms_ = 0;
+
+    // SingGuide output device picker popover, vertical pitch drag & inline lyric edit
+    bool output_picker_open_ = false;
+    RectF output_picker_btn_rect_{};
+    std::vector<std::string> cached_output_devices_;
+    int sg_drag_phrase_idx_ = -1;
+    int sg_drag_syl_idx_ = -1;
+    float sg_drag_start_y_ = 0.0f;
+    float sg_drag_orig_midi_ = 60.0f;
+    bool sg_chart_dirty_ = false;
+    bool sg_edit_lyric_active_ = false;
+    int sg_edit_phrase_idx_ = -1;
+    int sg_edit_syl_idx_ = -1;
+    std::string sg_edit_buf_;
+    RectF sg_edit_rect_{};
 
     std::string status_msg_ = "Drag & drop vocal WAVs (Alt+drop for Backing Bed) or click PULL BITWIG.";
     std::unordered_map<std::string, CachedGlyphText> text_cache_;

@@ -1,17 +1,582 @@
 #!/usr/bin/env python3
-"""NOVA Align CLI & IPC Bridge."""
+"""NOVA Align CLI & Always-Live CLAP/App IPC Bridge."""
 from __future__ import annotations
 
+import glob
 import json
+import math
 import os
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
+import wave
 from pathlib import Path
 
-SOCK_PATH = "/tmp/nova-align.sock"
+APP_SOCK_PATH = "/tmp/nova-align.sock"
+CLAP_SOCK_GLOB = "/tmp/novaalign-clap-*.sock"
 REPO_ROOT = Path(__file__).resolve().parents[1]
+AUDIO_EXTS = {".wav", ".flac", ".aiff", ".aif"}
+_VALUE_FLAGS = {
+    "--shm",
+    "--backing",
+    "--guide",
+    "--session",
+    "--key",
+    "--bpm",
+    "--width",
+    "--height",
+    "--loop",
+    "--comp-auto",
+    "--snap-guide",
+    "--select-blobs",
+    "--screenshot-align",
+    "--screenshot-pitch",
+    "--screenshot-comp",
+    "--screenshot-guitar",
+    "--screenshot-sing",
+}
+
+_HELP_TEXT = """Usage: nova-align [command] [options]
+
+Commands:
+  (no args)                      Launch NOVA Align GUI workbench
+  status                         Query running app + NOVAAlign.clap status
+  guide <get|set|select|patch|upsert-var|upsert-layer> ...
+  audit <get|set> ...            Read or push PhraseAuditOverlay JSON
+  preclean <wav...> [--denoise] [--out-dir DIR] [--quality high|highest] [--device auto|cuda|cpu]
+                                 Offline MIT Stem Fission dereverb-v1-Large vocal pre-clean
+  audit-audio <wav> [--guide chart.json] [--bpm N] [--pitch-engine auto|pesto|yin] [--no-beat-anchor] [--push] [--take-id N]
+                                 Offline neural F0 (PESTO) + Beat This! vocal take audit helper
+  takes [record [disarm]]        List takes or toggle take capture arm
+  devices [select <name>]        List or hot-switch SDL3 headphone output device
+  generate-layer <role>          Add ceiling-safe guide layer (harm_lo3|double_l|double_r|oohs)
+  migrate-vault [project_dir]    Hardlink/copy vault takes into Bitwig project recordings
+  comp-auto [--layer ID]         Run guide-aware phrase auto-comp
+  snap-guide [options]           Snap vocal pitch to active guide
+  export-layers [options]        Export comped/aligned layers to Bitwig
+  pull | align | comp | save | export-midi | render
+  headless [--dereverb] [--denoise] [app flags...]
+                                 Run headless batch alignment (optional offline dereverb pre-clean)
+
+Direct launch flags:
+  nova-align [--dereverb] [--denoise] [lead.wav dbl.wav ...] [--backing bed.wav] ...
+"""
+
+
+def find_nova_repo_root() -> Path | None:
+    """Locate sibling NOVA repo root containing daemon/stem_router.py & .venv-ai."""
+    env_root = os.environ.get("NOVA_REPO_ROOT", "").strip()
+    cands: list[Path] = []
+    if env_root:
+        cands.append(Path(env_root).expanduser())
+    cands.extend([
+        REPO_ROOT.parent / "nova",
+        REPO_ROOT.parent.parent,
+    ])
+    for cand in cands:
+        if cand.is_dir() and ((cand / "daemon").is_dir() or (cand / ".venv-ai").is_dir()):
+            return cand
+    return None
+
+
+def find_nova_ai_python(nova_root: Path | None = None) -> Path | None:
+    """Return path to NOVA's ROCm/AI Python interpreter (.venv-ai) if installed."""
+    env_py = os.environ.get("NOVA_AI_PYTHON", "").strip()
+    if env_py and Path(env_py).is_file():
+        return Path(env_py)
+    root = nova_root or find_nova_repo_root()
+    if root:
+        py = root / ".venv-ai" / "bin" / "python"
+        if py.is_file():
+            return py
+    return None
+
+
+def _run_ai_python_json(code: str, payload: dict, *, nova_root: Path | None = None, timeout: float = 180.0) -> dict | None:
+    """Invoke a short Python snippet inside .venv-ai (with daemon on sys.path) and parse JSON stdout."""
+    root = nova_root or find_nova_repo_root()
+    py = find_nova_ai_python(root)
+    if not py or not root:
+        return None
+    env = dict(os.environ)
+    daemon_dir = str(root / "daemon")
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{daemon_dir}:{existing_pp}" if existing_pp else daemon_dir
+    try:
+        proc = subprocess.run(
+            [str(py), "-c", code],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=timeout,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+        for ln in reversed(lines):
+            if ln.startswith("{") and ln.endswith("}"):
+                return json.loads(ln)
+    except Exception:
+        return None
+    return None
+
+
+def dereverb_vocal_wav(
+    wav_path: str,
+    out_dir: str | None = None,
+    *,
+    denoise: bool = False,
+    quality: str = "high",
+    device: str = "auto",
+) -> dict:
+    """Offline room-reverb removal via MIT Stem Fission dereverb-v1-Large (+ optional denoise).
+
+    Never runs on real-time audio threads. Falls back cleanly to the original WAV if
+    daemon/stem_router.py or .venv-ai is unavailable.
+    """
+    src = Path(wav_path).expanduser().resolve()
+    if not src.is_file():
+        return {"ok": False, "error": f"audio file not found: {src}", "original_wav": str(src), "dry_wav": str(src)}
+
+    target_dir = Path(out_dir).expanduser().resolve() if out_dir else (
+        Path(tempfile.gettempdir()) / "nova-align-preclean" / src.stem
+    )
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Try direct in-process import (works inside .venv-ai or unit tests with mocked stem_router)
+    nova_root = find_nova_repo_root()
+    if nova_root and str(nova_root / "daemon") not in sys.path:
+        sys.path.insert(0, str(nova_root / "daemon"))
+    try:
+        import stem_router  # type: ignore[import-not-found]
+
+        if callable(getattr(stem_router, "dereverb_vocals", None)):
+            res = stem_router.dereverb_vocals(
+                str(src),
+                str(target_dir),
+                denoise=bool(denoise),
+                quality=str(quality),
+                device=str(device),
+            )
+            if isinstance(res, dict) and res.get("ok") and res.get("dry_wav"):
+                res.setdefault("original_wav", str(src))
+                res.setdefault("fallback", False)
+                return res
+    except Exception:
+        pass
+
+    # 2. Subprocess bridge into NOVA's .venv-ai (where ROCm PyTorch + Stem Fission live)
+    snippet = (
+        "import json, sys, stem_router\n"
+        "req = json.loads(sys.stdin.read())\n"
+        "res = stem_router.dereverb_vocals("
+        "req['wav_path'], req['out_dir'], denoise=req['denoise'], quality=req['quality'], device=req['device'])\n"
+        "print(json.dumps(res))\n"
+    )
+    sub_res = _run_ai_python_json(
+        snippet,
+        {
+            "wav_path": str(src),
+            "out_dir": str(target_dir),
+            "denoise": bool(denoise),
+            "quality": str(quality),
+            "device": str(device),
+        },
+        nova_root=nova_root,
+    )
+    if isinstance(sub_res, dict) and sub_res.get("ok") and sub_res.get("dry_wav"):
+        sub_res.setdefault("original_wav", str(src))
+        sub_res.setdefault("fallback", False)
+        return sub_res
+
+    # 3. Secondary CLI fallback: <nova_root>/bin/nova-separate dereverb
+    if nova_root:
+        sep_cli = nova_root / "bin" / "nova-separate"
+        if sep_cli.is_file():
+            py = find_nova_ai_python(nova_root)
+            cmd = ([str(py), str(sep_cli)] if py else [str(sep_cli)]) + [
+                "dereverb",
+                str(src),
+                "--out-dir",
+                str(target_dir),
+                "--quality",
+                str(quality),
+                "--device",
+                str(device),
+            ]
+            if denoise:
+                cmd.append("--denoise")
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180.0, check=False)
+                if proc.returncode == 0:
+                    for ln in reversed(proc.stdout.splitlines()):
+                        ln = ln.strip()
+                        if ln.startswith("{") and ln.endswith("}"):
+                            parsed = json.loads(ln)
+                            if parsed.get("ok") and parsed.get("dry_wav"):
+                                parsed.setdefault("original_wav", str(src))
+                                parsed.setdefault("fallback", False)
+                                return parsed
+            except Exception:
+                pass
+
+    return {
+        "ok": False,
+        "fallback": True,
+        "engine": "passthrough",
+        "license": "N/A",
+        "commercial_safe": True,
+        "original_wav": str(src),
+        "dry_wav": str(src),
+        "reason": "stem_router / Stem Fission dereverb-v1-Large unavailable; passing original WAV unchanged",
+    }
+
+
+def _read_wav_mono_basic(wav_path: Path) -> tuple[list[float], int, float]:
+    """Minimal stdlib PCM WAV reader for offline fallback stats (16-bit/24-bit/8-bit PCM)."""
+    with wave.open(str(wav_path), "rb") as wf:
+        sr = int(wf.getframerate())
+        ch = int(wf.getnchannels())
+        sw = int(wf.getsampwidth())
+        nframes = int(wf.getnframes())
+        dur_s = nframes / float(max(1, sr))
+        raw = wf.readframes(min(nframes, sr * 60))
+    if sw == 2:
+        import array
+
+        arr = array.array("h")
+        arr.frombytes(raw[: len(raw) - (len(raw) % 2)])
+        if sys.byteorder == "big":
+            arr.byteswap()
+        if ch == 1:
+            samples = [x / 32768.0 for x in arr]
+        else:
+            samples = [sum(arr[i : i + ch]) / (ch * 32768.0) for i in range(0, len(arr) - ch + 1, ch)]
+        return samples, sr, dur_s
+    return [], sr, dur_s
+
+
+def _hz_to_midi(hz: float) -> float:
+    return 69.0 + 12.0 * math.log2(hz / 440.0) if hz > 20.0 else 0.0
+
+
+def _build_guide_phrase_overlays(
+    guide_data: dict,
+    times_s: list[float],
+    f0_hz: list[float],
+    confidence: list[float],
+    bpm: float,
+    first_beat_sec: float = 0.0,
+) -> list[dict]:
+    """Compare neural F0 curve against VocalGuide phrases to emit PhraseAuditOverlay entries."""
+    vg = guide_data.get("vocal_guide") if isinstance(guide_data.get("vocal_guide"), dict) else guide_data
+    variations = vg.get("variations") if isinstance(vg, dict) else None
+    if not isinstance(variations, list) or not variations:
+        return []
+    active_vid = str(vg.get("active_variation_id") or "")
+    var = next((v for v in variations if isinstance(v, dict) and v.get("id") == active_vid), variations[0])
+    layers = var.get("layers") if isinstance(var, dict) else None
+    if not isinstance(layers, list) or not layers:
+        return []
+    active_lid = str(vg.get("active_layer_id") or "lead")
+    layer = next((l for l in layers if isinstance(l, dict) and l.get("id") == active_lid), layers[0])
+    phrases = layer.get("phrases") if isinstance(layer, dict) else None
+    if not isinstance(phrases, list):
+        return []
+
+    sec_per_beat = 60.0 / max(40.0, min(260.0, float(bpm or 128.0)))
+    tol_cents = float(vg.get("tolerance_cents") or 35.0)
+    overlays: list[dict] = []
+
+    for ph in phrases:
+        if not isinstance(ph, dict):
+            continue
+        bar = max(1, int(ph.get("bar") or 1))
+        bars = max(1, int(ph.get("bars") or 2))
+        start_beat = float((bar - 1) * 4)
+        end_beat = float(start_beat + bars * 4)
+        syllables = ph.get("syllables") or []
+
+        cents_errs: list[float] = []
+        for syl in syllables:
+            if not isinstance(syl, dict):
+                continue
+            target_midi = float(syl.get("midi_pitch") or 0.0)
+            if target_midi <= 0.0:
+                continue
+            sb = float(syl.get("p_center_beat") or start_beat)
+            sd = max(0.125, float(syl.get("duration_beats") or 0.5))
+            t0 = first_beat_sec + sb * sec_per_beat
+            t1 = first_beat_sec + (sb + sd) * sec_per_beat
+            voiced_midis = [
+                _hz_to_midi(f0_hz[i])
+                for i in range(min(len(times_s), len(f0_hz)))
+                if t0 <= times_s[i] <= t1
+                and f0_hz[i] > 50.0
+                and (i >= len(confidence) or confidence[i] >= 0.45)
+            ]
+            if not voiced_midis:
+                continue
+            voiced_midis.sort()
+            med_midi = voiced_midis[len(voiced_midis) // 2]
+            cents_errs.append(abs((med_midi - target_midi) * 100.0))
+
+        if cents_errs:
+            mean_c = sum(cents_errs) / len(cents_errs)
+            in_tol = sum(1 for c in cents_errs if c <= tol_cents) / len(cents_errs)
+            vowel_score = max(0.0, min(100.0, round(100.0 - max(0.0, mean_c - 10.0) * 0.85, 1)))
+            if mean_c <= tol_cents:
+                verdict = "KEEP"
+                cue = f"Neural F0 locked ({mean_c:.0f}c avg)"
+            elif mean_c <= tol_cents * 2.2:
+                verdict = "FIX_IN_ALIGN"
+                cue = f"Snap pitch in Align ({mean_c:.0f}c avg, {in_tol*100:.0f}% on-target)"
+            else:
+                verdict = "REDO_PUNCH_IN"
+                cue = f"Re-track phrase ({mean_c:.0f}c off guide)"
+        else:
+            vowel_score = 0.0
+            verdict = "KEEP"
+            cue = "No voiced target syllables in window"
+
+        overlays.append({
+            "start_beat": start_beat,
+            "end_beat": end_beat,
+            "verdict": verdict,
+            "diction_score": 100.0,
+            "vowel_score": vowel_score,
+            "short_cue": cue,
+            "fx_rack_hint": "",
+            "mic_flag": "",
+        })
+    return overlays
+
+
+def audit_audio_neural(
+    wav_path: str,
+    *,
+    guide_path: str = "",
+    bpm: float = 0.0,
+    pitch_engine: str = "auto",
+    beat_anchor: bool = True,
+    device: str = "auto",
+) -> dict:
+    """Offline neural MIR take audit using PESTO F0 + Beat This! beat anchor (with clean fallbacks).
+
+    Strictly offline CLI helper — never runs on real-time C++/CLAP threads.
+    """
+    src = Path(wav_path).expanduser().resolve()
+    if not src.is_file():
+        return {"ok": False, "error": f"audio file not found: {src}"}
+
+    nova_root = find_nova_repo_root()
+    if nova_root and str(nova_root / "daemon") not in sys.path:
+        sys.path.insert(0, str(nova_root / "daemon"))
+
+    f0_res: dict | None = None
+    beat_res: dict | None = None
+
+    # 1. Try direct in-process neural_mir (works inside .venv-ai or mocked unit tests)
+    pe = (pitch_engine or "auto").strip().lower()
+    try:
+        import neural_mir  # type: ignore[import-not-found]
+
+        if beat_anchor and callable(getattr(neural_mir, "detect_beats_downbeats", None)):
+            beat_res = neural_mir.detect_beats_downbeats(
+                str(src), device=device, fallback_librosa=True, bpm_hint=float(bpm or 0.0)
+            )
+        if pe == "yin":
+            yin_fn = getattr(neural_mir, "_track_f0_yin", None)
+            loader_fn = getattr(neural_mir, "_load_audio_mono_or_stereo", None)
+            if callable(yin_fn):
+                if callable(loader_fn):
+                    mono_arr, sr_in = loader_fn(str(src), mono=True)
+                else:
+                    mono_arr, sr_in, _ = _read_wav_mono_basic(src)
+                t_s, f_hz, c_arr, _ = yin_fn(mono_arr, sr_in, fmin=65.0, fmax=1100.0)
+                f0_res = {
+                    "ok": True,
+                    "times_s": t_s.tolist() if hasattr(t_s, "tolist") else list(t_s),
+                    "f0_hz": f_hz.tolist() if hasattr(f_hz, "tolist") else list(f_hz),
+                    "confidence": c_arr.tolist() if hasattr(c_arr, "tolist") else list(c_arr),
+                    "engine_used": "yin",
+                }
+        elif callable(getattr(neural_mir, "track_f0_pesto", None)):
+            f0_res = neural_mir.track_f0_pesto(
+                str(src),
+                fmin=65.0,
+                fmax=1100.0,
+                device=device,
+                fallback_yin=(pe != "pesto"),
+            )
+    except Exception:
+        pass
+
+    # 2. Subprocess bridge into NOVA's .venv-ai if in-process import didn't succeed
+    if f0_res is None:
+        snippet = (
+            "import json, sys, neural_mir\n"
+            "req = json.loads(sys.stdin.read())\n"
+            "pe = (req['pitch_engine'] or 'auto').strip().lower()\n"
+            "if pe == 'yin':\n"
+            "  mono, sr = neural_mir._load_audio_mono_or_stereo(req['wav_path'], mono=True)\n"
+            "  t_s, f_hz, c_arr, _ = neural_mir._track_f0_yin(mono, sr, fmin=65.0, fmax=1100.0)\n"
+            "  f0 = {'ok': True, 'engine_used': 'yin', 'times_s': t_s, 'f0_hz': f_hz, 'confidence': c_arr}\n"
+            "else:\n"
+            "  f0 = neural_mir.track_f0_pesto(req['wav_path'], fmin=65.0, fmax=1100.0, "
+            "device=req['device'], fallback_yin=(pe != 'pesto'))\n"
+            "beat = neural_mir.detect_beats_downbeats(req['wav_path'], device=req['device'], "
+            "fallback_librosa=True, bpm_hint=float(req['bpm'] or 0.0)) "
+            "if req['beat_anchor'] else None\n"
+            "def _tolist(v): return v.tolist() if hasattr(v, 'tolist') else list(v)\n"
+            "out = {\n"
+            "  'ok': True,\n"
+            "  'f0': {\n"
+            "    'engine_used': f0.get('engine_used', 'yin' if pe == 'yin' else 'unknown'),\n"
+            "    'times_s': _tolist(f0.get('times_s', [])),\n"
+            "    'f0_hz': _tolist(f0.get('f0_hz', [])),\n"
+            "    'confidence': _tolist(f0.get('confidence', [])),\n"
+            "  },\n"
+            "  'beat': {\n"
+            "    'engine_used': beat.get('engine_used', 'unknown'),\n"
+            "    'bpm': float(beat.get('bpm') or 0.0),\n"
+            "    'first_beat_sec': float(beat.get('first_beat_sec') or 0.0),\n"
+            "    'beats_count': len(beat.get('beats_s') or []),\n"
+            "    'downbeats_count': len(beat.get('downbeats_s') or []),\n"
+            "  } if isinstance(beat, dict) else None,\n"
+            "}\n"
+            "print(json.dumps(out))\n"
+        )
+        sub = _run_ai_python_json(
+            snippet,
+            {
+                "wav_path": str(src),
+                "device": str(device),
+                "pitch_engine": pe,
+                "beat_anchor": bool(beat_anchor),
+                "bpm": float(bpm or 0.0),
+            },
+            nova_root=nova_root,
+        )
+        if isinstance(sub, dict) and sub.get("ok"):
+            f0_res = sub.get("f0")
+            beat_res = sub.get("beat")
+
+    # 3. Assemble summary + optional PhraseAuditOverlay entries
+    if not isinstance(f0_res, dict):
+        dur_s = 0.0
+        sr = 48000
+        try:
+            _, sr, dur_s = _read_wav_mono_basic(src)
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "fallback": True,
+            "wav_path": str(src),
+            "sample_rate": sr,
+            "duration_s": round(dur_s, 3),
+            "pitch_engine_used": "unavailable",
+            "beat_engine_used": "unavailable",
+            "bpm": float(bpm or 0.0),
+            "first_beat_sec": 0.0,
+            "overlays": [],
+            "reason": "daemon/neural_mir.py or .venv-ai unavailable; use native nova-align C++ pYIN/MicDiag",
+        }
+
+    times_s = [float(x) for x in (f0_res.get("times_s") or [])]
+    f0_hz = [float(x) for x in (f0_res.get("f0_hz") or [])]
+    conf = [float(x) for x in (f0_res.get("confidence") or [])]
+    voiced = [
+        _hz_to_midi(f0_hz[i])
+        for i in range(len(f0_hz))
+        if f0_hz[i] > 50.0 and (i >= len(conf) or conf[i] >= 0.45)
+    ]
+    voiced.sort()
+    eff_bpm = float(bpm or (beat_res.get("bpm") if isinstance(beat_res, dict) else 0.0) or 128.0)
+    first_beat_sec = float((beat_res.get("first_beat_sec") if isinstance(beat_res, dict) else 0.0) or 0.0)
+
+    overlays: list[dict] = []
+    if guide_path:
+        guide_data = load_json_arg(guide_path)
+        overlays = _build_guide_phrase_overlays(guide_data, times_s, f0_hz, conf, eff_bpm, first_beat_sec)
+
+    return {
+        "ok": True,
+        "fallback": False,
+        "wav_path": str(src),
+        "pitch_engine_used": str(f0_res.get("engine_used") or "pesto"),
+        "beat_engine_used": str((beat_res or {}).get("engine_used") or ("skipped" if not beat_anchor else "unavailable")),
+        "bpm": round(eff_bpm, 3),
+        "first_beat_sec": round(first_beat_sec, 4),
+        "voiced_frames": len(voiced),
+        "total_frames": len(f0_hz),
+        "median_midi": round(voiced[len(voiced) // 2], 2) if voiced else 0.0,
+        "min_midi": round(voiced[0], 2) if voiced else 0.0,
+        "max_midi": round(voiced[-1], 2) if voiced else 0.0,
+        "overlays": overlays,
+    }
+
+
+def preclean_wav_args(args: list[str]) -> tuple[list[str], list[dict]]:
+    """Strip --dereverb/--denoise/--dereverb-quality/--ai-device and pre-clean vocal WAV args.
+
+    Leaves --backing beds and non-audio flags untouched!
+    """
+    use_dereverb = False
+    use_denoise = False
+    quality = "high"
+    device = "auto"
+    cleaned_args: list[str] = []
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--dereverb":
+            use_dereverb = True
+            i += 1
+        elif a == "--denoise":
+            use_denoise = True
+            use_dereverb = True
+            i += 1
+        elif a == "--dereverb-quality" and i + 1 < len(args):
+            quality = args[i + 1]
+            i += 2
+        elif a == "--ai-device" and i + 1 < len(args):
+            device = args[i + 1]
+            i += 2
+        else:
+            cleaned_args.append(a)
+            i += 1
+
+    if not use_dereverb:
+        return cleaned_args, []
+
+    out_args: list[str] = []
+    reports: list[dict] = []
+    skip_next = False
+    for tok in cleaned_args:
+        if skip_next:
+            out_args.append(tok)
+            skip_next = False
+            continue
+        if tok in _VALUE_FLAGS:
+            out_args.append(tok)
+            skip_next = True
+            continue
+        if not tok.startswith("-"):
+            p = Path(tok).expanduser()
+            if p.suffix.lower() in AUDIO_EXTS and p.is_file():
+                rep = dereverb_vocal_wav(str(p), denoise=use_denoise, quality=quality, device=device)
+                reports.append(rep)
+                out_args.append(str(rep.get("dry_wav") or tok))
+                continue
+        out_args.append(tok)
+    return out_args, reports
 
 
 def find_app_bin() -> str:
@@ -29,17 +594,17 @@ def find_app_bin() -> str:
     return found or str(REPO_ROOT / "build" / "nova-align-app")
 
 
-def send_ipc(payload: dict) -> dict | None:
-    if not Path(SOCK_PATH).exists():
+def send_unix_json(sock_path: str, payload: dict, timeout: float = 10.0) -> dict | None:
+    if not sock_path or not Path(sock_path).exists():
         return None
     try:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(10.0)
-        s.connect(SOCK_PATH)
+        s.settimeout(timeout)
+        s.connect(sock_path)
         s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
         data = b""
         while True:
-            chunk = s.recv(4096)
+            chunk = s.recv(65536)
             if not chunk:
                 break
             data += chunk
@@ -51,9 +616,237 @@ def send_ipc(payload: dict) -> dict | None:
         return None
 
 
-def main() -> int:
+def find_live_clap_socket() -> str | None:
+    cands = sorted(glob.glob(CLAP_SOCK_GLOB), key=lambda p: os.path.getmtime(p), reverse=True)
+    for sock in cands:
+        res = send_unix_json(sock, {"cmd": "get_info"}, timeout=1.5)
+        if res and res.get("ok") and not res.get("dormant"):
+            return sock
+    return None
+
+
+def send_app_ipc(payload: dict) -> dict | None:
+    return send_unix_json(APP_SOCK_PATH, payload)
+
+
+def send_clap_or_app(payload: dict) -> dict | None:
+    clap_sock = find_live_clap_socket()
+    if clap_sock:
+        res = send_unix_json(clap_sock, payload)
+        if res is not None:
+            return res
+    return send_app_ipc(payload)
+
+
+def load_json_arg(arg: str) -> dict:
+    p = Path(arg)
+    if p.is_file():
+        return json.loads(p.read_text(encoding="utf-8"))
+    return json.loads(arg)
+
+
+def handle_guide(rest: list[str]) -> int:
+    if not rest or rest[0] == "get":
+        res = send_clap_or_app({"cmd": "guide.get"})
+        print(json.dumps(res or {"ok": False, "error": "neither NOVAAlign.clap nor nova-align-app is running"}))
+        return 0 if (res and res.get("ok")) else 1
+
+    sub = rest[0]
+    sub_args = rest[1:]
+    if sub == "set":
+        if not sub_args:
+            print(json.dumps({"ok": False, "error": "usage: nova-align guide set <file.json | inline-json>"}))
+            return 2
+        data = load_json_arg(sub_args[0])
+        payload = {"cmd": "guide.set"}
+        if "vocal_guide" in data:
+            payload.update(data)
+        else:
+            payload["vocal_guide"] = data
+        res = send_clap_or_app(payload)
+        print(json.dumps(res or {"ok": False, "error": "no live NOVAAlign target"}))
+        return 0 if (res and res.get("ok")) else 1
+
+    if sub == "select":
+        payload: dict = {"cmd": "guide.select"}
+        i = 0
+        while i < len(sub_args):
+            a = sub_args[i]
+            if a in ("--var", "--variation") and i + 1 < len(sub_args):
+                payload["variation_id"] = sub_args[i + 1]
+                i += 2
+            elif a == "--layer" and i + 1 < len(sub_args):
+                payload["layer_id"] = sub_args[i + 1]
+                i += 2
+            elif a == "--view" and i + 1 < len(sub_args):
+                payload["view_mode"] = sub_args[i + 1]
+                i += 2
+            elif a == "--synth" and i + 1 < len(sub_args):
+                payload["guide_synth_mode"] = sub_args[i + 1]
+                i += 2
+            else:
+                i += 1
+        res = send_clap_or_app(payload)
+        print(json.dumps(res or {"ok": False, "error": "no live NOVAAlign target"}))
+        return 0 if (res and res.get("ok")) else 1
+
+    if sub == "patch":
+        payload = {"cmd": "guide.patch_phrase"}
+        i = 0
+        while i < len(sub_args):
+            a = sub_args[i]
+            if a == "--phrase" and i + 1 < len(sub_args):
+                payload["phrase_id"] = sub_args[i + 1]
+                i += 2
+            elif a == "--var" and i + 1 < len(sub_args):
+                payload["variation_id"] = sub_args[i + 1]
+                i += 2
+            elif a == "--layer" and i + 1 < len(sub_args):
+                payload["layer_id"] = sub_args[i + 1]
+                i += 2
+            elif a == "--lyric" and i + 1 < len(sub_args):
+                payload["lyric_display"] = sub_args[i + 1]
+                i += 2
+            elif a == "--json" and i + 1 < len(sub_args):
+                payload["phrase"] = load_json_arg(sub_args[i + 1])
+                i += 2
+            else:
+                i += 1
+        res = send_clap_or_app(payload)
+        print(json.dumps(res or {"ok": False, "error": "no live NOVAAlign target"}))
+        return 0 if (res and res.get("ok")) else 1
+
+    if sub in ("upsert-var", "upsert-variation") and sub_args:
+        res = send_clap_or_app({"cmd": "guide.upsert_variation", "variation": load_json_arg(sub_args[0])})
+        print(json.dumps(res or {"ok": False, "error": "no live NOVAAlign target"}))
+        return 0 if (res and res.get("ok")) else 1
+
+    if sub == "upsert-layer" and sub_args:
+        payload = {"cmd": "guide.upsert_layer", "layer": load_json_arg(sub_args[0])}
+        if len(sub_args) > 2 and sub_args[1] == "--var":
+            payload["variation_id"] = sub_args[2]
+        res = send_clap_or_app(payload)
+        print(json.dumps(res or {"ok": False, "error": "no live NOVAAlign target"}))
+        return 0 if (res and res.get("ok")) else 1
+
+    print(json.dumps({"ok": False, "error": f"unknown guide subcommand: {sub}"}))
+    return 2
+
+
+def handle_preclean(rest: list[str]) -> int:
+    wavs: list[str] = []
+    out_dir: str | None = None
+    denoise = False
+    quality = "high"
+    device = "auto"
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "--dereverb":
+            i += 1
+        elif a == "--denoise":
+            denoise = True
+            i += 1
+        elif a == "--out-dir" and i + 1 < len(rest):
+            out_dir = rest[i + 1]
+            i += 2
+        elif a == "--quality" and i + 1 < len(rest):
+            quality = rest[i + 1]
+            i += 2
+        elif a == "--device" and i + 1 < len(rest):
+            device = rest[i + 1]
+            i += 2
+        elif not a.startswith("-"):
+            wavs.append(a)
+            i += 1
+        else:
+            i += 1
+
+    if not wavs:
+        print(json.dumps({"ok": False, "error": "usage: nova-align preclean <wav1> [wav2 ...] [--denoise] [--out-dir DIR] [--quality high|highest] [--device auto|cuda|cpu]"}))
+        return 2
+
+    results: list[dict] = []
+    for w in wavs:
+        per_out = str(Path(out_dir).expanduser() / Path(w).stem) if (out_dir and len(wavs) > 1) else out_dir
+        results.append(dereverb_vocal_wav(w, per_out, denoise=denoise, quality=quality, device=device))
+
+    any_ok = any(r.get("ok") for r in results)
+    all_exist = all(Path(str(r.get("dry_wav") or "")).is_file() for r in results)
+    out = {
+        "ok": any_ok or all_exist,
+        "dereverbed_count": sum(1 for r in results if r.get("ok") and not r.get("fallback")),
+        "fallback_count": sum(1 for r in results if r.get("fallback")),
+        "dry_wavs": [r.get("dry_wav") for r in results],
+        "results": results,
+    }
+    print(json.dumps(out))
+    return 0 if out["ok"] else 1
+
+
+def handle_audit_audio(rest: list[str]) -> int:
+    wav = ""
+    guide_path = ""
+    bpm = 0.0
+    pitch_engine = "auto"
+    beat_anchor = True
+    device = "auto"
+    push = False
+    take_id: int | None = None
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "--guide" and i + 1 < len(rest):
+            guide_path = rest[i + 1]
+            i += 2
+        elif a == "--bpm" and i + 1 < len(rest):
+            bpm = float(rest[i + 1])
+            i += 2
+        elif a == "--pitch-engine" and i + 1 < len(rest):
+            pitch_engine = rest[i + 1]
+            i += 2
+        elif a == "--no-beat-anchor":
+            beat_anchor = False
+            i += 1
+        elif a == "--device" and i + 1 < len(rest):
+            device = rest[i + 1]
+            i += 2
+        elif a == "--push":
+            push = True
+            i += 1
+        elif a == "--take-id" and i + 1 < len(rest):
+            take_id = int(rest[i + 1])
+            i += 2
+        elif not a.startswith("-") and not wav:
+            wav = a
+            i += 1
+        else:
+            i += 1
+
+    if not wav:
+        print(json.dumps({"ok": False, "error": "usage: nova-align audit-audio <wav> [--guide chart.json] [--bpm N] [--pitch-engine auto|pesto|yin] [--no-beat-anchor] [--push] [--take-id N]"}))
+        return 2
+
+    res = audit_audio_neural(
+        wav,
+        guide_path=guide_path,
+        bpm=bpm,
+        pitch_engine=pitch_engine,
+        beat_anchor=beat_anchor,
+        device=device,
+    )
+    if push and res.get("ok") and res.get("overlays"):
+        payload: dict = {"cmd": "audit.set", "overlays": res["overlays"]}
+        if take_id is not None:
+            payload["take_id"] = take_id
+        res["push_result"] = send_clap_or_app(payload) or {"ok": False, "error": "no live NOVAAlign target"}
+    print(json.dumps(res))
+    return 0 if res.get("ok") else 1
+
+
+def main(argv: list[str] | None = None) -> int:
     app_bin = find_app_bin()
-    args = sys.argv[1:]
+    args = list(sys.argv[1:] if argv is None else argv)
     if not args:
         subprocess.Popen([app_bin], start_new_session=True)
         print(json.dumps({"ok": True, "launched": app_bin}))
@@ -61,12 +854,127 @@ def main() -> int:
 
     cmd = args[0]
     rest = args[1:]
+    if cmd in ("-h", "--help", "help"):
+        sys.stdout.write(_HELP_TEXT)
+        return 0
+    if cmd == "preclean":
+        return handle_preclean(rest)
+    if cmd == "audit-audio":
+        return handle_audit_audio(rest)
     if cmd == "status":
-        res = send_ipc({"cmd": "status"})
-        print(json.dumps(res or {"ok": False, "running": False}))
-        return 0 if res else 1
+        res = send_app_ipc({"cmd": "status"})
+        clap_sock = find_live_clap_socket()
+        clap_info = send_unix_json(clap_sock, {"cmd": "get_info"}) if clap_sock else None
+        if res is not None:
+            if clap_info:
+                res["clap"] = clap_info
+            print(json.dumps(res))
+            return 0
+        if clap_info:
+            print(json.dumps({"ok": True, "running": False, "clap": clap_info}))
+            return 0
+        print(json.dumps({"ok": False, "running": False}))
+        return 1
+    if cmd == "guide":
+        return handle_guide(rest)
+    if cmd == "audit":
+        if not rest or rest[0] == "get":
+            res = send_clap_or_app({"cmd": "audit.get"})
+            print(json.dumps(res or {"ok": False, "error": "no live NOVAAlign target"}))
+            return 0 if (res and res.get("ok")) else 1
+        if rest[0] == "set" and len(rest) >= 2:
+            raw = load_json_arg(rest[1])
+            payload = {"cmd": "audit.set"}
+            if isinstance(raw, list):
+                payload["overlays"] = raw
+            elif isinstance(raw, dict):
+                payload["overlays"] = raw.get("overlays") or raw.get("phrase_audits") or []
+                if "take_id" in raw:
+                    payload["take_id"] = raw["take_id"]
+            for i in range(2, len(rest) - 1):
+                if rest[i] == "--take-id":
+                    payload["take_id"] = int(rest[i + 1])
+            res = send_clap_or_app(payload)
+            print(json.dumps(res or {"ok": False, "error": "no live NOVAAlign target"}))
+            return 0 if (res and res.get("ok")) else 1
+        print(json.dumps({"ok": False, "error": "usage: nova-align audit [get | set <json> [--take-id N]]"}))
+        return 2
+    if cmd == "takes":
+        payload: dict = {"cmd": "takes.list"}
+        if rest and rest[0] == "record":
+            payload = {"cmd": "takes.record", "arm": (len(rest) < 2 or rest[1] != "disarm")}
+        elif rest and rest[0] in ("star", "trash", "replay"):
+            payload = {"cmd": f"take.{rest[0]}"}
+            if len(rest) >= 2 and rest[1].lstrip("-").isdigit():
+                payload["take_id"] = int(rest[1])
+        res = send_app_ipc(payload)
+        print(json.dumps(res or {"ok": False, "error": "nova-align-app not running"}))
+        return 0 if (res and res.get("ok")) else 1
+    if cmd == "devices":
+        if rest and rest[0] == "select" and len(rest) >= 2:
+            res = send_app_ipc({"cmd": "device.select", "name": " ".join(rest[1:])})
+        else:
+            res = send_app_ipc({"cmd": "device.list"})
+        print(json.dumps(res or {"ok": False, "error": "nova-align-app not running"}))
+        return 0 if (res and res.get("ok")) else 1
+    if cmd == "generate-layer":
+        role = rest[0] if rest else "harm_lo3"
+        res = send_app_ipc({"cmd": "guide.generate_layer", "role": role})
+        print(json.dumps(res or {"ok": False, "error": "nova-align-app not running"}))
+        return 0 if (res and res.get("ok")) else 1
+    if cmd == "migrate-vault":
+        payload = {"cmd": "project.migrate_vault"}
+        if rest:
+            payload["project_dir"] = rest[0]
+        res = send_app_ipc(payload)
+        print(json.dumps(res or {"ok": False, "error": "nova-align-app not running"}))
+        return 0 if (res and res.get("ok")) else 1
+    if cmd == "comp-auto":
+        payload = {"cmd": "comp.auto", "mode": "guide_aware"}
+        for i, a in enumerate(rest):
+            if a == "--layer" and i + 1 < len(rest):
+                payload["layer_id"] = rest[i + 1]
+        res = send_app_ipc(payload)
+        print(json.dumps(res or {"ok": False, "error": "nova-align-app not running"}))
+        return 0 if (res and res.get("ok")) else 1
+    if cmd == "snap-guide":
+        payload = {"cmd": "pitch.snap_to_guide", "amount_pct": 80.0, "drift_pct": 50.0, "preserve_vibrato_pct": 85.0}
+        i = 0
+        while i < len(rest):
+            a = rest[i]
+            if a == "--layer" and i + 1 < len(rest):
+                payload["layer_id"] = rest[i + 1]; i += 2
+            elif a == "--take" and i + 1 < len(rest):
+                payload["take"] = int(rest[i + 1]); i += 2
+            elif a == "--amount" and i + 1 < len(rest):
+                payload["amount_pct"] = float(rest[i + 1]); i += 2
+            elif a == "--drift" and i + 1 < len(rest):
+                payload["drift_pct"] = float(rest[i + 1]); i += 2
+            elif a == "--vibrato" and i + 1 < len(rest):
+                payload["preserve_vibrato_pct"] = float(rest[i + 1]); i += 2
+            else:
+                i += 1
+        res = send_app_ipc(payload)
+        print(json.dumps(res or {"ok": False, "error": "nova-align-app not running"}))
+        return 0 if (res and res.get("ok")) else 1
+    if cmd == "export-layers":
+        payload: dict = {"cmd": "export.to_bitwig", "apply_mix_map": True}
+        i = 0
+        while i < len(rest):
+            a = rest[i]
+            if a == "--layers" and i + 1 < len(rest):
+                val = rest[i + 1]
+                payload["layers"] = [] if val == "all" else [x.strip() for x in val.split(",") if x.strip()]
+                i += 2
+            elif a == "--no-mix-map":
+                payload["apply_mix_map"] = False; i += 1
+            else:
+                i += 1
+        res = send_app_ipc(payload)
+        print(json.dumps(res or {"ok": False, "error": "nova-align-app not running"}))
+        return 0 if (res and res.get("ok")) else 1
     if cmd == "pull":
-        res = send_ipc({"cmd": "pull_bitwig"})
+        res = send_app_ipc({"cmd": "pull_bitwig"})
         if res is None:
             subprocess.Popen([app_bin, "--pull-bitwig", *rest], start_new_session=True)
             print(json.dumps({"ok": True, "launched": True, "action": "pull_bitwig"}))
@@ -74,36 +982,41 @@ def main() -> int:
         print(json.dumps(res))
         return 0 if res.get("ok") else 1
     if cmd == "align":
-        res = send_ipc({"cmd": "align"})
+        res = send_app_ipc({"cmd": "align"})
         print(json.dumps(res or {"ok": False, "error": "nova-align-app not running"}))
         return 0 if (res and res.get("ok")) else 1
     if cmd == "comp":
-        res = send_ipc({"cmd": "comp"})
+        res = send_app_ipc({"cmd": "comp"})
         print(json.dumps(res or {"ok": False, "error": "nova-align-app not running"}))
         return 0 if (res and res.get("ok")) else 1
     if cmd == "save":
         payload = {"cmd": "save"}
         if rest:
             payload["path"] = rest[0]
-        res = send_ipc(payload)
+        res = send_app_ipc(payload)
         print(json.dumps(res or {"ok": False, "error": "nova-align-app not running"}))
         return 0 if (res and res.get("ok")) else 1
     if cmd == "export-midi":
         payload = {"cmd": "export_midi"}
         if rest and rest[0].lstrip("-").isdigit():
             payload["take"] = int(rest[0])
-        res = send_ipc(payload)
+        res = send_app_ipc(payload)
         print(json.dumps(res or {"ok": False, "error": "nova-align-app not running"}))
         return 0 if (res and res.get("ok")) else 1
     if cmd == "render":
-        res = send_ipc({"cmd": "render_back"})
+        res = send_app_ipc({"cmd": "render_back"})
         print(json.dumps(res or {"ok": False, "error": "nova-align-app not running"}))
         return 0 if (res and res.get("ok")) else 1
     if cmd == "headless":
-        return subprocess.call([app_bin, "--headless", *rest])
+        cleaned_rest, _ = preclean_wav_args(rest)
+        return subprocess.call([app_bin, "--headless", *cleaned_rest])
 
-    subprocess.Popen([app_bin, *args], start_new_session=True)
-    print(json.dumps({"ok": True, "launched": app_bin, "args": args}))
+    cleaned_args, preclean_reports = preclean_wav_args(args)
+    subprocess.Popen([app_bin, *cleaned_args], start_new_session=True)
+    out = {"ok": True, "launched": app_bin, "args": cleaned_args}
+    if preclean_reports:
+        out["preclean"] = preclean_reports
+    print(json.dumps(out))
     return 0
 
 

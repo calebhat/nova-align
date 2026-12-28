@@ -5,13 +5,15 @@ BLOOD_AUTO := $(shell command -v blood 2>/dev/null || ([ -x "$(HOME)/.cache/nova
 BLOOD ?= $(BLOOD_AUTO)
 BLOOD_CACHE_DIR ?= $(HOME)/.cache/nova-align/blood-cache
 USE_BLOOD ?= $(if $(strip $(BLOOD)),1,0)
+USE_ONNX ?= 0
 
 BRAIN_DIR := brain
 BRAIN_LIB := $(BRAIN_DIR)/libnova_align_brain.a
 BUILD_DIR := build
 
-CXXFLAGS := -std=c++20 -O3 -Wall -Wextra -Iinclude -Isrc -I$(BRAIN_DIR)
-DSP_LIBS := $(shell pkg-config --cflags --libs rubberband fftw3f sndfile samplerate)
+ONNX_CFLAGS := $(if $(filter 1,$(USE_ONNX)),-DNOVA_ALIGN_ENABLE_ONNX=1,)
+CXXFLAGS := -std=c++20 -O3 -Wall -Wextra $(ONNX_CFLAGS) -Iinclude -Isrc -I$(BRAIN_DIR)
+DSP_LIBS := $(shell pkg-config --cflags --libs rubberband fftw3f sndfile samplerate) -lz
 UI_LIBS  := $(shell pkg-config --cflags --libs sdl3 sdl3-ttf gl) -lz
 
 APP_BIN  := $(BUILD_DIR)/nova-align-app
@@ -53,6 +55,9 @@ $(BUILD_DIR)/brain_fallback.o: src/brain_fallback.cpp | $(BUILD_DIR)
 app: $(BUILD_DIR) $(BRAIN_DEP)
 	$(CXX) $(CXXFLAGS) \
 		src/dsp_engine.cpp \
+		src/poly_nmf_engine.cpp \
+		src/onnx_neural.cpp \
+		src/realtime_pitch.cpp \
 		src/bitwig_client.cpp \
 		src/audio_preview.cpp \
 		src/ui_renderer.cpp \
@@ -63,11 +68,14 @@ app: $(BUILD_DIR) $(BRAIN_DEP)
 
 clap: $(BUILD_DIR)
 	$(CXX) -std=c++20 -O3 -fPIC -shared -fvisibility=hidden -Wall -Wextra -Iinclude \
-		src/clap_bridge.cpp -lrt -lpthread -o $(CLAP_BIN)
+		src/clap_bridge.cpp -lz -lrt -lpthread -o $(CLAP_BIN)
 
 test: $(BUILD_DIR) $(BRAIN_DEP) clap
 	$(CXX) $(CXXFLAGS) \
 		src/dsp_engine.cpp \
+		src/poly_nmf_engine.cpp \
+		src/onnx_neural.cpp \
+		src/realtime_pitch.cpp \
 		src/audio_preview.cpp \
 		src/bitwig_client.cpp \
 		tests/test_suite.cpp \

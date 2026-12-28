@@ -94,6 +94,158 @@ bool bitwig_rpc(const std::string& method, const std::string& params_json,
     return !out_response.empty();
 }
 
+std::string read_udp_bridge_token() {
+    if (const char* env_tok = std::getenv("AGENT_BRIDGE_FOR_BITWIG_TOKEN"); env_tok && env_tok[0] != '\0') {
+        return std::string(env_tok);
+    }
+    const char* home = std::getenv("HOME");
+    std::vector<fs::path> cands;
+    if (const char* env_file = std::getenv("AGENT_BRIDGE_FOR_BITWIG_TOKEN_FILE"); env_file && env_file[0] != '\0') {
+        cands.push_back(fs::path(env_file));
+    }
+    if (home) {
+        cands.push_back(fs::path(home) / ".config" / "agent-bridge-for-bitwig" / "bridge-token");
+        cands.push_back(fs::path(home) / ".local" / "share" / "agent-bridge-for-bitwig" / "bridge-token");
+    }
+    if (const char* env_root = std::getenv("NOVA_REPO_ROOT"); env_root && env_root[0] != '\0') {
+        cands.push_back(fs::path(env_root) / "node_modules" / "agent-bridge-for-bitwig" / "data" / "bridge-token");
+    }
+    for (const auto& p : cands) {
+        std::ifstream ifs(p);
+        if (!ifs) continue;
+        std::string tok;
+        std::getline(ifs, tok);
+        while (!tok.empty() && (tok.back() == '\r' || tok.back() == '\n' || tok.back() == ' ')) tok.pop_back();
+        if (!tok.empty()) return tok;
+    }
+    return "";
+}
+
+// Lightweight Agent Bridge for Bitwig UDP 127.0.0.1:50701 RPC (used for Slot-0 delete_device & track arm cleanup!)
+bool bitwig_udp_rpc(const std::string& method, const std::string& params_json,
+                    std::string& out_response, int timeout_ms = 4000) {
+    std::string token = read_udp_bridge_token();
+    if (token.empty()) return false;
+
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return false;
+
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    local.sin_port = 0;
+    if (bind(fd, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0) {
+        close(fd);
+        return false;
+    }
+    socklen_t llen = sizeof(local);
+    if (getsockname(fd, reinterpret_cast<sockaddr*>(&local), &llen) != 0) {
+        close(fd);
+        return false;
+    }
+    uint16_t reply_port = ntohs(local.sin_port);
+
+    struct timeval tv{};
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    static uint64_t udp_seq = 1;
+    std::string req_id = "nova-align-" + std::to_string(getpid()) + "-" + std::to_string(udp_seq++);
+
+    std::ostringstream pkt;
+    pkt << "{\"protocol\":\"agent-bridge-for-bitwig/1\""
+        << ",\"token\":\"" << json_esc(token) << "\""
+        << ",\"id\":\"" << req_id << "\""
+        << ",\"method\":\"" << json_esc(method) << "\""
+        << ",\"params\":" << (params_json.empty() ? "{}" : params_json)
+        << ",\"replyPort\":" << reply_port
+        << ",\"timeoutMs\":" << timeout_ms << "}";
+    std::string payload = pkt.str();
+
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(50701);
+    inet_pton(AF_INET, "127.0.0.1", &dst.sin_addr);
+
+    if (sendto(fd, payload.data(), payload.size(), 0,
+               reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) < 0) {
+        close(fd);
+        return false;
+    }
+
+    char buf[65536];
+    ssize_t n = recvfrom(fd, buf, sizeof(buf) - 1, 0, nullptr, nullptr);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    out_response.assign(buf, static_cast<size_t>(n));
+    return out_response.find("\"ok\":true") != std::string::npos ||
+           out_response.find("\"ok\": true") != std::string::npos;
+}
+
+// Convert relative dB (-24..+6) to Bitwig normalized volume fader (0 dB ~= 0.7937 in Bitwig's cubic/log scale)
+double db_to_bitwig_volume(float gain_db) {
+    double lin = std::pow(10.0, std::clamp(static_cast<double>(gain_db), -48.0, 6.0) / 20.0);
+    // Bitwig 0 dB unity sits at ~0.7937 (lin_max = 2.0 at +6 dB => cbrt(lin / 2.0))
+    return std::clamp(std::cbrt(lin / 2.0), 0.0, 1.0);
+}
+
+// Stop Bitwig transport via :61172 (mandatory precondition before clips.import!)
+void stop_bitwig_transport() {
+    std::string resp;
+    bitwig_rpc("transport.set", "{\"playing\":false}", resp, 3000);
+}
+
+// Forward declarations for JSON helpers used below
+std::string j_get_str(const std::string& json, const std::string& key, size_t start);
+size_t j_find_matching(const std::string& s, size_t open_pos);
+
+// Inspect Slot 0 of a newly duplicated track via :61172 devices.list; if it is NOVA Align,
+// strip Slot 0 via UDP :50701 delete_device (preserving 100% of downstream NOVASynthFX!) and disarm the track!
+void strip_cloned_nova_align_and_disarm(const std::string& new_tid, const std::string& new_tname) {
+    if (new_tid.empty()) return;
+    std::ostringstream p_devs;
+    p_devs << "{\"track\":{\"kind\":\"track\",\"id\":\"" << json_esc(new_tid)
+           << "\",\"name\":\"" << json_esc(new_tname) << "\"}}";
+    std::string dev_resp;
+    if (bitwig_rpc("devices.list", p_devs.str(), dev_resp, 5000)) {
+        // Locate first device object in `"devices":[{...}]`
+        size_t dp = dev_resp.find("\"devices\"");
+        if (dp != std::string::npos) {
+            size_t arr_s = dev_resp.find('[', dp);
+            size_t obj_s = (arr_s != std::string::npos) ? dev_resp.find('{', arr_s) : std::string::npos;
+            size_t obj_e = (obj_s != std::string::npos) ? j_find_matching(dev_resp, obj_s) : std::string::npos;
+            if (obj_s != std::string::npos && obj_e != std::string::npos) {
+                std::string first_dev = dev_resp.substr(obj_s, obj_e - obj_s + 1);
+                std::string dname = j_get_str(first_dev, "name", 0);
+                std::string low_d = to_lower_str(dname);
+                if (low_d.find("nova align") != std::string::npos || low_d.find("novaalign") != std::string::npos) {
+                    std::ostringstream p_del;
+                    p_del << "{\"what\":\"device\",\"trackId\":\"" << json_esc(new_tid)
+                          << "\",\"deviceIndex\":0,\"deviceName\":\"" << json_esc(dname) << "\"}";
+                    std::string del_resp;
+                    bitwig_udp_rpc("delete", p_del.str(), del_resp, 5000);
+                }
+            }
+        }
+    }
+    // Always disarm duplicated layer tracks so only Live Vocals stays record-armed!
+    std::ostringstream p_arm;
+    p_arm << "{\"trackId\":\"" << json_esc(new_tid) << "\",\"arm\":false,\"solo\":false}";
+    std::string arm_resp;
+    bitwig_udp_rpc("set_track", p_arm.str(), arm_resp, 4000);
+}
+
+void restore_live_vocals_arm(const std::string& live_tid) {
+    if (live_tid.empty()) return;
+    std::ostringstream p_arm;
+    p_arm << "{\"trackId\":\"" << json_esc(live_tid)
+          << "\",\"arm\":true,\"select\":true,\"mute\":false,\"solo\":false}";
+    std::string arm_resp;
+    bitwig_udp_rpc("set_track", p_arm.str(), arm_resp, 4000);
+}
+
 // Extract string value for `"key":"val"` from JSON slice
 std::string j_get_str(const std::string& json, const std::string& key, size_t start = 0) {
     std::string pat = "\"" + key + "\"";
@@ -573,6 +725,97 @@ bool is_bitwig_agent_reachable() {
     return bitwig_rpc("tracks.list", "{}", resp, 1200) && !resp.empty();
 }
 
+std::string query_bitwig_project_dir() {
+    std::string resp;
+    // Try direct project metadata methods first
+    for (const char* method : {"project.info", "project.get"}) {
+        if (bitwig_rpc(method, "{}", resp, 1200) && resp.find("\"error\"") == std::string::npos) {
+            for (const char* k : {"projectDir", "project_dir", "directory", "dir", "path", "file"}) {
+                std::string val = j_get_str(resp, k);
+                if (val.empty()) continue;
+                fs::path p(val);
+                if (p.extension() == ".bwproject") p = p.parent_path();
+                std::error_code ec;
+                if (!p.empty() && fs::is_directory(p, ec)) {
+                    return p.string();
+                }
+            }
+        }
+    }
+    return "";
+}
+
+int migrate_vault_takes_to_project(Session& sess, const std::string& project_dir) {
+    auto valid_dir = [](const std::string& p) -> bool {
+        if (p.empty()) return false;
+        std::error_code ec;
+        return fs::is_directory(fs::path(p), ec);
+    };
+
+    std::string target_dir;
+    if (valid_dir(project_dir)) {
+        target_dir = project_dir;
+    } else if (valid_dir(sess.bw_project_dir)) {
+        target_dir = sess.bw_project_dir;
+    } else if (valid_dir(sess.project_dir)) {
+        target_dir = sess.project_dir;
+    } else {
+        std::string queried = query_bitwig_project_dir();
+        if (valid_dir(queried)) target_dir = queried;
+    }
+
+    if (target_dir.empty()) return 0;
+    sess.project_dir = target_dir;
+    sess.bw_project_dir = target_dir;
+
+    fs::path takes_dir = fs::path(target_dir) / "recordings" / "nova-align" / "takes";
+    std::error_code ec;
+    fs::create_directories(takes_dir, ec);
+    if (ec) return 0;
+
+    int migrated = 0;
+    for (auto& tk : sess.takes) {
+        if (!tk.source_rel_path.empty()) {
+            fs::path existing = fs::path(target_dir) / tk.source_rel_path;
+            if (fs::exists(existing, ec)) continue;
+        }
+        if (tk.source_abs_fallback.empty()) continue;
+        fs::path src(tk.source_abs_fallback);
+        if (!fs::is_regular_file(src, ec)) continue;
+
+        std::string fname = src.filename().string();
+        if (fname.empty()) {
+            std::string short_u = sess.session_uuid.empty()
+                ? "sess"
+                : sess.session_uuid.substr(0, std::min<size_t>(8, sess.session_uuid.size()));
+            fname = short_u + "_take_" + std::to_string(tk.id) + ".wav";
+        }
+        fs::path rel = fs::path("recordings") / "nova-align" / "takes" / fname;
+        fs::path dst = fs::path(target_dir) / rel;
+
+        // Avoid copying onto itself
+        if (fs::equivalent(src, dst, ec)) {
+            tk.source_rel_path = rel.string();
+            tk.source_wav_path = dst.string();
+            continue;
+        }
+        ec.clear();
+        fs::remove(dst, ec);
+        ec.clear();
+        fs::create_hard_link(src, dst, ec);
+        if (ec) {
+            ec.clear();
+            fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
+        }
+        if (!ec && fs::exists(dst, ec)) {
+            tk.source_rel_path = rel.string();
+            tk.source_wav_path = dst.string();
+            ++migrated;
+        }
+    }
+    return migrated;
+}
+
 BitwigResult pull_takes_from_bitwig(Session& session, bool vocal_tracks_only) {
     BitwigResult res;
     sync_session_context_from_nova(session);
@@ -685,6 +928,7 @@ BitwigResult pull_takes_from_bitwig(Session& session, bool vocal_tracks_only) {
         fs::path wp(audio_clips[0].wav_path);
         if (wp.has_parent_path() && wp.parent_path().filename() == "recordings") {
             session.project_dir = wp.parent_path().parent_path().string();
+            session.bw_project_dir = session.project_dir;
             session.title = wp.parent_path().parent_path().filename().string() + " — NOVA Align";
         }
     }
@@ -863,6 +1107,42 @@ BitwigResult pull_takes_from_bitwig(Session& session, bool vocal_tracks_only) {
     return res;
 }
 
+LayerMixDefaults default_mix_map_for_layer(const std::string& layer_id_or_name) {
+    std::string low = to_lower_str(layer_id_or_name);
+    if (low == "lead" || low.find("center") != std::string::npos || low.find("main lead") != std::string::npos) {
+        return {0.0f, 0.0f};
+    }
+    if (low == "double_l" || (low.find("double") != std::string::npos && (low.find("_l") != std::string::npos || low.find(" l") != std::string::npos || low.find("left") != std::string::npos))) {
+        return {-0.85f, -8.0f};
+    }
+    if (low == "double_r" || (low.find("double") != std::string::npos && (low.find("_r") != std::string::npos || low.find(" r") != std::string::npos || low.find("right") != std::string::npos))) {
+        return {0.85f, -8.0f};
+    }
+    if (low.find("double") != std::string::npos) {
+        return {-0.85f, -8.0f};
+    }
+    if (low == "harm_lo3" || low.find("harm") != std::string::npos) {
+        bool right = (low.find("_r") != std::string::npos || low.find("hi3") != std::string::npos ||
+                      low.find("+3") != std::string::npos || low.find("right") != std::string::npos);
+        return {right ? 0.45f : -0.45f, -8.0f};
+    }
+    if (low.find("ooh") != std::string::npos || low.find("ah") != std::string::npos || low.find("pad") != std::string::npos) {
+        bool right = (low.find("_r") != std::string::npos || low.find("right") != std::string::npos);
+        return {right ? 0.90f : -0.90f, -13.0f};
+    }
+    if (low.find("sheen") != std::string::npos || low.find("+oct") != std::string::npos || low.find("sub") != std::string::npos) {
+        return {0.0f, -11.0f};
+    }
+    if (low.find("gang") != std::string::npos || low.find("shout") != std::string::npos) {
+        bool right = (low.find("_r") != std::string::npos || low.find("right") != std::string::npos);
+        return {right ? 0.95f : -0.95f, -7.5f};
+    }
+    if (low.find("counter") != std::string::npos || low.find("sweep") != std::string::npos) {
+        return {0.35f, -9.0f};
+    }
+    return {0.0f, 0.0f};
+}
+
 BitwigResult render_back_to_bitwig(Session& session) {
     BitwigResult res;
     if (session.takes.empty()) {
@@ -870,6 +1150,9 @@ BitwigResult render_back_to_bitwig(Session& session) {
         res.message = "No takes loaded to render.";
         return res;
     }
+
+    // Ensure any vault takes are auto-migrated into <project_dir>/recordings/nova-align/takes/
+    migrate_vault_takes_to_project(session);
 
     // Ensure all dirty takes are freshly rendered in parallel before exporting!
     align_and_render_session(session, false);
@@ -883,7 +1166,6 @@ BitwigResult render_back_to_bitwig(Session& session) {
         if (tk.locked) continue;
         std::string safe_name = sanitize_filename(tk.name);
         fs::path wav_out = out_dir / (safe_name + "_NOVA_" + std::to_string(stamp) + ".wav");
-        // Strip leading timeline padding so WAV begins at earliest clip beat (`bw_clip_start_beat`)
         const auto& src_buf = tk.rendered_audio.empty() ? tk.raw_audio : tk.rendered_audio;
         std::vector<float> export_buf;
         if (tk.timeline_offset_samples > 0 && tk.timeline_offset_samples < static_cast<int64_t>(src_buf.size())) {
@@ -908,7 +1190,7 @@ BitwigResult render_back_to_bitwig(Session& session) {
         }
     }
 
-    // 2. If Bitwig native agent is connected, push each rendered take (+ Master Comp) back to Bitwig!
+    // 2. If Bitwig native agent is connected, stop transport & push back cleanly!
     if (!is_bitwig_agent_reachable()) {
         res.ok = (res.tracks_processed > 0);
         res.message = "Exported " + std::to_string(res.tracks_processed)
@@ -917,15 +1199,24 @@ BitwigResult render_back_to_bitwig(Session& session) {
         return res;
     }
 
+    // Mandatory precondition for clips.import(stretch="raw")
+    stop_bitwig_transport();
+
+    std::string live_vocals_tid;
     auto duplicate_and_import = [&](const std::string& home_tid, const std::string& home_tname,
-                                    const std::string& pretty_name, float pan_val,
+                                    const std::string& pretty_name, float pan_val, float gain_db,
+                                    bool set_volume,
                                     const std::vector<ClipOrigin>& origin_clips,
                                     const std::string& fallback_clip_name,
                                     double import_start_beat, const std::string& wav_path,
                                     int& duped, int& pushed) {
+        std::string src_tid = session.export_template_track_id.empty() ? home_tid : session.export_template_track_id;
+        std::string src_tname = session.export_template_track_id.empty() ? home_tname : "Vox - Mix Template";
+        if (live_vocals_tid.empty() && !home_tid.empty()) live_vocals_tid = home_tid;
+
         std::ostringstream p_dup;
-        p_dup << "{\"target\":{\"kind\":\"track\",\"id\":\"" << json_esc(home_tid)
-              << "\",\"name\":\"" << json_esc(home_tname) << "\"}}";
+        p_dup << "{\"target\":{\"kind\":\"track\",\"id\":\"" << json_esc(src_tid)
+              << "\",\"name\":\"" << json_esc(src_tname) << "\"}}";
         std::string dup_resp;
         if (!bitwig_rpc("tracks.duplicate", p_dup.str(), dup_resp, 10000) ||
             dup_resp.find("\"error\"") != std::string::npos) {
@@ -937,12 +1228,20 @@ BitwigResult render_back_to_bitwig(Session& session) {
         if (new_tid.empty()) return;
 
         ++duped;
+
+        // Strip cloned Slot 0 NOVAAlign.clap (preserving downstream NOVASynthFX!) & disarm duplicate
+        strip_cloned_nova_align_and_disarm(new_tid, new_tname);
+
         double bw_pan = std::clamp(0.5 + 0.5 * static_cast<double>(pan_val), 0.0, 1.0);
         std::ostringstream p_set;
         p_set << "{\"target\":{\"kind\":\"track\",\"id\":\"" << json_esc(new_tid)
               << "\",\"name\":\"" << json_esc(new_tname)
               << "\"},\"name\":\"" << json_esc(pretty_name)
-              << "\",\"pan\":" << std::fixed << std::setprecision(3) << bw_pan << "}";
+              << "\",\"pan\":" << std::fixed << std::setprecision(3) << bw_pan;
+        if (set_volume) {
+            p_set << ",\"volume\":" << std::fixed << std::setprecision(4) << db_to_bitwig_volume(gain_db);
+        }
+        p_set << "}";
         std::string set_resp;
         bitwig_rpc("tracks.set", p_set.str(), set_resp, 5000);
 
@@ -960,7 +1259,6 @@ BitwigResult render_back_to_bitwig(Session& session) {
     for (auto& tk : session.takes) {
         if (tk.locked || tk.rendered_wav_path.empty()) continue;
 
-        // Resolve Bitwig home track & clip origins (Harmony Clones inherit parent take's track & clips!)
         std::string home_tid = tk.bw_track_id;
         std::string home_tname = tk.bw_track_name;
         double start_beat = tk.bw_clip_start_beat;
@@ -994,11 +1292,19 @@ BitwigResult render_back_to_bitwig(Session& session) {
             std::string pretty_name = tk.is_harmony_clone
                 ? tk.name
                 : (home_tname + " [Aligned]");
-            duplicate_and_import(home_tid, home_tname, pretty_name, tk.pan,
+            float use_pan = tk.pan;
+            float use_gain = tk.gain_db;
+            bool apply_vol = false;
+            if (!tk.layer_id.empty()) {
+                auto mm = default_mix_map_for_layer(tk.layer_id);
+                if (std::fabs(use_pan) < 1e-3f) use_pan = mm.pan;
+                if (std::fabs(use_gain) < 1e-3f) use_gain = mm.gain_db;
+                apply_vol = true;
+            }
+            duplicate_and_import(home_tid, home_tname, pretty_name, use_pan, use_gain, apply_vol,
                                  *origin_clips, fallback_clip, earliest_beat,
                                  tk.rendered_wav_path, duped, pushed);
         } else {
-            // Default Option 1: Replace In-Place (mute ALL raw clips non-destructively, import aligned WAV!)
             mute_all_track_clips(home_tid, home_tname, *origin_clips, fallback_clip, earliest_beat);
             std::string ierr;
             if (import_wav_to_bitwig_arranger(home_tid, home_tname, earliest_beat, tk.rendered_wav_path, ierr)) {
@@ -1011,33 +1317,206 @@ BitwigResult render_back_to_bitwig(Session& session) {
     if (session.comp_enabled && !session.master_comp_wav_path.empty()) {
         const Take* parent = nullptr;
         for (const auto& tk : session.takes) {
-            if (tk.is_guide && !tk.bw_track_id.empty()) {
-                parent = &tk;
-                break;
-            }
+            if (tk.is_guide && !tk.bw_track_id.empty()) { parent = &tk; break; }
         }
         if (!parent) {
             for (const auto& tk : session.takes) {
-                if (!tk.bw_track_id.empty()) {
-                    parent = &tk;
-                    break;
-                }
+                if (!tk.bw_track_id.empty()) { parent = &tk; break; }
             }
         }
         if (parent) {
             std::string comp_name = parent->bw_track_name + " [Master Comp]";
-            duplicate_and_import(parent->bw_track_id, parent->bw_track_name, comp_name, 0.0f,
+            duplicate_and_import(parent->bw_track_id, parent->bw_track_name, comp_name, 0.0f, 0.0f, true,
                                  parent->bw_clips, parent->bw_clip_name, session.timeline_start_beat,
                                  session.master_comp_wav_path, duped, pushed);
         }
+    }
+
+    if (duped > 0 && !live_vocals_tid.empty()) {
+        restore_live_vocals_arm(live_vocals_tid);
     }
 
     res.ok = true;
     res.tracks_created = duped;
     res.message = "Rendered " + std::to_string(res.tracks_processed) + " WAVs; imported "
                 + std::to_string(pushed) + " back into Bitwig"
-                + (duped > 0 ? (" (" + std::to_string(duped) + " duplicated tracks with FX preserved).")
+                + (duped > 0 ? (" (" + std::to_string(duped) + " duplicated tracks with FX preserved & Slot-0 cleaned).")
                              : " (replaced in-place, all raw clips muted).");
+    return res;
+}
+
+BitwigResult export_layers_to_bitwig(Session& session, const std::vector<std::string>& layer_ids, bool apply_mix_map) {
+    BitwigResult res;
+    migrate_vault_takes_to_project(session);
+    fs::path out_dir = resolve_export_dir(session) / "exports";
+    std::error_code ec;
+    fs::create_directories(out_dir, ec);
+    auto stamp = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+
+    // Collect distinct layers to export
+    std::vector<std::string> layers = layer_ids;
+    if (layers.empty()) {
+        for (const auto& lc : session.comp_by_layer) {
+            if (lc.comp_enabled && !lc.slices.empty()) layers.push_back(lc.layer_id);
+        }
+        for (const auto& tk : session.takes) {
+            if (tk.muted) continue;
+            std::string lid = tk.layer_id.empty() ? (tk.is_guide ? "lead" : tk.name) : tk.layer_id;
+            if (std::find(layers.begin(), layers.end(), lid) == layers.end()) {
+                layers.push_back(lid);
+            }
+        }
+    }
+    if (layers.empty()) {
+        res.ok = false;
+        res.message = "No vocal layers available to export.";
+        return res;
+    }
+
+    struct LayerExportItem {
+        std::string layer_id;
+        std::string pretty_name;
+        std::string wav_path;
+        float pan = 0.0f;
+        float gain_db = 0.0f;
+        double start_beat = 0.0;
+    };
+    std::vector<LayerExportItem> items;
+
+    for (const auto& lid : layers) {
+        // Prefer comp_by_layer rendered audio; otherwise use best/aligned take for this layer
+        const std::vector<float>* audio_ptr = nullptr;
+        double start_b = session.timeline_start_beat;
+        for (auto& lc : session.comp_by_layer) {
+            if (lc.layer_id == lid && lc.comp_enabled) {
+                if (lc.rendered_audio.empty() && !lc.slices.empty()) render_layer_comp(session, lid);
+                if (!lc.rendered_audio.empty()) { audio_ptr = &lc.rendered_audio; break; }
+            }
+        }
+        if (!audio_ptr) {
+            const Take* best_tk = nullptr;
+            for (const auto& tk : session.takes) {
+                std::string tl = tk.layer_id.empty() ? (tk.is_guide ? "lead" : tk.name) : tk.layer_id;
+                if (tl == lid && !tk.muted) {
+                    if (!best_tk || tk.guide_score.composite > best_tk->guide_score.composite) best_tk = &tk;
+                }
+            }
+            if (best_tk) {
+                audio_ptr = best_tk->rendered_audio.empty() ? &best_tk->raw_audio : &best_tk->rendered_audio;
+                if (best_tk->bw_clip_start_beat > 0.0) start_b = best_tk->bw_clip_start_beat;
+            }
+        }
+        if (!audio_ptr || audio_ptr->empty()) continue;
+
+        LayerMixDefaults mm = default_mix_map_for_layer(lid);
+        std::string pretty = "Vox - " + lid;
+        if (const VocalLayer* vl = session.vocal_guide.find_layer(session.vocal_guide.active_variation_id, lid)) {
+            if (!vl->name.empty()) pretty = "Vox - " + vl->name;
+            if (!apply_mix_map) {
+                mm.pan = vl->default_pan;
+                mm.gain_db = vl->default_gain_db;
+            }
+        }
+
+        fs::path wav_out = out_dir / (sanitize_filename(pretty) + "_" + std::to_string(stamp) + ".wav");
+        std::string werr;
+        if (save_wav_24bit_48k(wav_out.string(), *audio_ptr, &werr)) {
+            items.push_back({lid, pretty, wav_out.string(), mm.pan, mm.gain_db, start_b});
+            ++res.tracks_processed;
+        }
+    }
+
+    if (items.empty()) {
+        res.ok = false;
+        res.message = "Failed to render any vocal layer WAVs.";
+        return res;
+    }
+    res.exported_path = out_dir.string();
+
+    if (!is_bitwig_agent_reachable()) {
+        res.ok = true;
+        res.message = "Exported " + std::to_string(items.size()) + " vocal layers to " + out_dir.string() +
+                      " (Bitwig bridge offline).";
+        return res;
+    }
+
+    stop_bitwig_transport();
+
+    // Find Live Vocals (or session.export_template_track_id) to duplicate with full NOVASynthFX chain
+    std::string live_tid, live_tname;
+    for (const auto& tk : session.takes) {
+        if (!tk.bw_track_id.empty()) { live_tid = tk.bw_track_id; live_tname = tk.bw_track_name; break; }
+    }
+    if (live_tid.empty()) {
+        std::string tr_resp;
+        if (bitwig_rpc("tracks.list", "{}", tr_resp, 4000)) {
+            size_t pos = 0;
+            while ((pos = tr_resp.find("{", pos)) != std::string::npos) {
+                size_t end = j_find_matching(tr_resp, pos);
+                if (end == std::string::npos) break;
+                std::string obj = tr_resp.substr(pos, end - pos + 1);
+                std::string tn = j_get_str(obj, "name", 0);
+                std::string low = to_lower_str(tn);
+                if (low.find("live vocal") != std::string::npos || low == "vocals") {
+                    live_tid = j_get_str(obj, "id", 0);
+                    live_tname = tn;
+                    break;
+                }
+                pos = end + 1;
+            }
+        }
+    }
+
+    std::string dup_src_tid = session.export_template_track_id.empty() ? live_tid : session.export_template_track_id;
+    std::string dup_src_tname = session.export_template_track_id.empty() ? live_tname : "Vox - Mix Template";
+    if (dup_src_tid.empty()) {
+        res.ok = true;
+        res.message = "Exported " + std::to_string(items.size()) + " layer WAVs to " + out_dir.string() +
+                      " (no Live Vocals track found to duplicate).";
+        return res;
+    }
+
+    int duped = 0, pushed = 0;
+    for (const auto& it : items) {
+        std::ostringstream p_dup;
+        p_dup << "{\"target\":{\"kind\":\"track\",\"id\":\"" << json_esc(dup_src_tid)
+              << "\",\"name\":\"" << json_esc(dup_src_tname) << "\"}}";
+        std::string dup_resp;
+        if (!bitwig_rpc("tracks.duplicate", p_dup.str(), dup_resp, 10000) ||
+            dup_resp.find("\"error\"") != std::string::npos) {
+            continue;
+        }
+        size_t ref_pos = dup_resp.find("\"ref\"");
+        std::string new_tid = j_get_str(dup_resp, "id", ref_pos != std::string::npos ? ref_pos : 0);
+        std::string new_tname = j_get_str(dup_resp, "name", ref_pos != std::string::npos ? ref_pos : 0);
+        if (new_tid.empty()) continue;
+
+        ++duped;
+        strip_cloned_nova_align_and_disarm(new_tid, new_tname);
+
+        double bw_pan = std::clamp(0.5 + 0.5 * static_cast<double>(it.pan), 0.0, 1.0);
+        std::ostringstream p_set;
+        p_set << "{\"target\":{\"kind\":\"track\",\"id\":\"" << json_esc(new_tid)
+              << "\",\"name\":\"" << json_esc(new_tname)
+              << "\"},\"name\":\"" << json_esc(it.pretty_name)
+              << "\",\"pan\":" << std::fixed << std::setprecision(3) << bw_pan
+              << ",\"volume\":" << std::fixed << std::setprecision(4) << db_to_bitwig_volume(it.gain_db) << "}";
+        std::string set_resp;
+        bitwig_rpc("tracks.set", p_set.str(), set_resp, 5000);
+
+        std::string ierr;
+        if (import_wav_to_bitwig_arranger(new_tid, it.pretty_name, it.start_beat, it.wav_path, ierr)) {
+            ++pushed;
+        }
+    }
+
+    if (!live_tid.empty()) restore_live_vocals_arm(live_tid);
+
+    res.ok = (pushed > 0);
+    res.tracks_created = duped;
+    res.message = "Exported " + std::to_string(items.size()) + " vocal layers (" + std::to_string(pushed) +
+                  " pushed to Bitwig with Chorus Mix Map, Slot-0 cleaned & Live Vocals arm preserved).";
     return res;
 }
 

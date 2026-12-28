@@ -370,12 +370,132 @@ uint64_t nova_align_smooth_pitch(const float* raw_midi, size_t n, const uint8_t*
             out_midi[i] = raw_midi[i];
         }
     }
-    for (size_t i = 1; i + 1 < n; ++i) {
-        if (out_midi[i] > 0.0f && out_midi[i - 1] > 0.0f) {
-            float diff = out_midi[i] - out_midi[i - 1];
-            if (diff > 10.5f && diff < 13.5f) out_midi[i] -= 12.0f;
-            else if (diff < -10.5f && diff > -13.5f) out_midi[i] += 12.0f;
+
+    auto octave_dir = [](float delta, float tol) -> int {
+        if (std::abs(delta - 12.0f) <= tol) return 1;
+        if (std::abs(delta + 12.0f) <= tol) return -1;
+        return 0;
+    };
+    auto match_harm_st = [](float abs_delta, float tol) -> float {
+        static constexpr float HARM_ST[14] = {
+            19.01955f, 24.00000f, 27.86314f, 31.01955f, 33.68826f, 36.00000f, 38.03910f,
+            39.86314f, 41.51318f, 43.01955f, 44.40528f, 45.68826f, 46.88269f, 48.00000f
+        };
+        for (float h : HARM_ST) {
+            if (std::abs(abs_delta - h) <= tol) return h;
         }
+        return 0.0f;
+    };
+    auto shift_range = [&](size_t b, size_t e, float delta_st) {
+        for (size_t k = b; k < e; ++k) {
+            if (out_midi[k] > 0.0f) out_midi[k] = std::clamp(out_midi[k] + delta_st, 24.0f, 108.0f);
+        }
+    };
+    auto piece_end = [&](size_t s, size_t run_e) {
+        size_t cur = s + 1;
+        while (cur < run_e && std::abs(out_midi[cur] - out_midi[cur - 1]) < 7.0f) ++cur;
+        return cur;
+    };
+    auto mean_range = [&](size_t b, size_t e) {
+        double acc = 0.0; size_t cnt = 0;
+        for (size_t k = b; k < e; ++k) {
+            if (out_midi[k] > 0.0f) { acc += out_midi[k]; ++cnt; }
+        }
+        return cnt ? static_cast<float>(acc / cnt) : 0.0f;
+    };
+
+    constexpr size_t MAX_EXC = 150, MAX_EDGE = 30, MAX_SPIKE = 20, MAX_ISL = 16, MAX_GAP = 60, REF_W = 16;
+    for (int pass = 0; pass < 8; ++pass) {
+        bool changed = false;
+        for (size_t r = 0; r < n;) {
+            if (out_midi[r] <= 0.0f) { ++r; continue; }
+            size_t run_s = r;
+            while (r < n && out_midi[r] > 0.0f) ++r;
+            size_t run_e = r;
+
+            size_t prev_s = run_s, prev_e = run_s;
+            size_t cur_s = run_s, cur_e = piece_end(cur_s, run_e);
+            while (cur_s < run_e) {
+                size_t next_s = cur_e;
+                size_t next_e = (next_s < run_e) ? piece_end(next_s, run_e) : run_e;
+                bool has_prev = prev_e > prev_s;
+                bool has_next = next_e > next_s;
+                size_t cur_len = cur_e - cur_s;
+                bool did_fix = false;
+
+                if (has_prev && has_next) {
+                    float leap_in = out_midi[cur_s] - out_midi[cur_s - 1];
+                    float leap_out = out_midi[next_s] - out_midi[cur_e - 1];
+                    int oi = octave_dir(leap_in, 3.5f);
+                    int oo = octave_dir(leap_out, 3.5f);
+                    if (cur_len <= MAX_EXC && oi != 0 && oo == -oi) {
+                        shift_range(cur_s, cur_e, oi > 0 ? -12.0f : 12.0f);
+                        changed = true; did_fix = true;
+                    }
+                    if (!did_fix) {
+                        float flank = std::abs(out_midi[next_s] - out_midi[cur_s - 1]);
+                        float abs_in = std::abs(leap_in);
+                        bool opp = (leap_in > 0.0f && leap_out < 0.0f) || (leap_in < 0.0f && leap_out > 0.0f);
+                        size_t slim = (abs_in >= 15.0f) ? MAX_EXC : MAX_SPIKE;
+                        if (cur_len <= slim && abs_in >= 10.0f && opp && flank <= 3.0f) {
+                            float hst = match_harm_st(abs_in, 0.5f);
+                            if (hst > 0.0f) {
+                                shift_range(cur_s, cur_e, leap_in > 0.0f ? -hst : hst);
+                            } else {
+                                float p0 = out_midi[cur_s - 1], p1 = out_midi[next_s];
+                                float sp = static_cast<float>(cur_len + 1);
+                                for (size_t k = 0; k < cur_len; ++k) {
+                                    out_midi[cur_s + k] = p0 + (p1 - p0) * (static_cast<float>(k + 1) / sp);
+                                }
+                            }
+                            changed = true; did_fix = true;
+                        }
+                    }
+                } else if (!has_prev && has_next) {
+                    size_t next_len = next_e - next_s;
+                    int oo = octave_dir(out_midi[next_s] - out_midi[cur_e - 1], 1.5f);
+                    if (cur_len <= MAX_EDGE && cur_len < next_len && oo != 0) {
+                        shift_range(cur_s, cur_e, oo > 0 ? 12.0f : -12.0f);
+                        changed = true; did_fix = true;
+                    }
+                } else if (has_prev && !has_next) {
+                    size_t prev_len = prev_e - prev_s;
+                    int oi = octave_dir(out_midi[cur_s] - out_midi[cur_s - 1], 1.5f);
+                    if (cur_len <= MAX_EDGE && cur_len < prev_len && oi != 0) {
+                        shift_range(cur_s, cur_e, oi > 0 ? -12.0f : 12.0f);
+                        changed = true; did_fix = true;
+                    }
+                }
+                prev_s = cur_s; prev_e = cur_e;
+                cur_s = next_s; cur_e = next_e;
+            }
+        }
+
+        size_t pr_s = 0, pr_e = 0, cr_s = 0, cr_e = 0;
+        for (size_t scan = 0; scan < n;) {
+            if (out_midi[scan] <= 0.0f) { ++scan; continue; }
+            size_t ns = scan;
+            while (scan < n && out_midi[scan] > 0.0f) ++scan;
+            size_t ne = scan;
+            if (pr_e > pr_s && cr_e > cr_s) {
+                size_t ilen = cr_e - cr_s, plen = pr_e - pr_s, nlen = ne - ns;
+                size_t gl = cr_s - pr_e, gr = ns - cr_e;
+                if (ilen <= MAX_ISL && gl <= MAX_GAP && gr <= MAX_GAP && plen >= ilen * 2 && nlen >= ilen * 2) {
+                    size_t lrs = (pr_e > REF_W && pr_e - REF_W > pr_s) ? (pr_e - REF_W) : pr_s;
+                    size_t rre = std::min(ne, ns + REF_W);
+                    float ml = mean_range(lrs, pr_e), mc = mean_range(cr_s, cr_e), mr = mean_range(ns, rre);
+                    if (ml > 0.0f && mc > 0.0f && mr > 0.0f) {
+                        if (std::abs((mc - 12.0f) - ml) <= 4.0f && std::abs((mc - 12.0f) - mr) <= 4.0f) {
+                            shift_range(cr_s, cr_e, -12.0f); changed = true;
+                        } else if (std::abs((mc + 12.0f) - ml) <= 4.0f && std::abs((mc + 12.0f) - mr) <= 4.0f) {
+                            shift_range(cr_s, cr_e, 12.0f); changed = true;
+                        }
+                    }
+                }
+            }
+            pr_s = cr_s; pr_e = cr_e; cr_s = ns; cr_e = ne;
+        }
+        if (!changed) break;
     }
     return n;
 }

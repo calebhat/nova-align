@@ -146,7 +146,9 @@ priv fn feat_l2_dist(ref_f: [f32], ref_idx: u64, src_f: [f32], src_idx: u64) -> 
     let d3 = ref_f[rb + 3u64] - src_f[sb + 3u64]
     let d4 = ref_f[rb + 4u64] - src_f[sb + 4u64]
     let d5 = ref_f[rb + 5u64] - src_f[sb + 5u64]
-    let sum = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5
+    let d6 = ref_f[rb + 6u64] - src_f[sb + 6u64]
+    let d7 = ref_f[rb + 7u64] - src_f[sb + 7u64]
+    let sum = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5 + d6 * d6 + d7 * d7
     std.f64.sqrt(sum.to_f64()).to_f32()
 }
 
@@ -196,7 +198,7 @@ pub fn solve_dtw_alignment_impl(
     let band_u = band_i.to_u64()
     let stride = 2u64 * band_u + 1u64
 
-    // Step 1: Coarse lag estimation using active-frame energy + onset cross-correlation
+    // Step 1: Coarse lag estimation using active-frame energy + onset + auditory log-mel spectral flux
     let best_lag: i32 = 0i32
     let best_corr = -INF_F32
     let lag_lim = if band_i > 80i32 { 80i32 } else { band_i }
@@ -204,10 +206,13 @@ pub fn solve_dtw_alignment_impl(
     while lag <= lag_lim {
         let dot_e = 0.0f32
         let dot_o = 0.0f32
+        let dot_f = 0.0f32
         let nr_e = 1.0e-6f32
         let ns_e = 1.0e-6f32
         let nr_o = 1.0e-6f32
         let ns_o = 1.0e-6f32
+        let nr_f = 1.0e-6f32
+        let ns_f = 1.0e-6f32
         let act_cnt: u64 = 0u64
         let i: u64 = 0u64
         while i < ref_len {
@@ -219,12 +224,17 @@ pub fn solve_dtw_alignment_impl(
                     let se = src_feats[sju * FEAT_DIM]
                     let ro = ref_feats[i * FEAT_DIM + 3u64]
                     let so = src_feats[sju * FEAT_DIM + 3u64]
+                    let rf = ref_feats[i * FEAT_DIM + 6u64]
+                    let sf = src_feats[sju * FEAT_DIM + 6u64]
                     dot_e += re * se
                     nr_e += re * re
                     ns_e += se * se
                     dot_o += ro * so
                     nr_o += ro * ro
                     ns_o += so * so
+                    dot_f += rf * sf
+                    nr_f += rf * rf
+                    ns_f += sf * sf
                     act_cnt += 1u64
                 }
             }
@@ -233,7 +243,8 @@ pub fn solve_dtw_alignment_impl(
         if act_cnt >= 4u64 {
             let ce = dot_e / std.f64.sqrt((nr_e * ns_e).to_f64()).to_f32()
             let co = dot_o / std.f64.sqrt((nr_o * ns_o).to_f64()).to_f32()
-            let sc = 0.45f32 * ce + 0.55f32 * co - 0.0004f32 * abs_f32(lag.to_f32())
+            let cf = dot_f / std.f64.sqrt((nr_f * ns_f).to_f64()).to_f32()
+            let sc = 0.38f32 * ce + 0.40f32 * co + 0.22f32 * cf - 0.0004f32 * abs_f32(lag.to_f32())
             if sc > best_corr {
                 best_corr = sc
                 best_lag = lag
@@ -480,7 +491,7 @@ pub fn solve_dtw_alignment_impl(
         }
         let ve = vi
         let vlen = ve - vs
-        if vlen >= 8u64 && vlen <= 180u64 {
+        if vlen >= 8u64 && vlen <= 90u64 {
             let y0 = raw_map[vs]
             let y1 = raw_map[ve - 1u64]
             let span_f = (vlen - 1u64).to_f32()
@@ -488,7 +499,7 @@ pub fn solve_dtw_alignment_impl(
             while k_v < ve {
                 let u = (k_v - vs).to_f32() / span_f
                 let lin = y0 + u * (y1 - y0)
-                smooth_map[k_v] = 0.45f32 * raw_map[k_v] + 0.55f32 * lin
+                smooth_map[k_v] = 0.60f32 * raw_map[k_v] + 0.40f32 * lin
                 k_v += 1u64
             }
         }

@@ -68,29 +68,35 @@ test "3. three-zone syllable classifier distinguishes silence, vowel, and unvoic
 
 test "4. DTW alignment locks shifted take and keeps unvoiced consonant span strictly 1:1 rigid" {
     // 60 frames (~300ms): ref has consonant at 40..46, src is delayed by +6 frames (consonant at 46..52)
-    let ref_f: [f32; 360] = [0.0f32; 360]
-    let src_f: [f32; 360] = [0.0f32; 360]
+    let ref_f: [f32; 480] = [0.0f32; 480]
+    let src_f: [f32; 480] = [0.0f32; 480]
     let ref_z: [u8; 60] = [ZONE_VOWEL; 60]
     let src_z: [u8; 60] = [ZONE_VOWEL; 60]
 
     let i: u64 = 0u64
     while i < 60u64 {
         // Word onset at ref=10, src=16
-        if i == 10u64 { ref_f[i * 6u64 + 3u64] = 3.0f32 }
-        if i == 16u64 { src_f[i * 6u64 + 3u64] = 3.0f32 }
+        if i == 10u64 {
+            ref_f[i * FEAT_DIM + 3u64] = 3.0f32
+            ref_f[i * FEAT_DIM + 6u64] = 2.5f32
+        }
+        if i == 16u64 {
+            src_f[i * FEAT_DIM + 3u64] = 3.0f32
+            src_f[i * FEAT_DIM + 6u64] = 2.5f32
+        }
         // Vowel body
-        if i >= 10u64 && i < 40u64 { ref_f[i * 6u64] = 2.0f32 }
-        if i >= 16u64 && i < 46u64 { src_f[i * 6u64] = 2.0f32 }
+        if i >= 10u64 && i < 40u64 { ref_f[i * FEAT_DIM] = 2.0f32 }
+        if i >= 16u64 && i < 46u64 { src_f[i * FEAT_DIM] = 2.0f32 }
         // Consonant release T/S burst
         if i >= 40u64 && i < 46u64 {
             ref_z[i] = ZONE_CONSONANT
-            ref_f[i * 6u64 + 2u64] = 3.5f32
-            ref_f[i * 6u64 + 4u64] = 2.5f32
+            ref_f[i * FEAT_DIM + 2u64] = 3.5f32
+            ref_f[i * FEAT_DIM + 4u64] = 2.5f32
         }
         if i >= 46u64 && i < 52u64 {
             src_z[i] = ZONE_CONSONANT
-            src_f[i * 6u64 + 2u64] = 3.5f32
-            src_f[i * 6u64 + 4u64] = 2.5f32
+            src_f[i * FEAT_DIM + 2u64] = 3.5f32
+            src_f[i * FEAT_DIM + 4u64] = 2.5f32
         }
         i += 1u64
     }
@@ -207,23 +213,25 @@ test "9. polyphonic note extractor separates 3-note C Major chord with sharp 3rd
 test "8. symmetric DTW has zero negative-drift bias on timbre-mismatched falsetto and locks 150ms late T/S" {
     // 120 frames (600ms): ref has constant vowel with spectral offset vs src (simulating falsetto vs chest!)
     // Identical timing (lag=0) must NOT drift negative even when local_d is large!
-    let ref_f: [f32; 720] = [0.0f32; 720]
-    let src_f: [f32; 720] = [0.0f32; 720]
+    let ref_f: [f32; 960] = [0.0f32; 960]
+    let src_f: [f32; 960] = [0.0f32; 960]
     let ref_z: [u8; 120] = [ZONE_VOWEL; 120]
     let src_z: [u8; 120] = [ZONE_VOWEL; 120]
 
     let i: u64 = 0u64
     while i < 120u64 {
-        ref_f[i * 6u64] = 1.5f32
-        src_f[i * 6u64] = 1.5f32
+        ref_f[i * FEAT_DIM] = 1.5f32
+        src_f[i * FEAT_DIM] = 1.5f32
         // Deliberately mismatch em & eh spectral tilt (simulating falsetto vs chest)
-        ref_f[i * 6u64 + 1u64] = -1.0f32
-        src_f[i * 6u64 + 1u64] = 1.8f32
-        ref_f[i * 6u64 + 2u64] = -0.8f32
-        src_f[i * 6u64 + 2u64] = 2.0f32
+        ref_f[i * FEAT_DIM + 1u64] = -1.0f32
+        src_f[i * FEAT_DIM + 1u64] = 1.8f32
+        ref_f[i * FEAT_DIM + 2u64] = -0.8f32
+        src_f[i * FEAT_DIM + 2u64] = 2.0f32
         if i == 20u64 || i == 70u64 {
-            ref_f[i * 6u64 + 3u64] = 3.5f32
-            src_f[i * 6u64 + 3u64] = 3.5f32
+            ref_f[i * FEAT_DIM + 3u64] = 3.5f32
+            src_f[i * FEAT_DIM + 3u64] = 3.5f32
+            ref_f[i * FEAT_DIM + 6u64] = 2.5f32
+            src_f[i * FEAT_DIM + 6u64] = 2.5f32
         }
         i += 1u64
     }
@@ -236,31 +244,31 @@ test "8. symmetric DTW has zero negative-drift bias on timbre-mismatched falsett
     assert abs_f32(map_zero[100u64] - 100.0f32) < 2.0f32
 
     // Now test 150ms (+30 frame) late T/S consonant ending:
-    let rf2: [f32; 720] = [0.0f32; 720]
-    let sf2: [f32; 720] = [0.0f32; 720]
+    let rf2: [f32; 960] = [0.0f32; 960]
+    let sf2: [f32; 960] = [0.0f32; 960]
     let rz2: [u8; 120] = [ZONE_SILENCE; 120]
     let sz2: [u8; 120] = [ZONE_SILENCE; 120]
     i = 0u64
     while i < 120u64 {
         if i >= 10u64 && i < 65u64 {
             rz2[i] = ZONE_VOWEL
-            rf2[i * 6u64] = 2.0f32
-            if i == 10u64 { rf2[i * 6u64 + 3u64] = 3.5f32 }
+            rf2[i * FEAT_DIM] = 2.0f32
+            if i == 10u64 { rf2[i * FEAT_DIM + 3u64] = 3.5f32 }
         }
         if i >= 65u64 && i < 72u64 {
             rz2[i] = ZONE_CONSONANT
-            rf2[i * 6u64 + 2u64] = 3.5f32
-            rf2[i * 6u64 + 4u64] = 3.0f32
+            rf2[i * FEAT_DIM + 2u64] = 3.5f32
+            rf2[i * FEAT_DIM + 4u64] = 3.0f32
         }
         if i >= 12u64 && i < 95u64 {
             sz2[i] = ZONE_VOWEL
-            sf2[i * 6u64] = 2.0f32
-            if i == 12u64 { sf2[i * 6u64 + 3u64] = 3.5f32 }
+            sf2[i * FEAT_DIM] = 2.0f32
+            if i == 12u64 { sf2[i * FEAT_DIM + 3u64] = 3.5f32 }
         }
         if i >= 95u64 && i < 102u64 {
             sz2[i] = ZONE_CONSONANT
-            sf2[i * 6u64 + 2u64] = 3.5f32
-            sf2[i * 6u64 + 4u64] = 3.0f32
+            sf2[i * FEAT_DIM + 2u64] = 3.5f32
+            sf2[i * FEAT_DIM + 4u64] = 3.0f32
         }
         i += 1u64
     }

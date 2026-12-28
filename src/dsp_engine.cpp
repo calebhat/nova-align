@@ -79,27 +79,41 @@ void ensure_blood_thread() {
     (void)guard;
 }
 
-// Fast YIN CMNDF pitch detector (supports vocal 75..920 Hz OR extended bass 38..480 Hz!)
-void detect_pitch_yin(const float* frame, int win_len, float sr, float min_hz, float max_hz,
-                      float& out_midi, float& out_conf) {
+// Exact closed-form CDF of Beta(2, 18) prior used by pYIN (Mauch & Dixon, ICASSP 2014):
+//   PDF(s) = 342 * s * (1 - s)^17  =>  CDF(s) = 1 - (1 - s)^18 * (1 + 18 * s)
+inline float pyin_beta2_18_cdf(float s) {
+    float c = std::clamp(s, 0.0f, 1.0f);
+    double u = 1.0 - static_cast<double>(c);
+    double u2 = u * u;
+    double u4 = u2 * u2;
+    double u8 = u4 * u4;
+    double u18 = u8 * u8 * u2;
+    return static_cast<float>(std::clamp(1.0 - u18 * (1.0 + 18.0 * static_cast<double>(c)), 0.0, 1.0));
+}
+
+struct PyinFrameCands {
+    static constexpr int MAX_CANDS = 6;
+    int count = 0;
+    float midi[MAX_CANDS] = {};
+    float prob[MAX_CANDS] = {};
+    float unvoiced_prob = 1.0f;
+};
+
+// pYIN Stage 1 (Mauch & Dixon, ICASSP 2014):
+// Multi-threshold probabilistic YIN CMNDF candidate extraction weighted by Beta(2, 18).
+void extract_pyin_candidates(const float* frame, int win_len, float sr, float min_hz, float max_hz,
+                             PyinFrameCands& out_cands, float& out_conf) {
+    out_cands = PyinFrameCands{};
+    out_conf = 0.0f;
+
     const int min_tau = std::max(16, static_cast<int>(sr / max_hz));
     const int max_tau = std::min(win_len / 2 - 2, static_cast<int>(sr / min_hz));
-    if (max_tau <= min_tau + 2) {
-        out_midi = 0.0f;
-        out_conf = 0.0f;
-        return;
-    }
+    if (max_tau <= min_tau + 2) return;
 
-    // Energy check
     float e = 0.0f;
     for (int i = 0; i < win_len; ++i) e += frame[i] * frame[i];
-    if (e < 1e-7f) {
-        out_midi = 0.0f;
-        out_conf = 0.0f;
-        return;
-    }
+    if (e < 1e-7f) return;
 
-    // Difference function d(tau)
     std::vector<float> d(max_tau + 1, 0.0f);
     const int half = win_len / 2;
     for (int tau = 1; tau <= max_tau; ++tau) {
@@ -111,7 +125,6 @@ void detect_pitch_yin(const float* frame, int win_len, float sr, float min_hz, f
         d[tau] = sum;
     }
 
-    // Cumulative mean normalized difference function (CMNDF)
     std::vector<float> cmndf(max_tau + 1, 1.0f);
     float running = 0.0f;
     for (int tau = 1; tau <= max_tau; ++tau) {
@@ -119,50 +132,193 @@ void detect_pitch_yin(const float* frame, int win_len, float sr, float min_hz, f
         cmndf[tau] = (running > 1e-12f) ? (d[tau] * static_cast<float>(tau) / running) : 1.0f;
     }
 
-    // Absolute threshold search (classic YIN threshold = 0.16, fallback global min < 0.38)
-    int best_tau = -1;
-    float best_val = 1.0f;
+    // Collect all local CMNDF troughs and integrate exact Beta(2,18) threshold probability mass
+    struct RawCand { float midi; float prob; float val; };
+    RawCand raw[16];
+    int n_raw = 0;
+    float running_min = 1.0f;
+    float global_min = 1.0f;
+    int global_min_tau = -1;
+
     for (int tau = min_tau; tau <= max_tau; ++tau) {
-        if (cmndf[tau] < 0.16f) {
-            while (tau + 1 <= max_tau && cmndf[tau + 1] < cmndf[tau]) {
-                ++tau;
+        float v = cmndf[tau];
+        if (v < global_min) {
+            global_min = v;
+            global_min_tau = tau;
+        }
+        bool is_trough = (tau > min_tau && tau < max_tau &&
+                          v <= cmndf[tau - 1] && v < cmndf[tau + 1]) ||
+                         (tau == min_tau && v < cmndf[tau + 1]) ||
+                         (tau == max_tau && v < cmndf[tau - 1]);
+        if (!is_trough || v >= 0.65f) continue;
+
+        float mass = 0.0f;
+        if (v < running_min) {
+            mass = pyin_beta2_18_cdf(running_min) - pyin_beta2_18_cdf(v);
+            running_min = v;
+        }
+        // Small secondary mass for genuine lower-period harmonic troughs so Viterbi can rescue octave flips
+        if (mass < 1e-4f && v < 0.28f) {
+            mass = 0.015f * (0.28f - v) / 0.28f;
+        }
+        if (mass <= 1e-5f) continue;
+
+        float refined_tau = static_cast<float>(tau);
+        if (tau > min_tau && tau < max_tau) {
+            float s0 = cmndf[tau - 1], s1 = cmndf[tau], s2 = cmndf[tau + 1];
+            float denom = 2.0f * (2.0f * s1 - s2 - s0);
+            if (std::abs(denom) > 1e-9f) {
+                float delta = (s2 - s0) / denom;
+                if (std::abs(delta) < 1.0f) refined_tau += delta;
             }
-            best_tau = tau;
-            best_val = cmndf[tau];
-            break;
+        }
+        float midi = hz_to_midi(sr / refined_tau);
+        if (n_raw < 16) {
+            raw[n_raw++] = {midi, mass, v};
         }
     }
-    if (best_tau < 0) {
-        for (int tau = min_tau; tau <= max_tau; ++tau) {
-            if (cmndf[tau] < best_val) {
-                best_val = cmndf[tau];
-                best_tau = tau;
+
+    // Mauch & Dixon absolute-minimum prior p_a = 0.01 when global minimum is periodic
+    if (global_min_tau >= min_tau && global_min < 0.42f) {
+        float refined_tau = static_cast<float>(global_min_tau);
+        if (global_min_tau > min_tau && global_min_tau < max_tau) {
+            float s0 = cmndf[global_min_tau - 1], s1 = cmndf[global_min_tau], s2 = cmndf[global_min_tau + 1];
+            float denom = 2.0f * (2.0f * s1 - s2 - s0);
+            if (std::abs(denom) > 1e-9f) {
+                float delta = (s2 - s0) / denom;
+                if (std::abs(delta) < 1.0f) refined_tau += delta;
             }
         }
-    }
-
-    if (best_tau < min_tau || best_val > 0.42f) {
-        out_midi = 0.0f;
-        out_conf = std::clamp(1.0f - best_val, 0.0f, 1.0f);
-        return;
-    }
-
-    // Parabolic sub-sample refinement
-    float refined_tau = static_cast<float>(best_tau);
-    if (best_tau > min_tau && best_tau < max_tau) {
-        float s0 = cmndf[best_tau - 1];
-        float s1 = cmndf[best_tau];
-        float s2 = cmndf[best_tau + 1];
-        float denom = 2.0f * (2.0f * s1 - s2 - s0);
-        if (std::abs(denom) > 1e-9f) {
-            float delta = (s2 - s0) / denom;
-            if (std::abs(delta) < 1.0f) refined_tau += delta;
+        float gm_midi = hz_to_midi(sr / refined_tau);
+        bool merged = false;
+        for (int i = 0; i < n_raw; ++i) {
+            if (std::abs(raw[i].midi - gm_midi) < 0.35f) {
+                raw[i].prob += 0.01f;
+                merged = true;
+                break;
+            }
+        }
+        if (!merged && n_raw < 16) {
+            raw[n_raw++] = {gm_midi, 0.01f, global_min};
         }
     }
 
-    float hz = sr / refined_tau;
-    out_midi = hz_to_midi(hz);
-    out_conf = std::clamp(1.0f - best_val, 0.0f, 1.0f);
+    out_conf = std::clamp(1.0f - global_min, 0.0f, 1.0f);
+    if (n_raw == 0) return;
+
+    // Sort candidates descending by probability and retain top MAX_CANDS
+    for (int i = 0; i < n_raw; ++i) {
+        for (int j = i + 1; j < n_raw; ++j) {
+            if (raw[j].prob > raw[i].prob) std::swap(raw[i], raw[j]);
+        }
+    }
+    int keep = std::min(n_raw, PyinFrameCands::MAX_CANDS);
+    float sum_p = 0.0f;
+    for (int i = 0; i < keep; ++i) {
+        out_cands.midi[i] = raw[i].midi;
+        out_cands.prob[i] = raw[i].prob;
+        sum_p += raw[i].prob;
+    }
+    out_cands.count = keep;
+    if (sum_p > 0.99f) {
+        float sc = 0.99f / sum_p;
+        for (int i = 0; i < keep; ++i) out_cands.prob[i] *= sc;
+        sum_p = 0.99f;
+    }
+    out_cands.unvoiced_prob = std::clamp(1.0f - sum_p, 0.01f, 1.0f);
+}
+
+// pYIN Stage 2 (Mauch & Dixon, ICASSP 2014):
+// Log-domain Viterbi HMM decoding over sparse multi-candidate pitch lattice.
+void pyin_viterbi_decode(const std::vector<PyinFrameCands>& cands, std::vector<float>& out_midi) {
+    const int F = static_cast<int>(cands.size());
+    out_midi.assign(static_cast<size_t>(F), 0.0f);
+    if (F <= 0) return;
+
+    constexpr int S = PyinFrameCands::MAX_CANDS + 1; // 0..5 = voiced candidates, 6 = unvoiced
+    constexpr int UNV = PyinFrameCands::MAX_CANDS;
+    constexpr float NEG_INF = -1e20f;
+    const float LP_VV = std::log(0.985f);
+    const float LP_UU = std::log(0.980f);
+    const float LP_VU = std::log(0.015f);
+    const float LP_UV = std::log(0.020f);
+
+    std::vector<std::array<int, S>> backptr(static_cast<size_t>(F));
+    std::array<float, S> dp_prev{}, dp_curr{};
+    dp_prev.fill(NEG_INF);
+
+    // Frame 0 initialization
+    for (int k = 0; k < cands[0].count; ++k) {
+        dp_prev[k] = std::log(std::max(1e-6f, 0.5f * cands[0].prob[k]));
+    }
+    dp_prev[UNV] = std::log(std::max(1e-6f, 0.5f * cands[0].unvoiced_prob));
+
+    for (int f = 1; f < F; ++f) {
+        dp_curr.fill(NEG_INF);
+        backptr[f].fill(UNV);
+        const auto& pc = cands[f - 1];
+        const auto& cc = cands[f];
+
+        // Transitions into voiced candidates k = 0..cc.count-1
+        for (int k = 0; k < cc.count; ++k) {
+            float obs = std::log(std::max(1e-6f, 0.5f * cc.prob[k]));
+            float best = dp_prev[UNV] + LP_UV;
+            int best_p = UNV;
+            float mc = cc.midi[k];
+            for (int p = 0; p < pc.count; ++p) {
+                if (dp_prev[p] <= NEG_INF * 0.5f) continue;
+                float dm = std::abs(mc - pc.midi[p]);
+                // Smooth melodic continuity prior: glides pass freely, octave leaps incur heavy penalty
+                float pen = (dm <= 3.0f) ? (0.55f * dm) : (1.65f + 1.35f * (dm - 3.0f));
+                float sc = dp_prev[p] + LP_VV - pen;
+                if (sc > best) {
+                    best = sc;
+                    best_p = p;
+                }
+            }
+            dp_curr[k] = best + obs;
+            backptr[f][k] = best_p;
+        }
+
+        // Transitions into unvoiced state
+        {
+            float obs = std::log(std::max(1e-6f, 0.5f * cc.unvoiced_prob));
+            float best = dp_prev[UNV] + LP_UU;
+            int best_p = UNV;
+            for (int p = 0; p < pc.count; ++p) {
+                if (dp_prev[p] <= NEG_INF * 0.5f) continue;
+                float sc = dp_prev[p] + LP_VU;
+                if (sc > best) {
+                    best = sc;
+                    best_p = p;
+                }
+            }
+            dp_curr[UNV] = best + obs;
+            backptr[f][UNV] = best_p;
+        }
+
+        // Subtract max to prevent any floating-point drift over very long recordings
+        float mx = dp_curr[UNV];
+        for (int k = 0; k < cc.count; ++k) mx = std::max(mx, dp_curr[k]);
+        for (int s = 0; s < S; ++s) {
+            if (dp_curr[s] > NEG_INF * 0.5f) dp_curr[s] -= mx;
+        }
+        dp_prev = dp_curr;
+    }
+
+    // Backtrack globally optimal pitch track
+    int st = UNV;
+    float best_end = dp_prev[UNV];
+    for (int k = 0; k < cands[F - 1].count; ++k) {
+        if (dp_prev[k] > best_end) {
+            best_end = dp_prev[k];
+            st = k;
+        }
+    }
+    for (int f = F - 1; f >= 0; --f) {
+        out_midi[f] = (st < cands[f].count) ? cands[f].midi[st] : 0.0f;
+        if (f > 0) st = backptr[f][st];
+    }
 }
 
 // Compute phrase-segmented active regions so DTW runs cleanly per vocal phrase without dead-air drift
@@ -428,39 +584,114 @@ void apply_td_psola_region(
         return static_cast<float>(SAMPLE_RATE) / hz;
     };
 
-    // 1. Detect glottal pitch marks (local positive peak within each fundamental period)
+    // 1. Zero-Frequency Filtering (ZFF) Glottal Closure Instant (GCI) epoch detection
+    //    (Murty & Yegnanarayana, IEEE TASLP 2008) — locks pitch marks directly to vocal-fold
+    //    excitation instants so vowel/formant changes never cause phase jumps or metallic grain!
+    double sum_T = 0.0;
+    int cnt_T = 0;
+    for (int s = 0; s < region_len; s += HOP_SAMPLES) {
+        sum_T += static_cast<double>(get_src_period(s));
+        ++cnt_T;
+    }
+    const float mean_T = (cnt_T > 0) ? static_cast<float>(sum_T / static_cast<double>(cnt_T)) : 220.0f;
+
+    std::vector<double> zff(static_cast<size_t>(region_len), 0.0);
+    {
+        // Pre-differencing + cascaded leaky zero-frequency resonators (r = 0.992)
+        constexpr double r = 0.992;
+        double y1 = 0.0, y2 = 0.0;
+        for (int i = 0; i < region_len; ++i) {
+            double x = static_cast<double>(src[i]) - (i > 0 ? static_cast<double>(src[i - 1]) : 0.0);
+            y1 = r * y1 + x;
+            y2 = r * y2 + y1;
+            zff[static_cast<size_t>(i)] = y2;
+        }
+        // Two-pass O(N) prefix-sum local mean subtraction over window ~1.3 * T0
+        int half_w = std::clamp(static_cast<int>(std::round(mean_T * 0.65f)), 20, 450);
+        std::vector<double> pref(static_cast<size_t>(region_len) + 1, 0.0);
+        for (int pass = 0; pass < 2; ++pass) {
+            pref[0] = 0.0;
+            for (int i = 0; i < region_len; ++i) {
+                pref[static_cast<size_t>(i) + 1] = pref[static_cast<size_t>(i)] + zff[static_cast<size_t>(i)];
+            }
+            for (int i = 0; i < region_len; ++i) {
+                int lo = std::max(0, i - half_w);
+                int hi = std::min(region_len - 1, i + half_w);
+                double lmean = (pref[static_cast<size_t>(hi) + 1] - pref[static_cast<size_t>(lo)]) /
+                               static_cast<double>(hi - lo + 1);
+                zff[static_cast<size_t>(i)] -= lmean;
+            }
+        }
+    }
+
+    // Auto-detect vocal polarity (positive-going vs negative-going ZFF crossings)
+    std::vector<std::pair<int, float>> pos_gci, neg_gci;
+    pos_gci.reserve(static_cast<size_t>(region_len / 100) + 16);
+    neg_gci.reserve(static_cast<size_t>(region_len / 100) + 16);
+    double pos_exc = 0.0, neg_exc = 0.0;
+    for (int i = 1; i < region_len - 1; ++i) {
+        double a = zff[static_cast<size_t>(i - 1)];
+        double b = zff[static_cast<size_t>(i)];
+        float slope = static_cast<float>(std::abs(b - a));
+        float loc_e = src[i] * src[i] + src[i + 1] * src[i + 1];
+        if (a <= 0.0 && b > 0.0) {
+            pos_gci.emplace_back(i, slope);
+            pos_exc += static_cast<double>(loc_e) * static_cast<double>(slope);
+        } else if (a >= 0.0 && b < 0.0) {
+            neg_gci.emplace_back(i, slope);
+            neg_exc += static_cast<double>(loc_e) * static_cast<double>(slope);
+        }
+    }
+    const auto& gcis = (neg_exc > pos_exc * 1.08 && !neg_gci.empty()) ? neg_gci : pos_gci;
+
     std::vector<int> marks;
     marks.reserve(static_cast<size_t>(region_len / 120) + 16);
     int cur = 0;
     {
         float p0 = get_src_period(0);
         int search_end = std::min(region_len - 1, static_cast<int>(p0));
-        int best_i = 0;
-        float best_v = -1e9f;
-        for (int i = 0; i <= search_end; ++i) {
-            if (src[i] > best_v) {
-                best_v = src[i];
-                best_i = i;
+        int best_i = -1;
+        float best_s = -1.0f;
+        for (const auto& g : gcis) {
+            if (g.first > search_end) break;
+            if (g.second > best_s) { best_s = g.second; best_i = g.first; }
+        }
+        if (best_i < 0) {
+            best_i = 0;
+            float best_v = -1e9f;
+            for (int i = 0; i <= search_end; ++i) {
+                if (src[i] > best_v) { best_v = src[i]; best_i = i; }
             }
         }
         cur = best_i;
         marks.push_back(cur);
     }
 
+    size_t gci_cursor = 0;
     while (cur < region_len - 32) {
         float T = get_src_period(cur);
         int lo = cur + std::max(24, static_cast<int>(T * 0.72f));
         int hi = cur + std::min(region_len - 1 - cur, static_cast<int>(T * 1.28f));
         if (lo >= region_len - 1 || lo >= hi) break;
-        int best_i = lo;
-        float best_v = -1e9f;
-        for (int i = lo; i <= hi; ++i) {
-            // Slight bias toward predicted period center for rock-solid epoch continuity
-            float dist = std::abs(static_cast<float>(i - cur) - T) / std::max(T, 1.0f);
-            float score = src[i] * (1.0f - 0.18f * dist);
-            if (score > best_v) {
-                best_v = score;
-                best_i = i;
+
+        while (gci_cursor < gcis.size() && gcis[gci_cursor].first < lo) ++gci_cursor;
+        int best_i = -1;
+        float best_score = -1e9f;
+        for (size_t k = gci_cursor; k < gcis.size() && gcis[k].first <= hi; ++k) {
+            float dist = std::abs(static_cast<float>(gcis[k].first - cur) - T) / std::max(T, 1.0f);
+            float sc = gcis[k].second * (1.0f - 0.55f * dist);
+            if (sc > best_score) {
+                best_score = sc;
+                best_i = gcis[k].first;
+            }
+        }
+        if (best_i < 0) {
+            best_i = lo;
+            float best_v = -1e9f;
+            for (int i = lo; i <= hi; ++i) {
+                float dist = std::abs(static_cast<float>(i - cur) - T) / std::max(T, 1.0f);
+                float score = src[i] * (1.0f - 0.18f * dist);
+                if (score > best_v) { best_v = score; best_i = i; }
             }
         }
         cur = best_i;
@@ -472,16 +703,15 @@ void apply_td_psola_region(
         return;
     }
 
-    // 2. Overlap-add synthesis at target pitch marks!
-    // Formant shift factor: resampling each Hanning grain by `formant_ratio` shifts formants
-    // independently while spacing grains at `T_dst` keeps pitch locked!
+    // 2. Fractional-sample Overlap-Add synthesis at target pitch marks!
+    //    Using exact continuous `syn_pos` (instead of integer rounding) eliminates period quantization
+    //    jitter on high notes (>450 Hz) and +Octave harmonies while keeping formants crystal-clear.
     const float formant_ratio = std::pow(2.0f, std::clamp(formant_shift_st, -12.0f, 12.0f) / 12.0f);
     std::vector<float> norm(static_cast<size_t>(region_len), 0.0f);
 
     float syn_pos = static_cast<float>(marks[0]);
     size_t m_idx = 0;
     while (syn_pos < static_cast<float>(region_len - 1)) {
-        // Find nearest analysis mark to `syn_pos`
         while (m_idx + 1 < marks.size() &&
                std::abs(static_cast<float>(marks[m_idx + 1]) - syn_pos) <
                std::abs(static_cast<float>(marks[m_idx]) - syn_pos)) {
@@ -491,17 +721,16 @@ void apply_td_psola_region(
         float T_src = get_src_period(ana_center);
         float T_dst = get_dst_period(static_cast<int>(syn_pos));
 
-        // Window half-width guarantees smooth overlap even for -12st (-Octave) harmonies!
         int half_w = std::max(28, static_cast<int>(std::round(T_src)));
-        int out_half_w = std::max(28, static_cast<int>(std::round(std::max(static_cast<float>(half_w) / formant_ratio, T_dst * 0.90f))));
-        int syn_i = static_cast<int>(std::round(syn_pos));
+        float out_half_f = std::max(28.0f, std::max(static_cast<float>(half_w) / formant_ratio, T_dst * 0.90f));
+        int oi_lo = std::max(0, static_cast<int>(std::ceil(syn_pos - out_half_f)));
+        int oi_hi = std::min(region_len - 1, static_cast<int>(std::floor(syn_pos + out_half_f)));
 
-        for (int k = -out_half_w; k <= out_half_w; ++k) {
-            int oi = syn_i + k;
-            if (oi < 0 || oi >= region_len) continue;
-            float u = static_cast<float>(k) / static_cast<float>(out_half_w); // -1..+1
+        for (int oi = oi_lo; oi <= oi_hi; ++oi) {
+            float dx = static_cast<float>(oi) - syn_pos;
+            float u = dx / out_half_f; // -1..+1
             float w = 0.5f * (1.0f + std::cos(PI_F * u));
-            float src_f = static_cast<float>(ana_center) + static_cast<float>(k) * formant_ratio;
+            float src_f = static_cast<float>(ana_center) + dx * formant_ratio;
             float sample = cubic_sample(src, region_len, src_f);
             dst_out[oi] += sample * w;
             norm[oi] += w;
@@ -800,14 +1029,69 @@ static void apply_poly_chord_note_edits(std::vector<float>& audio, const ChordBl
 
     const size_t n_notes = cb.notes.size();
     std::vector<std::array<double, MAX_H>> syn_phase(n_notes);
+    std::vector<std::array<double, MAX_H>> prev_omega(n_notes);
     std::vector<std::array<bool, MAX_H>> phase_init(n_notes);
     for (size_t ni = 0; ni < n_notes; ++ni) {
         syn_phase[ni].fill(0.0);
+        prev_omega[ni].fill(0.0);
         phase_init[ni].fill(false);
     }
 
-    std::vector<float> orig_re(NUM_BINS), orig_im(NUM_BINS), out_re(NUM_BINS), out_im(NUM_BINS);
+    // Pass 1: Collect complex STFT spectrogram across the chord for median-filter HPSS
+    // (Driedger, Mueller & Disch, DAFx 2014) so percussive guitar pick attacks pass through untouched!
+    std::vector<int> frame_pos;
+    for (int pos = 0; pos + N <= work_len; pos += HOP) frame_pos.push_back(pos);
+    const int n_fr = static_cast<int>(frame_pos.size());
+    std::vector<std::vector<float>> spec_re(static_cast<size_t>(n_fr), std::vector<float>(NUM_BINS));
+    std::vector<std::vector<float>> spec_im(static_cast<size_t>(n_fr), std::vector<float>(NUM_BINS));
+    std::vector<std::vector<float>> spec_mag(static_cast<size_t>(n_fr), std::vector<float>(NUM_BINS));
 
+    for (int fi = 0; fi < n_fr; ++fi) {
+        int pos = frame_pos[fi];
+        for (int i = 0; i < N; ++i) fft_in[i] = work_in[pos + i] * win[i];
+        fftwf_execute(plan_fwd);
+        for (int k = 0; k < NUM_BINS; ++k) {
+            float re = fft_spec[k][0];
+            float im = fft_spec[k][1];
+            spec_re[fi][k] = re;
+            spec_im[fi][k] = im;
+            spec_mag[fi][k] = std::sqrt(re * re + im * im);
+        }
+    }
+
+    auto median_small = [](float* buf, int cnt) -> float {
+        for (int a = 1; a < cnt; ++a) {
+            float v = buf[a];
+            int b = a - 1;
+            while (b >= 0 && buf[b] > v) { buf[b + 1] = buf[b]; --b; }
+            buf[b + 1] = v;
+        }
+        return buf[cnt / 2];
+    };
+
+    auto hpss_harmonic_mask = [&](int fi, int k) -> float {
+        if (n_fr < 5) return 1.0f;
+        float tbuf[7];
+        int tc = 0;
+        for (int dt = -3; dt <= 3; ++dt) {
+            int tf = std::clamp(fi + dt, 0, n_fr - 1);
+            tbuf[tc++] = spec_mag[tf][k];
+        }
+        float fbuf[9];
+        int fc = 0;
+        for (int dk = -4; dk <= 4; ++dk) {
+            int kk = std::clamp(k + dk, 1, NUM_BINS - 2);
+            fbuf[fc++] = spec_mag[fi][kk];
+        }
+        float H = median_small(tbuf, tc);
+        float P = median_small(fbuf, fc);
+        float h2 = H * H;
+        float p2 = P * P;
+        // Soft Wiener harmonic mask (attenuates peeling during broadband pick attacks while staying ~0.99 on sustains)
+        return (h2 + p2 > 1e-12f) ? (h2 / (h2 + p2)) : 1.0f;
+    };
+
+    std::vector<float> out_re(NUM_BINS), out_im(NUM_BINS);
     struct PartialOsc {
         double omega; // rad/sample
         double phi0;  // rad at sample 0 of frame
@@ -815,16 +1099,14 @@ static void apply_poly_chord_note_edits(std::vector<float>& audio, const ChordBl
     };
     std::vector<PartialOsc> oscs;
 
-    for (int pos = 0; pos + N <= work_len; pos += HOP) {
-        for (int i = 0; i < N; ++i) fft_in[i] = work_in[pos + i] * win[i];
-        fftwf_execute(plan_fwd);
-
-        for (int k = 0; k < NUM_BINS; ++k) {
-            orig_re[k] = fft_spec[k][0];
-            orig_im[k] = fft_spec[k][1];
-            out_re[k] = orig_re[k];
-            out_im[k] = orig_im[k];
-        }
+    // Pass 2: HPSS-protected partial peeling + McAulay-Quatieri / Serra-Smith adaptive sinusoidal tracking
+    for (int fi = 0; fi < n_fr; ++fi) {
+        int pos = frame_pos[fi];
+        const auto& orig_re = spec_re[fi];
+        const auto& orig_im = spec_im[fi];
+        const auto& orig_mag = spec_mag[fi];
+        out_re = orig_re;
+        out_im = orig_im;
 
         oscs.clear();
         for (size_t ni = 0; ni < n_notes; ++ni) {
@@ -833,21 +1115,36 @@ static void apply_poly_chord_note_edits(std::vector<float>& audio, const ChordBl
             if (!edited) continue;
 
             float f_orig = midi_to_hz(note.orig_midi);
-            float f_new = midi_to_hz(note.orig_midi + note.pitch_offset_st);
+            float shift_ratio = std::pow(2.0f, note.pitch_offset_st / 12.0f);
             float gain_lin = note.muted ? 0.0f : db_to_lin(note.gain_db);
 
             for (int h = 1; h <= MAX_H; ++h) {
-                float fh = f_orig * static_cast<float>(h);
-                if (fh >= 10500.0f) break;
-                int k_nom = static_cast<int>(std::round(fh / bin_hz));
+                float fh_nom = f_orig * static_cast<float>(h);
+                if (fh_nom >= 10500.0f) break;
+                int k_nom = static_cast<int>(std::round(fh_nom / bin_hz));
                 if (k_nom < 2 || k_nom >= NUM_BINS - 3) continue;
 
+                // Track exact local spectral peak within +/- 2 bins (captures vibrato, bends & string inharmonicity!)
+                int search_r = (h >= 4) ? 2 : 1;
                 int k_pk = k_nom;
-                float pk_m2 = orig_re[k_nom] * orig_re[k_nom] + orig_im[k_nom] * orig_im[k_nom];
-                for (int dk = -1; dk <= 1; ++dk) {
+                float pk_m = orig_mag[k_nom];
+                for (int dk = -search_r; dk <= search_r; ++dk) {
                     int kk = k_nom + dk;
-                    float m2 = orig_re[kk] * orig_re[kk] + orig_im[kk] * orig_im[kk];
-                    if (m2 > pk_m2) { pk_m2 = m2; k_pk = kk; }
+                    if (kk < 2 || kk >= NUM_BINS - 2) continue;
+                    if (orig_mag[kk] > pk_m) { pk_m = orig_mag[kk]; k_pk = kk; }
+                }
+
+                // Log-parabolic instantaneous frequency refinement (Serra & Smith SMS)
+                float f_inst = fh_nom;
+                if (k_pk >= 2 && k_pk < NUM_BINS - 2 && pk_m > 1e-6f) {
+                    float l0 = std::log(std::max(1e-9f, orig_mag[k_pk - 1]));
+                    float l1 = std::log(std::max(1e-9f, pk_m));
+                    float l2 = std::log(std::max(1e-9f, orig_mag[k_pk + 1]));
+                    float den = (l0 - 2.0f * l1 + l2);
+                    float delta = (std::abs(den) > 1e-6f) ? std::clamp(0.5f * (l0 - l2) / den, -0.5f, 0.5f) : 0.0f;
+                    float cand_hz = (static_cast<float>(k_pk) + delta) * bin_hz;
+                    // Clamp within +/- 45 cents of nominal harmonic so vibrato/inharmonicity track cleanly without jumping strings
+                    f_inst = std::clamp(cand_hz, fh_nom * 0.974f, fh_nom * 1.026f);
                 }
 
                 // Protect shared harmonics belonging to any unedited note in the same chord
@@ -858,15 +1155,16 @@ static void apply_poly_chord_note_edits(std::vector<float>& audio, const ChordBl
                     bool o_edited = (std::abs(onote.pitch_offset_st) > 0.005f || std::abs(onote.gain_db) > 0.05f || onote.muted);
                     if (o_edited) continue;
                     float fo = midi_to_hz(onote.orig_midi);
-                    float nearest_h = std::round(fh / std::max(20.0f, fo));
+                    float nearest_h = std::round(fh_nom / std::max(20.0f, fo));
                     if (nearest_h >= 1.0f && nearest_h <= 14.0f) {
-                        float dist_bins = std::abs(fh - nearest_h * fo) / bin_hz;
+                        float dist_bins = std::abs(fh_nom - nearest_h * fo) / bin_hz;
                         if (dist_bins < 1.35f) {
                             other_share += onote.energy * (1.0f - dist_bins / 1.35f);
                         }
                     }
                 }
-                float mask_scale = note.energy / std::max(1e-4f, note.energy + other_share);
+                float h_mask = hpss_harmonic_mask(fi, k_pk);
+                float mask_scale = (note.energy / std::max(1e-4f, note.energy + other_share)) * h_mask;
 
                 float energy_sum = 0.0f;
                 for (int dk = -2; dk <= 2; ++dk) {
@@ -894,7 +1192,7 @@ static void apply_poly_chord_note_edits(std::vector<float>& audio, const ChordBl
                 }
 
                 if (note.muted) continue;
-                float fh_new = f_new * static_cast<float>(h);
+                float fh_new = f_inst * shift_ratio;
                 if (fh_new >= 12000.0f) continue;
 
                 // Parseval-exact time-domain cosine amplitude `A`!
@@ -904,9 +1202,14 @@ static void apply_poly_chord_note_edits(std::vector<float>& audio, const ChordBl
                 double omega = 2.0 * static_cast<double>(PI_F) * static_cast<double>(fh_new) / static_cast<double>(SAMPLE_RATE);
                 if (!phase_init[ni][h - 1]) {
                     syn_phase[ni][h - 1] = std::atan2(static_cast<double>(orig_im[k_pk]), static_cast<double>(orig_re[k_pk]));
+                    prev_omega[ni][h - 1] = omega;
                     phase_init[ni][h - 1] = true;
                 } else {
-                    syn_phase[ni][h - 1] = std::fmod(syn_phase[ni][h - 1] + omega * HOP, 2.0 * static_cast<double>(PI_F));
+                    // McAulay-Quatieri trapezoidal instantaneous phase integration preserves smooth bends/vibrato!
+                    syn_phase[ni][h - 1] = std::fmod(
+                        syn_phase[ni][h - 1] + 0.5 * (prev_omega[ni][h - 1] + omega) * static_cast<double>(HOP),
+                        2.0 * static_cast<double>(PI_F));
+                    prev_omega[ni][h - 1] = omega;
                 }
                 oscs.push_back({omega, syn_phase[ni][h - 1], amp});
             }
@@ -965,7 +1268,8 @@ void analyze_take(Take& take, int32_t root_pc, int32_t scale_kind) {
 
     const int n_frames = 1 + (n_samps - FFT_SIZE) / HOP_SAMPLES;
     take.num_frames = n_frames;
-    take.features.assign(static_cast<size_t>(n_frames) * 6, 0.0f);
+    constexpr size_t FEAT_DIM = 8;
+    take.features.assign(static_cast<size_t>(n_frames) * FEAT_DIM, 0.0f);
     take.chroma.assign(static_cast<size_t>(n_frames) * 12, 0.0f);
     take.rms_db.assign(static_cast<size_t>(n_frames), -90.0f);
     take.hf_ratio.assign(static_cast<size_t>(n_frames), 0.0f);
@@ -975,14 +1279,23 @@ void analyze_take(Take& take, int32_t root_pc, int32_t scale_kind) {
     take.smooth_midi.assign(static_cast<size_t>(n_frames), 0.0f);
     take.zones.assign(static_cast<size_t>(n_frames), ZONE_SILENCE);
 
-    // Precompute FFT bin -> pitch class mapping for 12-bin harmonic chroma (75 Hz .. 2600 Hz)
+    // Precompute FFT bin -> pitch class mapping (75..2600 Hz) and 16-band auditory Mel filterbank (180..8500 Hz)
     const float bin_hz = static_cast<float>(SAMPLE_RATE) / static_cast<float>(FFT_SIZE);
     std::vector<int> bin_pc(FFT_SIZE / 2 + 1, -1);
+    constexpr int NUM_MEL = 16;
+    std::vector<int> bin_mel(FFT_SIZE / 2 + 1, -1);
+    auto hz_to_mel = [](float hz) { return 2595.0f * std::log10(1.0f + hz / 700.0f); };
+    const float mel_lo = hz_to_mel(180.0f);
+    const float mel_hi = hz_to_mel(8500.0f);
     for (int k = 2; k <= FFT_SIZE / 2; ++k) {
         float hz = k * bin_hz;
         if (hz >= 75.0f && hz <= 2600.0f) {
             int midi = static_cast<int>(std::round(69.0f + 12.0f * std::log2(hz / 440.0f)));
             bin_pc[k] = ((midi % 12) + 12) % 12;
+        }
+        if (hz >= 180.0f && hz <= 8500.0f) {
+            int mb = static_cast<int>(std::floor(((hz_to_mel(hz) - mel_lo) / (mel_hi - mel_lo)) * NUM_MEL));
+            bin_mel[k] = std::clamp(mb, 0, NUM_MEL - 1);
         }
     }
 
@@ -1009,6 +1322,9 @@ void analyze_take(Take& take, int32_t root_pc, int32_t scale_kind) {
 
     const bool is_bass = (take.track_mode == TrackMode::BassMono);
     std::vector<float> eb(n_frames), em(n_frames), eh(n_frames), rms_lin(n_frames);
+    std::vector<float> spec_flux(n_frames, 0.0f), formant_tilt(n_frames, 0.0f);
+    std::array<float, NUM_MEL> prev_log_mel{};
+    std::vector<PyinFrameCands> pyin_cands(static_cast<size_t>(n_frames));
 
     for (int f = 0; f < n_frames; ++f) {
         const float* seg = take.raw_audio.data() + static_cast<size_t>(f) * HOP_SAMPLES;
@@ -1030,6 +1346,7 @@ void analyze_take(Take& take, int32_t root_pc, int32_t scale_kind) {
         fftwf_execute(plan);
 
         float sum_bb = 1e-12f, sum_mid = 1e-12f, sum_hi = 1e-12f, sum_hf35 = 1e-12f, sum_all = 1e-12f;
+        std::array<float, NUM_MEL> mel_e{};
         float* ch12 = take.chroma.data() + static_cast<size_t>(f) * 12;
         for (int k = 1; k <= FFT_SIZE / 2; ++k) {
             float re = fft_out[k][0], im = fft_out[k][1];
@@ -1042,24 +1359,44 @@ void analyze_take(Take& take, int32_t root_pc, int32_t scale_kind) {
             if (bin_pc[k] >= 0) {
                 ch12[bin_pc[k]] += std::sqrt(p);
             }
+            if (bin_mel[k] >= 0) {
+                mel_e[bin_mel[k]] += p;
+            }
         }
         eb[f] = std::log1p((sum_bb / std::max(1, b_7500 - b_220)) * 2.0f);
         em[f] = std::log1p((sum_mid / std::max(1, b_4200 - b_700)) * 2.0f);
         eh[f] = std::log1p((sum_hi / std::max(1, b_9500 - b_4200)) * 2.0f);
         take.hf_ratio[f] = std::clamp(sum_hf35 / (sum_all + 1e-12f), 0.0f, 1.0f);
 
-        // Run YIN pitch tracker (extended 38..480 Hz 2048-sample window for Bass; 75..920 Hz for Vocals/Lead)
+        // 16-band auditory log-Mel spectral flux (Ewert-Mueller high-resolution onset/phoneme boundary)
+        // + vocal-tract formant tilt (F2/F3 vs F1 ratio, pitch-invariant across chest/falsetto!)
+        float flux = 0.0f;
+        float e_f1 = 1e-9f, e_f23 = 1e-9f;
+        for (int b = 0; b < NUM_MEL; ++b) {
+            float lm = std::log1p(mel_e[b] * 6.0f);
+            if (f > 0 && lm > prev_log_mel[b]) flux += (lm - prev_log_mel[b]);
+            prev_log_mel[b] = lm;
+            if (b < 6) e_f1 += mel_e[b];
+            else if (b < 13) e_f23 += mel_e[b];
+        }
+        spec_flux[f] = flux;
+        float active_w = std::clamp((rms - 0.003f) / 0.02f, 0.0f, 1.0f);
+        formant_tilt[f] = active_w * std::clamp(std::log((e_f23 + 1e-6f) / (e_f1 + 1e-6f)), -4.0f, 4.0f);
+
+        // pYIN Stage 1: multi-threshold Beta(2,18) candidate extraction (38..480 Hz Bass; 75..920 Hz Vocal)
         if (rms > 0.002f) {
-            float m = 0.0f, conf = 0.0f;
+            float conf = 0.0f;
             if (is_bass && (static_cast<size_t>(f) * HOP_SAMPLES + 2560 <= take.raw_audio.size())) {
-                detect_pitch_yin(seg, 2560, static_cast<float>(SAMPLE_RATE), 38.0f, 480.0f, m, conf);
+                extract_pyin_candidates(seg, 2560, static_cast<float>(SAMPLE_RATE), 38.0f, 480.0f, pyin_cands[f], conf);
             } else {
-                detect_pitch_yin(seg, FFT_SIZE, static_cast<float>(SAMPLE_RATE), 75.0f, 920.0f, m, conf);
+                extract_pyin_candidates(seg, FFT_SIZE, static_cast<float>(SAMPLE_RATE), 75.0f, 920.0f, pyin_cands[f], conf);
             }
-            take.raw_midi[f] = m;
             take.voiced_conf[f] = conf;
         }
     }
+
+    // pYIN Stage 2: global Viterbi HMM decoding (eliminates single-frame octave flips & breathy dropouts!)
+    pyin_viterbi_decode(pyin_cands, take.raw_midi);
 
     {
         std::lock_guard<std::mutex> lk(g_fftw_plan_mutex);
@@ -1073,9 +1410,8 @@ void analyze_take(Take& take, int32_t root_pc, int32_t scale_kind) {
     std::sort(sorted_rms.begin(), sorted_rms.end());
     take.noise_floor_rms = std::clamp(sorted_rms[sorted_rms.size() / 8], 1e-5f, 0.003f);
 
-    // Build 6-channel pitch-invariant feature matrix:
-    //   [linear_rms, mid_log, hi_log, linear_onset, hi_onset, linear_release]
-    // Linear RMS + onset/release stay 100% pitch/falsetto-invariant and immune to room noise!
+    // Build 8-channel pitch-invariant vocal/instrument alignment feature matrix:
+    //   [linear_rms, mid_log, hi_log, linear_onset, hi_onset, linear_release, mel_spectral_flux, formant_tilt]
     std::vector<float> onset(n_frames, 0.0f), onset_hi(n_frames, 0.0f), rel(n_frames, 0.0f);
     for (int f = 1; f < n_frames; ++f) {
         onset[f] = std::max(0.0f, rms_lin[f] - rms_lin[f - 1]);
@@ -1092,10 +1428,12 @@ void analyze_take(Take& take, int32_t root_pc, int32_t scale_kind) {
     smooth3(onset);
     smooth3(onset_hi);
     smooth3(rel);
+    smooth3(spec_flux);
+    smooth3(formant_tilt);
 
-    const float col_w[6] = {1.85f, 0.45f, 0.55f, 2.35f, 1.35f, 1.65f};
-    const std::vector<float>* cols[6] = {&rms_lin, &em, &eh, &onset, &onset_hi, &rel};
-    for (int c = 0; c < 6; ++c) {
+    const float col_w[FEAT_DIM] = {1.85f, 0.45f, 0.55f, 2.35f, 1.35f, 1.65f, 1.40f, 0.85f};
+    const std::vector<float>* cols[FEAT_DIM] = {&rms_lin, &em, &eh, &onset, &onset_hi, &rel, &spec_flux, &formant_tilt};
+    for (size_t c = 0; c < FEAT_DIM; ++c) {
         const auto& col = *cols[c];
         double mean = std::accumulate(col.begin(), col.end(), 0.0) / static_cast<double>(n_frames);
         double var = 0.0;
@@ -1106,7 +1444,7 @@ void analyze_take(Take& take, int32_t root_pc, int32_t scale_kind) {
         double sd = std::sqrt(var / static_cast<double>(n_frames));
         float inv_sd = (sd > 1e-6) ? static_cast<float>(1.0 / sd) : 0.0f;
         for (int f = 0; f < n_frames; ++f) {
-            take.features[static_cast<size_t>(f) * 6 + c] =
+            take.features[static_cast<size_t>(f) * FEAT_DIM + c] =
                 static_cast<float>(col[f] - mean) * inv_sd * col_w[c];
         }
     }
@@ -1123,7 +1461,7 @@ void analyze_take(Take& take, int32_t root_pc, int32_t scale_kind) {
     } else {
         std::vector<float> norm_onset(static_cast<size_t>(n_frames), 0.0f);
         for (int f = 0; f < n_frames; ++f) {
-            norm_onset[f] = take.features[static_cast<size_t>(f) * 6 + 3];
+            norm_onset[f] = take.features[static_cast<size_t>(f) * FEAT_DIM + 3];
         }
         nova_align_classify_instrument_zones(
             take.rms_db.data(), take.rms_db.size(),
@@ -1276,23 +1614,24 @@ void align_take_to_guide(Take& take, const Take& guide, int64_t range_start, int
         phrases.push_back({scope_f0, scope_f1});
     }
 
-    const float feat_w[6] = {1.85f, 0.45f, 0.55f, 2.35f, 1.35f, 1.65f};
+    constexpr size_t FEAT_DIM = 8;
+    const float feat_w[FEAT_DIM] = {1.85f, 0.45f, 0.55f, 2.35f, 1.35f, 1.65f, 1.40f, 0.85f};
     auto normalize_phrase_feats = [&](std::vector<float>& fbuf, int n_fr) {
         if (n_fr < 4) return;
-        for (int c = 0; c < 6; ++c) {
+        for (size_t c = 0; c < FEAT_DIM; ++c) {
             double mean = 0.0;
-            for (int f = 0; f < n_fr; ++f) mean += fbuf[static_cast<size_t>(f) * 6 + c];
+            for (int f = 0; f < n_fr; ++f) mean += fbuf[static_cast<size_t>(f) * FEAT_DIM + c];
             mean /= static_cast<double>(n_fr);
             double var = 0.0;
             for (int f = 0; f < n_fr; ++f) {
-                double d = fbuf[static_cast<size_t>(f) * 6 + c] - mean;
+                double d = fbuf[static_cast<size_t>(f) * FEAT_DIM + c] - mean;
                 var += d * d;
             }
             double sd = std::sqrt(var / static_cast<double>(n_fr));
             float inv_sd = (sd > 1e-5) ? static_cast<float>(1.0 / sd) : 0.0f;
             for (int f = 0; f < n_fr; ++f) {
-                fbuf[static_cast<size_t>(f) * 6 + c] =
-                    static_cast<float>(fbuf[static_cast<size_t>(f) * 6 + c] - mean) * inv_sd * feat_w[c];
+                fbuf[static_cast<size_t>(f) * FEAT_DIM + c] =
+                    static_cast<float>(fbuf[static_cast<size_t>(f) * FEAT_DIM + c] - mean) * inv_sd * feat_w[c];
             }
         }
     };
@@ -1310,10 +1649,10 @@ void align_take_to_guide(Take& take, const Take& guide, int64_t range_start, int
         int wlen = w1 - w0;
         if (wlen < 8) continue;
 
-        std::vector<float> ref_f(guide.features.begin() + static_cast<ptrdiff_t>(w0) * 6,
-                                 guide.features.begin() + static_cast<ptrdiff_t>(w1) * 6);
-        std::vector<float> src_f(take.features.begin() + static_cast<ptrdiff_t>(w0) * 6,
-                                 take.features.begin() + static_cast<ptrdiff_t>(w1) * 6);
+        std::vector<float> ref_f(guide.features.begin() + static_cast<ptrdiff_t>(w0) * FEAT_DIM,
+                                 guide.features.begin() + static_cast<ptrdiff_t>(w1) * FEAT_DIM);
+        std::vector<float> src_f(take.features.begin() + static_cast<ptrdiff_t>(w0) * FEAT_DIM,
+                                 take.features.begin() + static_cast<ptrdiff_t>(w1) * FEAT_DIM);
         std::vector<uint8_t> ref_z(guide.zones.begin() + w0, guide.zones.begin() + w1);
         std::vector<uint8_t> src_z(take.zones.begin() + w0, take.zones.begin() + w1);
 
@@ -1369,19 +1708,25 @@ void align_take_to_guide(Take& take, const Take& guide, int64_t range_start, int
         }
     }
 
-    // Post-DTW 2-Pass Median-Filtered Coarse-to-Fine Linear-Envelope Anchor Refinement!
-    // Combines Blood DTW's global monotone + 1:1 consonant path with razor-sharp linear RMS + onset
-    // Pearson correlation locks across Verse, Build, Drop, Chest Lead, and octave-higher Falsettos!
+    // Post-DTW 2-Pass Median-Filtered Coarse-to-Fine Multi-Cue Anchor Refinement!
+    // Combines Blood DTW's global monotone + 1:1 consonant path with razor-sharp linear RMS, onset,
+    // 16-band Log-Mel Spectral Flux, and Vocal-Tract Formant Tilt Pearson locks (handles constant-RMS legato too!).
     if (take.vowel_tightness > 0.20f || take.consonant_tightness > 0.20f) {
         std::vector<float> e_ref(static_cast<size_t>(M), 0.0f), d_ref(static_cast<size_t>(M), 0.0f);
+        std::vector<float> f_ref(static_cast<size_t>(M), 0.0f), t_ref(static_cast<size_t>(M), 0.0f);
         std::vector<float> e_src(static_cast<size_t>(N), 0.0f), d_src(static_cast<size_t>(N), 0.0f);
+        std::vector<float> f_src(static_cast<size_t>(N), 0.0f), t_src(static_cast<size_t>(N), 0.0f);
         for (int f = 0; f < M; ++f) {
             e_ref[static_cast<size_t>(f)] = db_to_lin(guide.rms_db[static_cast<size_t>(f)]);
             if (f > 0) d_ref[static_cast<size_t>(f)] = std::max(0.0f, e_ref[static_cast<size_t>(f)] - e_ref[static_cast<size_t>(f - 1)]);
+            f_ref[static_cast<size_t>(f)] = guide.features[static_cast<size_t>(f) * FEAT_DIM + 6];
+            t_ref[static_cast<size_t>(f)] = guide.features[static_cast<size_t>(f) * FEAT_DIM + 7];
         }
         for (int f = 0; f < N; ++f) {
             e_src[static_cast<size_t>(f)] = db_to_lin(take.rms_db[static_cast<size_t>(f)]);
             if (f > 0) d_src[static_cast<size_t>(f)] = std::max(0.0f, e_src[static_cast<size_t>(f)] - e_src[static_cast<size_t>(f - 1)]);
+            f_src[static_cast<size_t>(f)] = take.features[static_cast<size_t>(f) * FEAT_DIM + 6];
+            t_src[static_cast<size_t>(f)] = take.features[static_cast<size_t>(f) * FEAT_DIM + 7];
         }
 
         auto run_anchor_pass = [&](int hw, int step, int sr, float min_c) {
@@ -1394,20 +1739,34 @@ void align_take_to_guide(Take& take, const Take& guide, int64_t range_start, int
                 int w1 = c + hw;
                 int wlen = w1 - w0;
                 float pk = 0.0f;
-                double mr = 0.0;
+                double mr = 0.0, mf_r = 0.0, mt_r = 0.0;
                 for (int k = 0; k < wlen; ++k) {
-                    float v = e_ref[static_cast<size_t>(w0 + k)];
+                    size_t idx = static_cast<size_t>(w0 + k);
+                    float v = e_ref[idx];
                     if (v > pk) pk = v;
                     mr += v;
+                    mf_r += f_ref[idx];
+                    mt_r += t_ref[idx];
                 }
                 if (pk < 0.016f) continue;
                 mr /= static_cast<double>(wlen);
-                double var_r = 0.0;
+                mf_r /= static_cast<double>(wlen);
+                mt_r /= static_cast<double>(wlen);
+                double var_r = 0.0, var_fr = 0.0, var_tr = 0.0;
                 for (int k = 0; k < wlen; ++k) {
-                    double dv = e_ref[static_cast<size_t>(w0 + k)] - mr;
+                    size_t idx = static_cast<size_t>(w0 + k);
+                    double dv = e_ref[idx] - mr;
+                    double df = f_ref[idx] - mf_r;
+                    double dt = t_ref[idx] - mt_r;
                     var_r += dv * dv;
+                    var_fr += df * df;
+                    var_tr += dt * dt;
                 }
-                if (std::sqrt(var_r / wlen) < 0.007) continue;
+                double rms_sd = std::sqrt(var_r / wlen);
+                double tilt_sd = std::sqrt(var_tr / wlen);
+                bool has_rms = (rms_sd >= 0.007);
+                bool has_spec = (tilt_sd >= 0.30 && var_fr > 1e-4);
+                if (!has_rms && !has_spec) continue;
 
                 int j0 = static_cast<int>(std::round(take.dtw_map_src[static_cast<size_t>(c)]));
                 int best_l = 0;
@@ -1416,25 +1775,48 @@ void align_take_to_guide(Take& take, const Take& guide, int64_t range_start, int
                 for (int l = -sr; l <= sr; ++l) {
                     int s0 = j0 - hw + l;
                     if (s0 < 0 || s0 + wlen > N) continue;
-                    double ms = 0.0;
-                    for (int k = 0; k < wlen; ++k) ms += e_src[static_cast<size_t>(s0 + k)];
+                    double ms = 0.0, mf_s = 0.0, mt_s = 0.0;
+                    for (int k = 0; k < wlen; ++k) {
+                        size_t sidx = static_cast<size_t>(s0 + k);
+                        ms += e_src[sidx];
+                        mf_s += f_src[sidx];
+                        mt_s += t_src[sidx];
+                    }
                     ms /= static_cast<double>(wlen);
+                    mf_s /= static_cast<double>(wlen);
+                    mt_s /= static_cast<double>(wlen);
                     double dot_e = 0.0, ns = 1e-12;
                     double dot_d = 0.0, ndr = 1e-12, nds = 1e-12;
+                    double dot_f = 0.0, nfs = 1e-12;
+                    double dot_t = 0.0, nts = 1e-12;
                     for (int k = 0; k < wlen; ++k) {
-                        double er = e_ref[static_cast<size_t>(w0 + k)] - mr;
-                        double es = e_src[static_cast<size_t>(s0 + k)] - ms;
+                        size_t ridx = static_cast<size_t>(w0 + k);
+                        size_t sidx = static_cast<size_t>(s0 + k);
+                        double er = e_ref[ridx] - mr;
+                        double es = e_src[sidx] - ms;
                         dot_e += er * es;
                         ns += es * es;
-                        double dr = d_ref[static_cast<size_t>(w0 + k)];
-                        double ds = d_src[static_cast<size_t>(s0 + k)];
+                        double dr = d_ref[ridx];
+                        double ds = d_src[sidx];
                         dot_d += dr * ds;
                         ndr += dr * dr;
                         nds += ds * ds;
+                        double fr = f_ref[ridx] - mf_r;
+                        double fs = f_src[sidx] - mf_s;
+                        dot_f += fr * fs;
+                        nfs += fs * fs;
+                        double tr = t_ref[ridx] - mt_r;
+                        double ts = t_src[sidx] - mt_s;
+                        dot_t += tr * ts;
+                        nts += ts * ts;
                     }
-                    double ce = dot_e / std::sqrt(var_r * ns);
+                    double ce = (var_r > 1e-10) ? (dot_e / std::sqrt(var_r * ns)) : 0.0;
                     double cd = dot_d / std::sqrt(ndr * nds);
-                    float raw_c = static_cast<float>(0.58 * ce + 0.42 * cd);
+                    double cf = (var_fr > 1e-10) ? (dot_f / std::sqrt(var_fr * nfs)) : 0.0;
+                    double ct = (var_tr > 1e-10) ? (dot_t / std::sqrt(var_tr * nts)) : 0.0;
+                    float raw_c = has_rms
+                        ? static_cast<float>(0.44 * ce + 0.28 * cd + 0.14 * cf + 0.14 * ct)
+                        : static_cast<float>(0.50 * cf + 0.50 * ct);
                     float sc = raw_c - 0.0008f * std::abs(static_cast<float>(j0 + l - c));
                     if (sc > best_sc) {
                         best_sc = sc;

@@ -56,11 +56,13 @@ inline uint16_t chord_mask(int q) {
     return (q >= 0 && q < 10) ? MASKS[q] : 0x0091u;
 }
 
+constexpr size_t FEAT_DIM = 8;
+
 inline float feat_dist(const float* rf, size_t ri, const float* sf, size_t si) {
-    const float* a = rf + ri * 6;
-    const float* b = sf + si * 6;
+    const float* a = rf + ri * FEAT_DIM;
+    const float* b = sf + si * FEAT_DIM;
     float s = 0.0f;
-    for (int k = 0; k < 6; ++k) {
+    for (size_t k = 0; k < FEAT_DIM; ++k) {
         float d = a[k] - b[k];
         s += d * d;
     }
@@ -193,7 +195,7 @@ uint64_t nova_align_solve_dtw(
     float vowel_tightness,
     float* out_map_src, size_t out_len
 ) {
-    if (ref_len < 4 || src_len < 4 || ref_feats_len < ref_len * 6 || src_feats_len < src_len * 6 ||
+    if (ref_len < 4 || src_len < 4 || ref_feats_len < ref_len * FEAT_DIM || src_feats_len < src_len * FEAT_DIM ||
         ref_zones_len < ref_len || src_zones_len < src_len || out_len < ref_len) return 0;
 
     float c_tight = std::clamp(consonant_tightness, 0.0f, 1.0f);
@@ -205,17 +207,21 @@ uint64_t nova_align_solve_dtw(
     float best_corr = -1e20f;
     int lag_lim = std::min(band, 60);
     for (int lag = -lag_lim; lag <= lag_lim; ++lag) {
-        float de = 0, d_o = 0, nre = 1e-6f, nse = 1e-6f, nro = 1e-6f, nso = 1e-6f;
+        float de = 0, d_o = 0, df = 0, nre = 1e-6f, nse = 1e-6f, nro = 1e-6f, nso = 1e-6f, nrf = 1e-6f, nsf = 1e-6f;
         for (uint64_t i = 0; i < ref_len; i += 2) {
             int sj = static_cast<int>(i) + lag;
             if (sj >= 0 && sj < static_cast<int>(src_len)) {
-                float re = ref_feats[i * 6], se = src_feats[sj * 6];
-                float ro = ref_feats[i * 6 + 3], so = src_feats[sj * 6 + 3];
+                float re = ref_feats[i * FEAT_DIM], se = src_feats[sj * FEAT_DIM];
+                float ro = ref_feats[i * FEAT_DIM + 3], so = src_feats[sj * FEAT_DIM + 3];
+                float rf = ref_feats[i * FEAT_DIM + 6], sf = src_feats[sj * FEAT_DIM + 6];
                 de += re * se; nre += re * re; nse += se * se;
                 d_o += ro * so; nro += ro * ro; nso += so * so;
+                df += rf * sf; nrf += rf * rf; nsf += sf * sf;
             }
         }
-        float sc = 0.45f * (de / std::sqrt(nre * nse)) + 0.55f * (d_o / std::sqrt(nro * nso));
+        float sc = 0.38f * (de / std::sqrt(nre * nse)) +
+                   0.40f * (d_o / std::sqrt(nro * nso)) +
+                   0.22f * (df / std::sqrt(nrf * nsf));
         if (sc > best_corr) { best_corr = sc; best_lag = lag; }
     }
 
@@ -298,23 +304,23 @@ uint64_t nova_align_solve_dtw(
         if (ref_zones[vi] != ZONE_VOWEL) { ++vi; continue; }
         uint64_t vs = vi;
         while (vi < ref_len && ref_zones[vi] == ZONE_VOWEL) ++vi;
-        if (vi - vs >= 8) {
+        if (vi - vs >= 8 && vi - vs <= 90) {
             float y0 = raw[vs], y1 = raw[vi - 1], sp = static_cast<float>(vi - 1 - vs);
             for (uint64_t k = vs; k < vi; ++k) {
                 float u = static_cast<float>(k - vs) / sp;
-                sm[k] = 0.35f * raw[k] + 0.65f * (y0 + u * (y1 - y0));
+                sm[k] = 0.60f * raw[k] + 0.40f * (y0 + u * (y1 - y0));
             }
         }
     }
 
-    static constexpr float W[9] = {0.028f, 0.066f, 0.124f, 0.180f, 0.204f, 0.180f, 0.124f, 0.066f, 0.028f};
+    static constexpr float W[5] = {0.06f, 0.24f, 0.40f, 0.24f, 0.06f};
     std::vector<float> tmp(ref_len);
     for (uint64_t i = 0; i < ref_len; ++i) {
         float acc = 0, ws = 0;
-        for (int d = -4; d <= 4; ++d) {
+        for (int d = -2; d <= 2; ++d) {
             int idx = std::clamp(static_cast<int>(i) + d, 0, static_cast<int>(ref_len - 1));
-            acc += sm[idx] * W[d + 4];
-            ws += W[d + 4];
+            acc += sm[idx] * W[d + 2];
+            ws += W[d + 2];
         }
         tmp[i] = acc / ws;
     }

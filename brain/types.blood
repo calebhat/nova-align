@@ -41,7 +41,7 @@ pub const MASK_MIXOLYDIAN: u16 = 0x06B5u16     // 0,2,4,5,7,9,10
 pub const MASK_PENT_MAJOR: u16 = 0x0295u16     // 0,2,4,7,9
 pub const MASK_PENT_MINOR: u16 = 0x04A9u16     // 0,3,5,7,10
 
-pub const FEAT_DIM: u64 = 6u64
+pub const FEAT_DIM: u64 = 8u64
 pub const BLOB_STRIDE: u64 = 8u64
 pub const INF_F32: f32 = 1.0e20f32
 

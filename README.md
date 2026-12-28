@@ -25,20 +25,21 @@ NOVA Align brings consonant-protected multi-take transient alignment, interactiv
 ## Key Features
 
 ### Consonant-Protected Multi-Take Alignment
-- **3-Zone Syllable Classifier** (Voiced Vowel vs. Unvoiced `T/S/K/P/F/CH` Consonant vs. Breath/Silence): Unvoiced consonant bursts are translated **rigidly 1:1** (never stretched or lisped), while elastic timing alignment happens smoothly inside voiced vowels via zero-latency Phase-Locked WSOLA.
+- **8-Channel Auditory Log-Mel Spectral Flux + Formant-Tilt Alignment**: Combines 3-Zone Syllable Classification (Voiced Vowel vs. Unvoiced `T/S/K/P/F/CH` Consonant vs. Breath/Silence) with 16-band Log-Mel spectral flux and pitch-invariant vocal-tract formant tilt (F2/F3 vs. F1) so both sharp word endings and constant-RMS legato vowel transitions lock cleanly across chest and falsetto takes, while unvoiced consonants stay rigid 1:1.
 - **Independent Tightness Controls**: Dial **Consonant Lock** (`0–100%`) and **Vowel Pocket Tightness** (`0–100%`) separately.
 - **Double Sibilant Ducking (`-15..0 dB`)**: Automatically tames stacked "S" and "T" bursts on backing doubles while keeping the center lead crisp.
 - **Breath Level Tamer (`-24..0 dB`)** & **Match Guide Tail Gate**: Automatically tucks loud breaths and fades lingering backing tails >55 ms past the Guide cutoff.
 - **Manual Warp Pins**: Double-click any non-guide lane to add custom manual pins, click-drag to hand-nudge word endings, right-click to delete, or click `RESET ALIGN`.
 
 ### Interactive Pitch, Vibrato & Harmony Creation
-- **High-Precision YIN Pitch Tracking & Note Blob Segmentation**: Scale-highlighted piano roll with interactive rounded pitch blobs, `X` Blade Split, `J` Merge, and **Marquee Box Multi-Select** (`Shift`-click, `Ctrl+A`, batch `SNAP / FLAT VIB / -2dB / +2dB / RESET`).
+- **pYIN Probabilistic Multi-Threshold + Viterbi HMM Pitch Tracking**: Uses a closed-form Beta(2, 18) threshold prior across multi-candidate YIN troughs decoded via a global log-domain Viterbi HMM to eliminate octave flips and breathy dropouts, paired with interactive rounded pitch blobs, `X` Blade Split, `J` Merge, and **Marquee Box Multi-Select** (`Shift`-click, `Ctrl+A`, batch `SNAP / FLAT VIB / -2dB / +2dB / RESET`).
+- **ZFF Glottal-Epoch Fractional TD-PSOLA**: Detects Glottal Closure Instants (GCIs) via Zero-Frequency Filtering with auto-polarity locking and fractional-sample overlap-add synthesis for transparent, click-free pitch shifting, vibrato shaping, and harmonies across vowel formant transitions.
 - **Live Pitch Audition While Dragging**: Dragging a blob plays a real-time 240 ms audition at the live target pitch.
 - **Independent 5-Axis Vocal Shaping**: Pitch Scale Snap, Pitch Drift Smoothing, Pitch Glide/Scoop, Vibrato Scaling (`0–200%`), and **Organic Vibrato Bloom Injection** (depth, rate, onset delay).
 - **One-Click Harmony Clones**: Duplicate any vocal take into a diatonic harmony lane (`+3rd`, `-3rd`, `+5th`, `-5th`, `+Oct`, `-Oct`) with **Auto Formant Naturalizer** and **Ghost Other Takes** pitch overlay.
 
 ### Polyphonic Guitar/Chord Mode, Phase Lock & Swipe Comping
-- **Guitar Poly Mode & Individual Note-in-Chord Editing**: 12-root × 10-quality polyphonic chord detection (`Major`, `Minor`, `Power5`, `Maj7`, `Min7`, `Dom7`, `Sus2`, `Sus4`, `Dim`, `Aug`), harmonic-comb polyphonic note extraction (up to 6 individual notes per chord with ~1-cent precision), interactive per-note pitch/cents drag (`Shift`-drag for fine cents), per-note `SNAP 0c` / `TUNE ALL`, per-note gain (`-18..+12 dB`) and surgical mute via 8192-point STFT partial separation + phase-coherent cosine resynthesis (leaving untouched strings & pick attacks intact), whole-chord transposition, and edited polyphonic MIDI export.
+- **Guitar Poly Mode & Individual Note-in-Chord Editing**: 12-root × 10-quality polyphonic chord detection (`Major`, `Minor`, `Power5`, `Maj7`, `Min7`, `Dom7`, `Sus2`, `Sus4`, `Dim`, `Aug`), 16384-pt harmonic-comb polyphonic note extraction (up to 6 individual notes per chord with ~1-cent precision), interactive per-note pitch/cents drag (`Shift`-drag for fine cents), per-note `SNAP 0c` / `TUNE ALL`, per-note gain (`-18..+12 dB`) and surgical mute via 8192-pt STFT partial separation with **HPSS percussive pick-attack protection** and **frame-adaptive sinusoidal frequency/phase tracking** (preserving natural guitar bends, vibrato, string inharmonicity, and pick snap), whole-chord transposition, and edited polyphonic MIDI export.
 - **Bass Mono Mode**: Extended 38 Hz low-string YIN tracking.
 - **Sub-Sample Phase Lock & Polarity Inversion**: Fractional cubic-Hermite delay alignment + automatic 180° polarity flip detection for DI + Amp mics or tight L/R guitar/bass doubles.
 - **Master Swipe-Comp Lane**: Automatic best-bar picker (with relative-RMS bleed rejection) + instant click-or-drag swiping stitched with 18 ms equal-power crossfades.

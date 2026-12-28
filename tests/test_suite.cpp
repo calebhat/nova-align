@@ -1668,6 +1668,211 @@ int main() {
         }
     }
 
+    // =========================================================================
+    // GATE 9: RESEARCH-BACKED DSP UPGRADES (pYIN, ZFF GCI, HPSS+SMS, MEL-FLUX)
+    // =========================================================================
+    std::cout << "\n[GATE 9] Research DSP Upgrades: pYIN Viterbi, ZFF GCI TD-PSOLA, HPSS+SMS, Mel-Flux DTW\n";
+    {
+        // 9A: pYIN Beta(2,18) + Viterbi HMM octave-flip immunity when 2nd harmonic dominates + breath noise!
+        {
+            Take tk;
+            tk.id = 901;
+            tk.name = "PyinOctaveStress";
+            tk.track_mode = TrackMode::VocalMono;
+            tk.is_guide = true;
+            const size_t N = static_cast<size_t>(1.5 * SAMPLE_RATE);
+            tk.raw_audio.assign(N, 0.0f);
+            uint32_t rng = 424242u;
+            for (size_t i = 0; i < N; ++i) {
+                double t = static_cast<double>(i) / SAMPLE_RATE;
+                if (t < 0.15 || t > 1.35) continue;
+                double env = std::min(1.0, (t - 0.15) / 0.03) * std::min(1.0, (1.35 - t) / 0.03);
+                // In middle [0.55..0.95s], crank 2nd harmonic 2.4x stronger than fundamental + breath noise!
+                bool strong_h2 = (t >= 0.55 && t <= 0.95);
+                double a1 = strong_h2 ? 0.14 : 0.36;
+                double a2 = strong_h2 ? 0.34 : 0.22;
+                double a3 = 0.14;
+                rng = rng * 1664525u + 1013904223u;
+                double noise = (static_cast<double>(rng >> 8) / 8388608.0 - 1.0) * (strong_h2 ? 0.035 : 0.005);
+                double w = 2.0 * 3.14159265358979323846 * 220.0 * t; // A3 = MIDI 57.0
+                tk.raw_audio[i] = static_cast<float>(env * (a1 * std::sin(w) + a2 * std::sin(2.0 * w) + a3 * std::sin(3.0 * w) + noise));
+            }
+            analyze_take(tk, 9, SCALE_MINOR);
+            int octave_flips = 0, voiced_cnt = 0;
+            float max_err = 0.0f;
+            for (int f = 0; f < tk.num_frames; ++f) {
+                double t = static_cast<double>(f) * HOP_SEC;
+                if (t >= 0.25 && t <= 1.25 && tk.raw_midi[f] > 1.0f) {
+                    ++voiced_cnt;
+                    float err = std::fabs(tk.raw_midi[f] - 57.0f);
+                    max_err = std::max(max_err, err);
+                    if (err > 4.0f) ++octave_flips;
+                }
+            }
+            std::ostringstream ps;
+            ps << std::fixed << std::setprecision(2)
+               << "voiced=" << voiced_cnt << " octave_flips=" << octave_flips << " max_err=" << max_err << "st";
+            check_assert(voiced_cnt >= 150 && octave_flips == 0 && max_err < 0.30f,
+                         "pYIN Viterbi HMM eliminates octave flips under dominant 2nd harmonic + breath noise",
+                         ps.str());
+        }
+
+        // 9B: ZFF GCI Epoch + Fractional TD-PSOLA smoothness across vowel formant transition ("oo" -> "ee")
+        {
+            Take tk;
+            tk.id = 902;
+            tk.name = "ZffFormantMorph";
+            tk.track_mode = TrackMode::VocalMono;
+            tk.is_guide = true;
+            const size_t N = static_cast<size_t>(1.5 * SAMPLE_RATE);
+            tk.raw_audio.assign(N, 0.0f);
+            for (size_t i = 0; i < N; ++i) {
+                double t = static_cast<double>(i) / SAMPLE_RATE;
+                if (t < 0.15 || t > 1.35) continue;
+                double env = std::min(1.0, (t - 0.15) / 0.03) * std::min(1.0, (1.35 - t) / 0.03);
+                double morph = std::clamp((t - 0.45) / 0.55, 0.0, 1.0); // smooth oo -> ee formant shift + phase invert
+                double w = 2.0 * 3.14159265358979323846 * 220.0 * t;
+                double ph_shift = morph * 3.14159265358979323846;
+                double s = 0.26 * std::sin(w) +
+                           (0.28 * (1.0 - morph) + 0.08 * morph) * std::sin(2.0 * w + ph_shift) +
+                           (0.06 * (1.0 - morph) + 0.24 * morph) * std::sin(7.0 * w + ph_shift) +
+                           (0.04 * (1.0 - morph) + 0.18 * morph) * std::sin(9.0 * w);
+                tk.raw_audio[i] = static_cast<float>(env * s);
+            }
+            analyze_take(tk, 9, SCALE_MAJOR);
+            for (auto& b : tk.blobs) b.pitch_offset_st = 4.0f; // shift A3 -> C#4 (+4st)
+            render_take(tk, nullptr, 9, SCALE_MAJOR);
+            auto hyg = inspect_signal_hygiene(tk.rendered_audio);
+            Take post = tk;
+            post.raw_audio = tk.rendered_audio;
+            analyze_take(post, 9, SCALE_MAJOR);
+            std::vector<float> pm;
+            for (int f = 0; f < post.num_frames; ++f) {
+                double t = static_cast<double>(f) * HOP_SEC;
+                if (t >= 0.30 && t <= 1.20 && post.smooth_midi[f] > 24.0f) pm.push_back(post.smooth_midi[f]);
+            }
+            float med_m = 0.0f;
+            if (!pm.empty()) { std::sort(pm.begin(), pm.end()); med_m = pm[pm.size() / 2]; }
+            std::ostringstream zs;
+            zs << std::fixed << std::setprecision(2)
+               << "target=61.00 got=" << med_m << " peak=" << hyg.peak << " clicks=" << hyg.hard_clicks;
+            check_assert(!hyg.has_nan_inf && hyg.peak < 0.99f && hyg.hard_clicks == 0 &&
+                         std::fabs(med_m - 61.0f) < 0.25f,
+                         "ZFF GCI + fractional TD-PSOLA shifts +4st cleanly across formant phase morph",
+                         zs.str());
+        }
+
+        // 9C: HPSS Pick-Attack Protection + MQ/SMS Vibrato Preservation during Single-Note Chord Edit
+        {
+            const double f_c4 = 440.0 * std::pow(2.0, (60.0 - 69.0) / 12.0);
+            const double f_e4 = 440.0 * std::pow(2.0, (64.0 - 69.0) / 12.0);
+            const double f_g4 = 440.0 * std::pow(2.0, (67.0 - 69.0) / 12.0);
+            Take tk;
+            tk.id = 903;
+            tk.name = "HpssSmsGuitar";
+            tk.track_mode = TrackMode::GuitarPoly;
+            tk.is_guide = true;
+            tk.raw_audio.assign(static_cast<size_t>(2.0 * SAMPLE_RATE), 0.0f);
+            // Sharp 12ms broadband guitar pick transient at t = 0.15s
+            add_synth_consonant(tk.raw_audio, 0.15, 0.012, 0.42f, 9031u, true);
+            // Sustained 3-note chord where E4 has organic 5 Hz +/-25c finger vibrato!
+            static const float H[5] = {1.0f, 0.55f, 0.30f, 0.16f, 0.08f};
+            double ph_e4[5] = {};
+            size_t s0 = static_cast<size_t>(0.15 * SAMPLE_RATE);
+            size_t len = static_cast<size_t>(1.65 * SAMPLE_RATE);
+            for (size_t k = 0; k < len && s0 + k < tk.raw_audio.size(); ++k) {
+                double t = static_cast<double>(k) / SAMPLE_RATE;
+                double env = std::min(1.0, t / 0.010) * std::exp(-t * 0.40);
+                if (k + 480 > len) env *= static_cast<double>(len - k) / 480.0;
+                double sum = 0.0;
+                double vib_ratio = std::pow(2.0, (0.25 * std::sin(2.0 * 3.14159265358979323846 * 5.0 * t)) / 12.0);
+                for (int h = 0; h < 5; ++h) {
+                    sum += H[h] * std::sin(2.0 * 3.14159265358979323846 * f_c4 * (h + 1) * t);
+                    sum += H[h] * std::sin(2.0 * 3.14159265358979323846 * f_g4 * (h + 1) * t);
+                    ph_e4[h] += 2.0 * 3.14159265358979323846 * (f_e4 * vib_ratio) * (h + 1) / SAMPLE_RATE;
+                    sum += H[h] * std::sin(ph_e4[h]);
+                }
+                tk.raw_audio[s0 + k] += static_cast<float>(0.17 * env * sum);
+            }
+            analyze_take(tk, 0, SCALE_MAJOR);
+            bool ok_det = !tk.chords.empty() && tk.chords[0].notes.size() == 3;
+            auto pick_before = measure_hf_burst(tk.raw_audio, 0.140, 0.175);
+            if (ok_det) {
+                tk.chords[0].notes[1].pitch_offset_st = -1.0f; // E4+vib -> Eb4+vib!
+                render_take(tk, nullptr, 0, SCALE_MAJOR);
+            }
+            auto pick_after = measure_hf_burst(tk.rendered_audio, 0.140, 0.175);
+            auto hyg = inspect_signal_hygiene(tk.rendered_audio);
+            float hf_keep = (pick_before.hf_energy > 1e-9)
+                ? static_cast<float>(std::sqrt(pick_after.hf_energy / pick_before.hf_energy))
+                : 0.0f;
+            std::ostringstream hs;
+            hs << std::fixed << std::setprecision(2)
+               << "pick_hf_keep=" << hf_keep << " peak=" << hyg.peak << " clicks=" << hyg.hard_clicks;
+            check_assert(ok_det && !hyg.has_nan_inf && hyg.peak < 0.99f && hyg.hard_clicks == 0 && hf_keep >= 0.85f,
+                         "HPSS+SMS preserves broadband guitar pick attack (>85%) during vibrato single-note shift",
+                         hs.str());
+        }
+
+        // 9D: 8-Channel Auditory Formant-Tilt + Log-Mel Spectral Flux aligns constant-RMS legato vowel transition!
+        {
+            auto make_oo_ee = [](std::vector<float>& buf, double trans_t) {
+                const size_t N = static_cast<size_t>(2.2 * SAMPLE_RATE);
+                buf.assign(N, 0.0f);
+                for (size_t i = 0; i < N; ++i) {
+                    double t = static_cast<double>(i) / SAMPLE_RATE;
+                    if (t < 0.25 || t > 1.95) continue;
+                    double env = std::min(1.0, (t - 0.25) / 0.04) * std::min(1.0, (1.95 - t) / 0.04);
+                    // Smooth 30ms vowel transition from "oo" (low F1 ~440Hz) to "ee" (bright F2 ~2200Hz) at constant RMS!
+                    double m = std::clamp((t - trans_t) / 0.030, 0.0, 1.0);
+                    double w = 2.0 * 3.14159265358979323846 * 220.0 * t;
+                    double oo = 0.35 * std::sin(w) + 0.30 * std::sin(2.0 * w);
+                    double ee = 0.22 * std::sin(w) + 0.28 * std::sin(8.0 * w) + 0.28 * std::sin(10.0 * w);
+                    buf[i] = static_cast<float>(env * ((1.0 - m) * oo + m * ee));
+                }
+            };
+            auto find_bright_trans_ms = [](const std::vector<float>& buf) -> double {
+                // Find midpoint frame where >1500Hz energy crosses 50% of peak brightness
+                const int step = 240;
+                std::vector<double> hi;
+                for (size_t i = 0; i + 480 <= buf.size(); i += step) {
+                    double e = 0.0;
+                    for (size_t k = 2; k < 480; ++k) {
+                        double d2 = buf[i + k] - 2.0 * buf[i + k - 1] + buf[i + k - 2];
+                        e += d2 * d2;
+                    }
+                    hi.push_back(std::sqrt(e / 480.0));
+                }
+                double mx = *std::max_element(hi.begin(), hi.end());
+                for (size_t f = 0; f < hi.size(); ++f) {
+                    if (hi[f] >= 0.45 * mx) return static_cast<double>(f * step) * 1000.0 / SAMPLE_RATE;
+                }
+                return 0.0;
+            };
+            Take guide, dbl;
+            guide.id = 904; guide.name = "LegatoGuide"; guide.is_guide = true;
+            dbl.id = 905; dbl.name = "LegatoLate120ms"; dbl.is_guide = false;
+            dbl.consonant_tightness = 1.0f; dbl.vowel_tightness = 1.0f;
+            make_oo_ee(guide.raw_audio, 1.00);
+            make_oo_ee(dbl.raw_audio, 1.12); // vowel change is 120ms late at identical RMS!
+            analyze_take(guide, 9, SCALE_MINOR);
+            analyze_take(dbl, 9, SCALE_MINOR);
+            align_take_to_guide(dbl, guide, 0, 0);
+            render_take(dbl, &guide, 9, SCALE_MINOR);
+            double g_t = find_bright_trans_ms(guide.raw_audio);
+            double b_t = find_bright_trans_ms(dbl.raw_audio);
+            double a_t = find_bright_trans_ms(dbl.rendered_audio);
+            double err_before = std::fabs(b_t - g_t);
+            double err_after = std::fabs(a_t - g_t);
+            std::ostringstream fs;
+            fs << std::fixed << std::setprecision(1)
+               << "vowel_trans_lag " << err_before << "->" << err_after << "ms";
+            check_assert(err_before > 90.0 && err_after <= 25.0,
+                         "8-ch Mel-Flux + Formant-Tilt DTW locks constant-RMS legato vowel transition (<25ms)",
+                         fs.str());
+        }
+    }
+
     std::cout << "\n=================================================================\n";
     std::cout << "  QA SUMMARY: " << g_passes << " PASSED, " << g_failures << " FAILED\n";
     std::cout << "=================================================================\n";

@@ -1,0 +1,597 @@
+/// Three-zone vocal syllable classifier (Vowel / Unvoiced Consonant / Breath / Silence)
+/// and consonant-protected Sakoe-Chiba DTW alignment solver.
+namespace nova_align_brain
+
+/// Classify every 5ms frame into:
+///   0 = ZONE_SILENCE
+///   1 = ZONE_VOWEL (voiced melodic body — safe for elastic stretching & pitch shift)
+///   2 = ZONE_CONSONANT (unvoiced T/S/K/P/F/CH — rigidly translated, NEVER stretched!)
+///   3 = ZONE_BREATH (low-energy unvoiced inhale/exhale)
+///
+/// Feature inputs (length N each):
+///   rms_db:     frame RMS in dBFS (typically -90..0)
+///   hf_ratio:   high-frequency (>3.5kHz) / broadband energy ratio (0..1)
+///   zcr:        zero-crossing rate (0..1)
+///   voiced_conf: pitch periodicity / YIN confidence (0..1)
+pub fn classify_zones_impl(
+    rms_db: [f32],
+    hf_ratio: [f32],
+    zcr: [f32],
+    voiced_conf: [f32],
+    mut out_zones: [u8],
+) -> u64 {
+    let n = rms_db.len()
+    if n == 0u64
+        || hf_ratio.len() < n
+        || zcr.len() < n
+        || voiced_conf.len() < n
+        || out_zones.len() < n
+    {
+        return 0u64
+    }
+
+    // 1. Estimate active vocal peak (p98) and room noise floor (p20) via zero-alloc 100-bin dB histogram
+    let hist: [u64; 100] = [0u64; 100]
+    let max_db = -90.0f32
+    let i: u64 = 0u64
+    while i < n {
+        let d = rms_db[i]
+        if d > max_db { max_db = d }
+        let b_i = (d + 100.0f32).to_i32()
+        let b_cl = if b_i < 0i32 {
+            0u64
+        } else if b_i > 99i32 {
+            99u64
+        } else {
+            b_i.to_u64()
+        }
+        hist[b_cl] += 1u64
+        i += 1u64
+    }
+    let p20_target = (n * 20u64) / 100u64
+    let p98_target = (n * 98u64) / 100u64
+    let acc: u64 = 0u64
+    let p20_db = -75.0f32
+    let p98_db = max_db
+    let got_p20 = false
+    let got_p98 = false
+    let b: u64 = 0u64
+    while b < 100u64 {
+        acc += hist[b]
+        if !got_p20 && acc >= p20_target {
+            p20_db = b.to_f32() - 100.0f32
+            got_p20 = true
+        }
+        if !got_p98 && acc >= p98_target {
+            p98_db = b.to_f32() - 100.0f32
+            got_p98 = true
+        }
+        b += 1u64
+    }
+    // Silence threshold sits cleanly above room-tone noise floor AND adapts to recording headroom!
+    let floor_thr = p20_db + 7.5f32
+    let rel_thr = p98_db - 33.0f32
+    let raw_sil = if floor_thr > rel_thr { floor_thr } else { rel_thr }
+    let max_sil = p98_db - 18.0f32
+    let silence_thresh = clamp_f32(raw_sil, -58.0f32, max_sil)
+    let breath_ceil = p98_db - 18.0f32
+
+    // 2. Raw per-frame classification
+    i = 0u64
+    while i < n {
+        let d = rms_db[i]
+        let hf = hf_ratio[i]
+        let z = zcr[i]
+        let vc = voiced_conf[i]
+
+        if d < silence_thresh {
+            out_zones[i] = ZONE_SILENCE
+        } else if vc >= 0.48f32 && hf < 0.62f32 && z < 0.28f32 {
+            out_zones[i] = ZONE_VOWEL
+        } else if (hf >= 0.36f32 || z >= 0.16f32) && d >= (silence_thresh + 4.0f32) {
+            // Unvoiced plosive / fricative / sibilant (T, S, SH, K, P, F, CH)
+            if vc >= 0.68f32 && hf < 0.50f32 {
+                out_zones[i] = ZONE_VOWEL
+            } else if d < breath_ceil && hf < 0.44f32 && z < 0.22f32 && vc < 0.34f32 {
+                out_zones[i] = ZONE_BREATH
+            } else {
+                out_zones[i] = ZONE_CONSONANT
+            }
+        } else if vc >= 0.34f32 && d >= (max_db - 24.0f32) {
+            out_zones[i] = ZONE_VOWEL
+        } else {
+            out_zones[i] = ZONE_BREATH
+        }
+        i += 1u64
+    }
+
+    // 3. Hysteresis smoothing: remove 1-frame isolated spikes (5ms glitches)
+    if n >= 3u64 {
+        let k: u64 = 1u64
+        while k + 1u64 < n {
+            let prev = out_zones[k - 1u64]
+            let cur = out_zones[k]
+            let next = out_zones[k + 1u64]
+            if prev == next && cur != prev {
+                out_zones[k] = prev
+            }
+            k += 1u64
+        }
+    }
+
+    // 4. Protect consonant releases at the tail of words: if a short 2-frame breath
+    // sits immediately adjacent to a vowel with high HF/ZCR, upgrade to consonant.
+    if n >= 4u64 {
+        let k: u64 = 1u64
+        while k + 1u64 < n {
+            if out_zones[k] == ZONE_BREATH
+                && (hf_ratio[k] >= 0.32f32 || zcr[k] >= 0.15f32)
+                && (out_zones[k - 1u64] == ZONE_VOWEL || out_zones[k + 1u64] == ZONE_VOWEL)
+            {
+                out_zones[k] = ZONE_CONSONANT
+            }
+            k += 1u64
+        }
+    }
+
+    n
+}
+
+priv fn feat_l2_dist(ref_f: [f32], ref_idx: u64, src_f: [f32], src_idx: u64) -> f32 {
+    let rb = ref_idx * FEAT_DIM
+    let sb = src_idx * FEAT_DIM
+    let d0 = ref_f[rb] - src_f[sb]
+    let d1 = ref_f[rb + 1u64] - src_f[sb + 1u64]
+    let d2 = ref_f[rb + 2u64] - src_f[sb + 2u64]
+    let d3 = ref_f[rb + 3u64] - src_f[sb + 3u64]
+    let d4 = ref_f[rb + 4u64] - src_f[sb + 4u64]
+    let d5 = ref_f[rb + 5u64] - src_f[sb + 5u64]
+    let sum = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5
+    std.f64.sqrt(sum.to_f64()).to_f32()
+}
+
+/// Solve optimal consonant-protected warping path `out_map_src[0..M]` (continuous source frame
+/// index for each reference frame `0..M`).
+///
+/// - `ref_feats`: M * 6 normalized vocal features (eb, em, eh, onset, onset_hi, release)
+/// - `src_feats`: N * 6 normalized vocal features
+/// - `ref_zones`: M zone labels (`ZONE_*`)
+/// - `src_zones`: N zone labels (`ZONE_*`)
+/// - `max_shift_frames`: Sakoe-Chiba search half-band in 5ms frames (e.g. 50 = +/- 250ms)
+/// - `consonant_tightness`: 0.0..1.0 (locks T/S/K/P/F bursts to Guide timestamps)
+/// - `vowel_tightness`: 0.0..1.0 (locks sustained vowel bodies to Guide timing)
+pub fn solve_dtw_alignment_impl(
+    ref_feats: [f32],
+    ref_len: u64,
+    src_feats: [f32],
+    src_len: u64,
+    ref_zones: [u8],
+    src_zones: [u8],
+    max_shift_frames: i32,
+    consonant_tightness: f32,
+    vowel_tightness: f32,
+    mut out_map_src: [f32],
+) -> u64 {
+    if ref_len < 4u64
+        || src_len < 4u64
+        || ref_feats.len() < ref_len * FEAT_DIM
+        || src_feats.len() < src_len * FEAT_DIM
+        || ref_zones.len() < ref_len
+        || src_zones.len() < src_len
+        || out_map_src.len() < ref_len
+    {
+        return 0u64
+    }
+
+    let c_tight = clamp_f32(consonant_tightness, 0.0f32, 1.0f32)
+    let v_tight = clamp_f32(vowel_tightness, 0.0f32, 1.0f32)
+
+    let band_i = if max_shift_frames < 8i32 {
+        8i32
+    } else if max_shift_frames > 120i32 {
+        120i32
+    } else {
+        max_shift_frames
+    }
+    let band_u = band_i.to_u64()
+    let stride = 2u64 * band_u + 1u64
+
+    // Step 1: Coarse lag estimation using active-frame energy + onset cross-correlation
+    let best_lag: i32 = 0i32
+    let best_corr = -INF_F32
+    let lag_lim = if band_i > 80i32 { 80i32 } else { band_i }
+    let lag = -lag_lim
+    while lag <= lag_lim {
+        let dot_e = 0.0f32
+        let dot_o = 0.0f32
+        let nr_e = 1.0e-6f32
+        let ns_e = 1.0e-6f32
+        let nr_o = 1.0e-6f32
+        let ns_o = 1.0e-6f32
+        let act_cnt: u64 = 0u64
+        let i: u64 = 0u64
+        while i < ref_len {
+            if ref_zones[i] != ZONE_SILENCE {
+                let sj = i.to_i32() + lag
+                if sj >= 0i32 && sj < src_len.to_i32() {
+                    let sju = sj.to_u64()
+                    let re = ref_feats[i * FEAT_DIM]
+                    let se = src_feats[sju * FEAT_DIM]
+                    let ro = ref_feats[i * FEAT_DIM + 3u64]
+                    let so = src_feats[sju * FEAT_DIM + 3u64]
+                    dot_e += re * se
+                    nr_e += re * re
+                    ns_e += se * se
+                    dot_o += ro * so
+                    nr_o += ro * ro
+                    ns_o += so * so
+                    act_cnt += 1u64
+                }
+            }
+            i += 1u64
+        }
+        if act_cnt >= 4u64 {
+            let ce = dot_e / std.f64.sqrt((nr_e * ns_e).to_f64()).to_f32()
+            let co = dot_o / std.f64.sqrt((nr_o * ns_o).to_f64()).to_f32()
+            let sc = 0.45f32 * ce + 0.55f32 * co - 0.0004f32 * abs_f32(lag.to_f32())
+            if sc > best_corr {
+                best_corr = sc
+                best_lag = lag
+            }
+        }
+        lag += 1i32
+    }
+
+    // Step 2: Symmetric ref-normalized slope-limited Sakoe-Chiba DTW!
+    // Every path from i=0..ref_len-1 pays EXACTLY `ref_len` local distance terms (zero stretch/compress bias!).
+    let dp_prev = std.Vec.with_capacity(stride)
+    let dp_curr = std.Vec.with_capacity(stride)
+    let dp_prev2 = std.Vec.with_capacity(stride)
+    let bt_len = ref_len * stride
+    let bt = std.Vec.with_capacity(bt_len)
+
+    let k: u64 = 0u64
+    while k < stride {
+        dp_prev.push(INF_F32)
+        dp_curr.push(INF_F32)
+        dp_prev2.push(INF_F32)
+        k += 1u64
+    }
+    k = 0u64
+    while k < bt_len {
+        bt.push(0u8)
+        k += 1u64
+    }
+
+    // Initialize row 0 across full band around best_lag
+    let off: i32 = -band_i
+    while off <= band_i {
+        let j = best_lag + off
+        if j >= 0i32 && j < src_len.to_i32() {
+            let slot = (off + band_i).to_u64()
+            let d = feat_l2_dist(ref_feats, 0u64, src_feats, j.to_u64())
+            dp_prev[slot] = d + 0.012f32 * abs_f32(off.to_f32())
+        }
+        off += 1i32
+    }
+
+    // Fill rows 1..ref_len-1
+    // Move codes in `bt`:
+    //   1 = (i-1, j-1) diag:     pays 1.0 * d(i, j)
+    //   2 = (i-1, j-2) compress: pays 0.5 * (d(i, j-1) + d(i, j)) + pen_warp
+    //   3 = (i-2, j-1) stretch:  pays 0.5 * (d(i-1, j-1) + d(i-1, j)) + d(i, j) + pen_warp
+    let pen_warp = 0.14f32
+    let i: u64 = 1u64
+    while i < ref_len {
+        let jc = best_lag + i.to_i32()
+        let rz = ref_zones[i]
+        let s: u64 = 0u64
+        while s < stride {
+            dp_curr[s] = INF_F32
+            s += 1u64
+        }
+
+        let off_i: i32 = -band_i
+        while off_i <= band_i {
+            let j = jc + off_i
+            if j >= 0i32 && j < src_len.to_i32() {
+                let ju = j.to_u64()
+                let slot = (off_i + band_i).to_u64()
+                let sz = src_zones[ju]
+
+                // Local feature distance + zone-match anchor (locks T/S/K/P consonants & word boundaries!)
+                // Silence-to-silence is zero cost so DTW NEVER chases microphone hiss between phrases!
+                let local_d = if rz == ZONE_SILENCE && sz == ZONE_SILENCE {
+                    0.0f32
+                } else {
+                    feat_l2_dist(ref_feats, i, src_feats, ju)
+                }
+                if rz == ZONE_CONSONANT && sz == ZONE_CONSONANT {
+                    local_d = local_d * 0.45f32
+                } else if (rz == ZONE_CONSONANT && sz == ZONE_VOWEL)
+                    || (rz == ZONE_VOWEL && sz == ZONE_CONSONANT)
+                {
+                    local_d = local_d + 1.6f32
+                } else if (rz == ZONE_SILENCE && sz == ZONE_VOWEL)
+                    || (rz == ZONE_VOWEL && sz == ZONE_SILENCE)
+                {
+                    local_d = local_d + 1.5f32
+                }
+
+                // Inside unvoiced consonant spans, heavily penalize non-diagonal moves so 1:1 speed is preserved
+                let cons_pen = if sz == ZONE_CONSONANT || rz == ZONE_CONSONANT { 1.15f32 } else { 0.0f32 }
+                let drift_pen = 0.003f32 * abs_f32(off_i.to_f32())
+
+                // Candidate 1: diagonal (i-1, j-1) -> total cost for 1 ref frame
+                let c_diag = if dp_prev[slot] < INF_F32 * 0.5f32 {
+                    dp_prev[slot] + local_d + drift_pen
+                } else {
+                    INF_F32
+                }
+
+                // Candidate 2: compress (i-1, j-2) -> normalized 1 ref frame cost averaging (i, j-1) and (i, j)
+                let c_skip_s = if slot >= 1u64 && ju >= 1u64 && dp_prev[slot - 1u64] < INF_F32 * 0.5f32 {
+                    let d_mid = if rz == ZONE_SILENCE && src_zones[ju - 1u64] == ZONE_SILENCE {
+                        0.0f32
+                    } else {
+                        feat_l2_dist(ref_feats, i, src_feats, ju - 1u64)
+                    }
+                    dp_prev[slot - 1u64] + 0.5f32 * (d_mid + local_d) + pen_warp + cons_pen + drift_pen
+                } else {
+                    INF_F32
+                }
+
+                // Candidate 3: stretch (i-2, j-1) -> normalized 2 ref frames cost paying BOTH i-1 and i!
+                let c_skip_r = if i >= 2u64 && ju >= 1u64 && (slot + 1u64) < stride && dp_prev2[slot + 1u64] < INF_F32 * 0.5f32 {
+                    let d_im1_a = if ref_zones[i - 1u64] == ZONE_SILENCE && src_zones[ju - 1u64] == ZONE_SILENCE {
+                        0.0f32
+                    } else {
+                        feat_l2_dist(ref_feats, i - 1u64, src_feats, ju - 1u64)
+                    }
+                    let d_im1_b = if ref_zones[i - 1u64] == ZONE_SILENCE && sz == ZONE_SILENCE {
+                        0.0f32
+                    } else {
+                        feat_l2_dist(ref_feats, i - 1u64, src_feats, ju)
+                    }
+                    dp_prev2[slot + 1u64] + 0.5f32 * (d_im1_a + d_im1_b) + local_d + pen_warp + cons_pen + 2.0f32 * drift_pen
+                } else {
+                    INF_F32
+                }
+
+                // Candidate 4: silence-only hold (i-1, j) -> lets silence gaps absorb large word-ending shifts cleanly
+                // without ever triggering inside active speech or chasing room noise!
+                let c_hold = if (rz == ZONE_SILENCE || ju + 1u64 >= src_len)
+                    && (slot + 1u64) < stride
+                    && dp_prev[slot + 1u64] < INF_F32 * 0.5f32
+                {
+                    dp_prev[slot + 1u64] + local_d + 0.18f32 + drift_pen
+                } else {
+                    INF_F32
+                }
+
+                let best_total = c_diag
+                let mv: u8 = 1u8
+                if c_skip_s < best_total {
+                    best_total = c_skip_s
+                    mv = 2u8
+                }
+                if c_skip_r < best_total {
+                    best_total = c_skip_r
+                    mv = 3u8
+                }
+                if c_hold < best_total {
+                    best_total = c_hold
+                    mv = 4u8
+                }
+
+                if best_total < INF_F32 * 0.5f32 {
+                    dp_curr[slot] = best_total
+                    bt[i * stride + slot] = mv
+                }
+            }
+            off_i += 1i32
+        }
+
+        // Rotate dp rows: dp_prev2 <- dp_prev <- dp_curr
+        s = 0u64
+        while s < stride {
+            dp_prev2[s] = dp_prev[s]
+            dp_prev[s] = dp_curr[s]
+            s += 1u64
+        }
+        i += 1u64
+    }
+
+    // Step 3: Backtrack from best end slot
+    let best_end_slot = band_u
+    let best_end_cost = INF_F32
+    let eoff: i32 = -band_i
+    while eoff <= band_i {
+        let slot = (eoff + band_i).to_u64()
+        let cost = dp_prev[slot] + 0.004f32 * abs_f32(eoff.to_f32())
+        if cost < best_end_cost {
+            best_end_cost = cost
+            best_end_slot = slot
+        }
+        eoff += 1i32
+    }
+
+    let raw_map = std.Vec.with_capacity(ref_len)
+    k = 0u64
+    while k < ref_len {
+        raw_map.push(-1.0f32)
+        k += 1u64
+    }
+
+    let cur_i = ref_len - 1u64
+    let cur_slot = best_end_slot
+    while cur_i > 0u64 {
+        let cur_off = cur_slot.to_i32() - band_i
+        let cur_j = clamp_f32((best_lag + cur_i.to_i32() + cur_off).to_f32(), 0.0f32, (src_len - 1u64).to_f32())
+        raw_map[cur_i] = cur_j
+        let mv = bt[cur_i * stride + cur_slot]
+        if mv == 1u8 {
+            cur_i -= 1u64
+        } else if mv == 2u8 {
+            cur_i -= 1u64
+            if cur_slot > 0u64 { cur_slot -= 1u64 }
+        } else if mv == 3u8 && cur_i >= 2u64 {
+            let mid_j = clamp_f32(cur_j - 0.5f32, 0.0f32, (src_len - 1u64).to_f32())
+            raw_map[cur_i - 1u64] = mid_j
+            cur_i -= 2u64
+            if cur_slot + 1u64 < stride { cur_slot += 1u64 }
+        } else if mv == 4u8 {
+            cur_i -= 1u64
+            if cur_slot + 1u64 < stride { cur_slot += 1u64 }
+        } else {
+            cur_i -= 1u64
+        }
+    }
+    let j0_off = cur_slot.to_i32() - band_i
+    raw_map[0u64] = clamp_f32((best_lag + j0_off).to_f32(), 0.0f32, (src_len - 1u64).to_f32())
+
+    // Fill any unvisited entries cleanly
+    i = 1u64
+    while i < ref_len {
+        if raw_map[i] < 0.0f32 {
+            raw_map[i] = clamp_f32(raw_map[i - 1u64] + 1.0f32, 0.0f32, (src_len - 1u64).to_f32())
+        }
+        i += 1u64
+    }
+
+    // Step 4: Crisp onset-preserving smoothing!
+    // Gentle 25% linear relaxation inside short single-syllable vowels + tight 5-tap Gaussian (10ms radius)
+    let smooth_map = std.Vec.with_capacity(ref_len)
+    i = 0u64
+    while i < ref_len {
+        smooth_map.push(raw_map[i])
+        i += 1u64
+    }
+
+    let vi: u64 = 0u64
+    while vi < ref_len {
+        if ref_zones[vi] != ZONE_VOWEL {
+            vi += 1u64
+            continue
+        }
+        let vs = vi
+        while vi < ref_len && ref_zones[vi] == ZONE_VOWEL {
+            vi += 1u64
+        }
+        let ve = vi
+        let vlen = ve - vs
+        if vlen >= 8u64 && vlen <= 180u64 {
+            let y0 = raw_map[vs]
+            let y1 = raw_map[ve - 1u64]
+            let span_f = (vlen - 1u64).to_f32()
+            let k_v = vs
+            while k_v < ve {
+                let u = (k_v - vs).to_f32() / span_f
+                let lin = y0 + u * (y1 - y0)
+                smooth_map[k_v] = 0.45f32 * raw_map[k_v] + 0.55f32 * lin
+                k_v += 1u64
+            }
+        }
+    }
+
+    let tmp_map = std.Vec.with_capacity(ref_len)
+    let weights5: [f32; 5] = [0.06f32, 0.24f32, 0.40f32, 0.24f32, 0.06f32]
+    i = 0u64
+    while i < ref_len {
+        let acc = 0.0f32
+        let wsum = 0.0f32
+        let d: i32 = -2i32
+        while d <= 2i32 {
+            let idx = i.to_i32() + d
+            let cl = if idx < 0i32 {
+                0u64
+            } else if idx >= ref_len.to_i32() {
+                ref_len - 1u64
+            } else {
+                idx.to_u64()
+            }
+            let w = weights5[(d + 2i32).to_u64()]
+            acc += smooth_map[cl] * w
+            wsum += w
+            d += 1i32
+        }
+        tmp_map.push(acc / wsum)
+        i += 1u64
+    }
+    i = 0u64
+    while i < ref_len {
+        smooth_map[i] = tmp_map[i]
+        i += 1u64
+    }
+
+    // Step 5: Smooth Consonant-vs-Vowel Tightness with soft-knee musical pocket!
+    // Prevents sudden alpha jumps at consonant edges while locking large 40..250ms drifts tightly.
+    let alpha_buf = std.Vec.with_capacity(ref_len)
+    i = 0u64
+    while i < ref_len {
+        let mapped_j = smooth_map[i]
+        let s_idx = clamp_f32(mapped_j, 0.0f32, (src_len - 1u64).to_f32()).to_u64()
+        let is_cons = ref_zones[i] == ZONE_CONSONANT || src_zones[s_idx] == ZONE_CONSONANT
+        alpha_buf.push(if is_cons { c_tight } else { v_tight })
+        i += 1u64
+    }
+
+    // Smooth alpha over +/- 3 frames so vowel ramps seamlessly into consonant tightness
+    i = 0u64
+    while i < ref_len {
+        let a_sum = 0.0f32
+        let a_cnt = 0.0f32
+        let d: i32 = -3i32
+        while d <= 3i32 {
+            let idx = i.to_i32() + d
+            if idx >= 0i32 && idx < ref_len.to_i32() {
+                a_sum += alpha_buf[idx.to_u64()]
+                a_cnt += 1.0f32
+            }
+            d += 1i32
+        }
+        let alpha = a_sum / a_cnt
+        let id_j = clamp_f32(i.to_f32(), 0.0f32, (src_len - 1u64).to_f32())
+        let mapped_j = smooth_map[i]
+        let diff = mapped_j - id_j
+        let adiff = abs_f32(diff)
+        let eff_shift = if alpha <= 0.001f32 {
+            0.0f32
+        } else if alpha >= 0.999f32 {
+            diff
+        } else {
+            let lin_resid = (1.0f32 - alpha) * adiff
+            let max_resid = (1.0f32 - alpha) * 5.0f32
+            let blend = clamp_f32((alpha - 0.40f32) / 0.45f32, 0.0f32, 1.0f32)
+            let capped_resid = if lin_resid > max_resid { max_resid } else { lin_resid }
+            let resid = lin_resid * (1.0f32 - blend) + capped_resid * blend
+            let mag = if adiff > resid { adiff - resid } else { 0.0f32 }
+            if diff >= 0.0f32 { mag } else { -mag }
+        }
+        out_map_src[i] = clamp_f32(id_j + eff_shift, 0.0f32, (src_len - 1u64).to_f32())
+        i += 1u64
+    }
+
+    // Step 6: Enforce STRICT 1:1 rigid slope across every detected consonant span,
+    // natural vocal stretch bounds [0.56 .. 1.78] across vowels, and flexible pause bounds in silence!
+    let max_src = (src_len - 1u64).to_f32()
+    out_map_src[0u64] = clamp_f32(out_map_src[0u64], 0.0f32, max_src)
+    i = 1u64
+    while i < ref_len {
+        let prev = out_map_src[i - 1u64]
+        let prev_u = clamp_f32(prev, 0.0f32, max_src).to_u64()
+        let delta = out_map_src[i] - prev
+        if src_zones[prev_u] == ZONE_CONSONANT {
+            // Rigid 1:1 translation across unvoiced consonant bursts (T/S/K/P/F/CH)!
+            delta = 1.0f32
+        } else if ref_zones[i] == ZONE_SILENCE && src_zones[prev_u] == ZONE_SILENCE {
+            delta = clamp_f32(delta, 0.0f32, 2.5f32)
+        } else {
+            delta = clamp_f32(delta, 0.56f32, 1.78f32)
+        }
+        out_map_src[i] = clamp_f32(prev + delta, 0.0f32, max_src)
+        i += 1u64
+    }
+
+    ref_len
+}

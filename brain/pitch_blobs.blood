@@ -1,0 +1,224 @@
+/// Melodyne-style F0 pitch smoother, vibrato/drift decomposer, and note blob segmenter.
+namespace nova_align_brain
+
+priv fn sort5(mut a: [f32; 5], count: u64) -> f32 {
+    if count == 0u64 {
+        return 0.0f32
+    }
+    let i: u64 = 0u64
+    while i < count {
+        let j: u64 = i + 1u64
+        while j < count {
+            if a[j] < a[i] {
+                let tmp = a[i]
+                a[i] = a[j]
+                a[j] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    a[count / 2u64]
+}
+
+/// Octave-error resistant median & continuity pitch smoother.
+/// Input `raw_midi[i] <= 0.0` indicates unvoiced.
+pub fn smooth_pitch_contour_impl(
+    raw_midi: [f32],
+    zones: [u8],
+    mut out_midi: [f32],
+) -> u64 {
+    let n = raw_midi.len()
+    if n == 0u64 || zones.len() < n || out_midi.len() < n {
+        return 0u64
+    }
+
+    // Pass 1: 5-frame median filter on voiced frames (kills single-frame octave jumps)
+    let i: u64 = 0u64
+    while i < n {
+        if zones[i] != ZONE_VOWEL || raw_midi[i] <= 0.0f32 {
+            out_midi[i] = 0.0f32
+        } else {
+            let buf: [f32; 5] = [0.0f32; 5]
+            let cnt: u64 = 0u64
+            let d: i32 = -2i32
+            while d <= 2i32 {
+                let idx = i.to_i32() + d
+                if idx >= 0i32 && idx < n.to_i32() {
+                    let v = raw_midi[idx.to_u64()]
+                    if v > 24.0f32 && v < 108.0f32 {
+                        buf[cnt] = v
+                        cnt += 1u64
+                    }
+                }
+                d += 1i32
+            }
+            out_midi[i] = if cnt >= 2u64 { sort5(mut buf, cnt) } else { raw_midi[i] }
+        }
+        i += 1u64
+    }
+
+    // Pass 2: Fold isolated +/-12 semitone octave flips back onto neighboring median
+    if n >= 3u64 {
+        i = 1u64
+        while i + 1u64 < n {
+            let cur = out_midi[i]
+            let prev = out_midi[i - 1u64]
+            if cur > 0.0f32 && prev > 0.0f32 {
+                let diff = cur - prev
+                if diff > 10.5f32 && diff < 13.5f32 {
+                    out_midi[i] = cur - 12.0f32
+                } else if diff < -10.5f32 && diff > -13.5f32 {
+                    out_midi[i] = cur + 12.0f32
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    n
+}
+
+/// Segment smoothed F0 contour into Melodyne-style note blobs.
+/// Writes `count` records of `BLOB_STRIDE = 8` floats into `out_blobs`:
+///   [0] start_frame (f32)
+///   [1] end_frame   (f32, exclusive)
+///   [2] median_midi (f32, continuous note center)
+///   [3] drift_cents (f32, end_pitch - start_pitch in cents across blob)
+///   [4] vib_rate_hz (f32, estimated vibrato oscillation rate in Hz, 0 if flat)
+///   [5] vib_depth_c (f32, estimated vibrato +/- depth in cents)
+///   [6] avg_rms_db  (f32)
+///   [7] zone_kind   (f32, 1.0 = voiced blob)
+pub fn segment_pitch_blobs_impl(
+    smooth_midi: [f32],
+    zones: [u8],
+    rms_db: [f32],
+    onset_flux: [f32],
+    hop_sec: f32,
+    mut out_blobs: [f32],
+) -> u64 {
+    let n = smooth_midi.len()
+    let max_blobs = out_blobs.len() / BLOB_STRIDE
+    if n == 0u64
+        || max_blobs == 0u64
+        || zones.len() < n
+        || rms_db.len() < n
+        || onset_flux.len() < n
+    {
+        return 0u64
+    }
+
+    let hop_s = if hop_sec > 0.0005f32 { hop_sec } else { 0.005f32 }
+    let min_blob_frames: u64 = 6u64 // ~30ms minimum vocal note blob
+    let blob_count: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < n && blob_count < max_blobs {
+        // Advance to start of voiced region
+        if smooth_midi[i] <= 0.0f32 || zones[i] != ZONE_VOWEL {
+            i += 1u64
+            continue
+        }
+
+        let start = i
+        let run_sum = smooth_midi[i]
+        let run_cnt: u64 = 1u64
+        i += 1u64
+
+        // Grow blob while pitch stays near running center & no consonant/strong re-attack splits it
+        while i < n {
+            let m = smooth_midi[i]
+            if m <= 0.0f32 || zones[i] != ZONE_VOWEL {
+                break
+            }
+            let center = run_sum / run_cnt.to_f32()
+            let jump = abs_f32(m - center)
+            // Split if pitch jumps >= 0.85 semitones for 2 consecutive frames
+            if jump >= 0.85f32 && run_cnt >= min_blob_frames {
+                let confirm = if i + 1u64 < n && smooth_midi[i + 1u64] > 0.0f32 {
+                    abs_f32(smooth_midi[i + 1u64] - center) >= 0.80f32
+                } else {
+                    true
+                }
+                if confirm {
+                    break
+                }
+            }
+            // Split on strong syllable re-articulation onset after >= 80ms
+            if run_cnt >= 16u64 && onset_flux[i] >= 2.6f32 {
+                break
+            }
+            run_sum += m
+            run_cnt += 1u64
+            i += 1u64
+        }
+
+        let end = i
+        if end - start < min_blob_frames {
+            continue
+        }
+
+        let len_u = end - start
+        let mean_midi = run_sum / len_u.to_f32()
+
+        // Compute drift (linear slope in cents across blob) + vibrato depth & rate
+        let mid_t = (len_u - 1u64).to_f32() * 0.5f32
+        let num = 0.0f32
+        let den = 1.0e-6f32
+        let rms_acc = 0.0f32
+        let k: u64 = 0u64
+        while k < len_u {
+            let t = k.to_f32() - mid_t
+            let dy = (smooth_midi[start + k] - mean_midi) * 100.0f32
+            num += t * dy
+            den += t * t
+            rms_acc += rms_db[start + k]
+            k += 1u64
+        }
+        let slope_per_frame = num / den
+        let drift_cents = clamp_f32(slope_per_frame * len_u.to_f32(), -200.0f32, 200.0f32)
+
+        // Detrended residual -> RMS vibrato depth + zero-crossing rate for vibrato Hz
+        let res_sq = 0.0f32
+        let zc_count: u64 = 0u64
+        let prev_res = 0.0f32
+        k = 0u64
+        while k < len_u {
+            let t = k.to_f32() - mid_t
+            let dy = (smooth_midi[start + k] - mean_midi) * 100.0f32
+            let res = dy - slope_per_frame * t
+            res_sq += res * res
+            if k > 0u64 && ((prev_res < 0.0f32 && res >= 0.0f32) || (prev_res > 0.0f32 && res <= 0.0f32)) {
+                zc_count += 1u64
+            }
+            prev_res = res
+            k += 1u64
+        }
+        let res_rms = std.f64.sqrt((res_sq / len_u.to_f32()).to_f64()).to_f32()
+        let vib_depth = clamp_f32(res_rms * 1.4142135f32, 0.0f32, 150.0f32)
+        let dur_sec = len_u.to_f32() * hop_s
+        let raw_vib_hz = if dur_sec > 0.12f32 && vib_depth >= 8.0f32 {
+            (zc_count.to_f32() * 0.5f32) / dur_sec
+        } else {
+            0.0f32
+        }
+        let vib_hz = if raw_vib_hz >= 3.0f32 && raw_vib_hz <= 9.5f32 {
+            raw_vib_hz
+        } else {
+            0.0f32
+        }
+
+        let base = blob_count * BLOB_STRIDE
+        out_blobs[base] = start.to_f32()
+        out_blobs[base + 1u64] = end.to_f32()
+        out_blobs[base + 2u64] = mean_midi
+        out_blobs[base + 3u64] = drift_cents
+        out_blobs[base + 4u64] = vib_hz
+        out_blobs[base + 5u64] = vib_depth
+        out_blobs[base + 6u64] = rms_acc / len_u.to_f32()
+        out_blobs[base + 7u64] = 1.0f32
+        blob_count += 1u64
+    }
+
+    blob_count
+}

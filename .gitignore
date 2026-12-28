@@ -1,0 +1,10 @@
+build/
+*.o
+*.a
+*.so
+*.clap
+*.wav
+*.mid
+*.novaalign
+.DS_Store
+__pycache__/

@@ -1,0 +1,108 @@
+/// C-ABI `@export` entry points for `nova_align_brain`.
+/// Linked statically into `nova-align-app` and `NOVAAlign.clap`.
+namespace nova_align_brain
+
+@export("nova_align_classify_zones")
+pub fn cabi_classify_zones(
+    rms_db: [f32],
+    hf_ratio: [f32],
+    zcr: [f32],
+    voiced_conf: [f32],
+    mut out_zones: [u8],
+) -> u64 {
+    classify_zones_impl(rms_db, hf_ratio, zcr, voiced_conf, mut out_zones)
+}
+
+@export("nova_align_solve_dtw")
+pub fn cabi_solve_dtw(
+    ref_feats: [f32],
+    ref_len: u64,
+    src_feats: [f32],
+    src_len: u64,
+    ref_zones: [u8],
+    src_zones: [u8],
+    max_shift_frames: i32,
+    consonant_tightness: f32,
+    vowel_tightness: f32,
+    mut out_map_src: [f32],
+) -> u64 {
+    solve_dtw_alignment_impl(
+        ref_feats,
+        ref_len,
+        src_feats,
+        src_len,
+        ref_zones,
+        src_zones,
+        max_shift_frames,
+        consonant_tightness,
+        vowel_tightness,
+        mut out_map_src,
+    )
+}
+
+@export("nova_align_smooth_pitch")
+pub fn cabi_smooth_pitch(
+    raw_midi: [f32],
+    zones: [u8],
+    mut out_midi: [f32],
+) -> u64 {
+    smooth_pitch_contour_impl(raw_midi, zones, mut out_midi)
+}
+
+@export("nova_align_segment_blobs")
+pub fn cabi_segment_blobs(
+    smooth_midi: [f32],
+    zones: [u8],
+    rms_db: [f32],
+    onset_flux: [f32],
+    hop_sec: f32,
+    mut out_blobs: [f32],
+) -> u64 {
+    segment_pitch_blobs_impl(smooth_midi, zones, rms_db, onset_flux, hop_sec, mut out_blobs)
+}
+
+@export("nova_align_snap_midi")
+@budget(max_heap_allocs: 0)
+pub fn cabi_snap_midi(midi: f32, root_pc: i32, scale_kind: i32) -> f32 {
+    snap_midi_to_scale(midi, root_pc, scale_kind)
+}
+
+@export("nova_align_harmony_midi")
+@budget(max_heap_allocs: 0)
+pub fn cabi_harmony_midi(midi: f32, root_pc: i32, scale_kind: i32, harmony_mode: i32) -> f32 {
+    compute_harmony_midi(midi, root_pc, scale_kind, harmony_mode)
+}
+
+@export("nova_align_classify_instrument_zones")
+pub fn cabi_classify_instrument_zones(
+    rms_db: [f32],
+    onset_flux: [f32],
+    hf_ratio: [f32],
+    mut out_zones: [u8],
+) -> u64 {
+    classify_instrument_zones_impl(rms_db, onset_flux, hf_ratio, mut out_zones)
+}
+
+@export("nova_align_segment_chords")
+pub fn cabi_segment_chords(
+    chroma_frames: [f32],
+    num_frames: u64,
+    rms_db: [f32],
+    zones: [u8],
+    key_root_pc: i32,
+    key_scale_kind: i32,
+    mut out_chords: [f32],
+) -> u64 {
+    segment_chords_impl(chroma_frames, num_frames, rms_db, zones, key_root_pc, key_scale_kind, mut out_chords)
+}
+
+@export("nova_align_score_comp_region")
+@budget(max_heap_allocs: 0)
+pub fn cabi_score_comp_region(
+    in_key_ratio: f32,
+    mean_lag_ms: f32,
+    snr_db: f32,
+    peak_lin: f32,
+) -> f32 {
+    score_comp_region_impl(in_key_ratio, mean_lag_ms, snr_db, peak_lin)
+}

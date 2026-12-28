@@ -1,0 +1,251 @@
+/// Unit tests and invariant proofs for `nova_align_brain`.
+namespace nova_align_brain
+
+test "1. scale snapping snaps out-of-key pitch cleanly in C minor and F major" {
+    // C minor (root=0, SCALE_MINOR): E (64) -> Eb (63) or F (65)
+    let s1 = snap_midi_to_scale(63.4f32, 0i32, SCALE_MINOR)
+    assert s1 == 63.0f32
+    let s2 = snap_midi_to_scale(64.2f32, 0i32, SCALE_MINOR)
+    assert s2 == 63.0f32 || s2 == 65.0f32
+    // F major (root=5, SCALE_MAJOR): B (71) is out of key -> Bb (70) or C (72)
+    let s3 = snap_midi_to_scale(70.3f32, 5i32, SCALE_MAJOR)
+    assert s3 == 70.0f32
+}
+
+test "2. diatonic harmony shifts +3rd and -3rd in C minor accurately" {
+    // C4 (60) +3rd in C minor -> Eb4 (63)
+    let h1 = compute_harmony_midi(60.0f32, 0i32, SCALE_MINOR, HARM_THIRD_UP)
+    assert abs_f32(h1 - 63.0f32) < 0.01f32
+    // D4 (62) +3rd in C minor -> F4 (65)
+    let h2 = compute_harmony_midi(62.0f32, 0i32, SCALE_MINOR, HARM_THIRD_UP)
+    assert abs_f32(h2 - 65.0f32) < 0.01f32
+    // Eb4 (63) +3rd in C minor -> G4 (67) (major 3rd inside minor key!)
+    let h3 = compute_harmony_midi(63.0f32, 0i32, SCALE_MINOR, HARM_THIRD_UP)
+    assert abs_f32(h3 - 67.0f32) < 0.01f32
+    // G4 (67) +5th in C minor -> D5 (74)
+    let h4 = compute_harmony_midi(67.0f32, 0i32, SCALE_MINOR, HARM_FIFTH_UP)
+    assert abs_f32(h4 - 74.0f32) < 0.01f32
+    // Octave down preserves micro-cents
+    let h5 = compute_harmony_midi(60.25f32, 0i32, SCALE_MINOR, HARM_OCTAVE_DOWN)
+    assert abs_f32(h5 - 48.25f32) < 0.01f32
+}
+
+test "3. three-zone syllable classifier distinguishes silence, vowel, and unvoiced S/T consonant" {
+    let rms: [f32; 20] = [
+        -75.0f32, -74.0f32, -73.0f32, -72.0f32,
+        -18.0f32, -16.0f32, -15.0f32, -15.0f32, -16.0f32, -17.0f32,
+        -22.0f32, -20.0f32, -21.0f32, -23.0f32, -25.0f32,
+        -72.0f32, -74.0f32, -75.0f32, -75.0f32, -76.0f32
+    ]
+    let hf: [f32; 20] = [
+        0.1f32, 0.1f32, 0.1f32, 0.1f32,
+        0.12f32, 0.10f32, 0.11f32, 0.10f32, 0.12f32, 0.14f32,
+        0.72f32, 0.78f32, 0.80f32, 0.75f32, 0.68f32,
+        0.1f32, 0.1f32, 0.1f32, 0.1f32, 0.1f32
+    ]
+    let zcr: [f32; 20] = [
+        0.02f32, 0.02f32, 0.02f32, 0.02f32,
+        0.06f32, 0.05f32, 0.05f32, 0.06f32, 0.06f32, 0.07f32,
+        0.35f32, 0.40f32, 0.42f32, 0.38f32, 0.30f32,
+        0.02f32, 0.02f32, 0.02f32, 0.02f32, 0.02f32
+    ]
+    let vc: [f32; 20] = [
+        0.05f32, 0.05f32, 0.05f32, 0.05f32,
+        0.85f32, 0.90f32, 0.92f32, 0.91f32, 0.88f32, 0.82f32,
+        0.10f32, 0.08f32, 0.07f32, 0.09f32, 0.12f32,
+        0.05f32, 0.05f32, 0.05f32, 0.05f32, 0.05f32
+    ]
+    let zones: [u8; 20] = [0u8; 20]
+    let n = cabi_classify_zones(rms, hf, zcr, vc, mut zones)
+    assert n == 20u64
+    assert zones[0u64] == ZONE_SILENCE
+    assert zones[5u64] == ZONE_VOWEL
+    assert zones[7u64] == ZONE_VOWEL
+    assert zones[11u64] == ZONE_CONSONANT
+    assert zones[12u64] == ZONE_CONSONANT
+    assert zones[18u64] == ZONE_SILENCE
+}
+
+test "4. DTW alignment locks shifted take and keeps unvoiced consonant span strictly 1:1 rigid" {
+    // 60 frames (~300ms): ref has consonant at 40..46, src is delayed by +6 frames (consonant at 46..52)
+    let ref_f: [f32; 360] = [0.0f32; 360]
+    let src_f: [f32; 360] = [0.0f32; 360]
+    let ref_z: [u8; 60] = [ZONE_VOWEL; 60]
+    let src_z: [u8; 60] = [ZONE_VOWEL; 60]
+
+    let i: u64 = 0u64
+    while i < 60u64 {
+        // Word onset at ref=10, src=16
+        if i == 10u64 { ref_f[i * 6u64 + 3u64] = 3.0f32 }
+        if i == 16u64 { src_f[i * 6u64 + 3u64] = 3.0f32 }
+        // Vowel body
+        if i >= 10u64 && i < 40u64 { ref_f[i * 6u64] = 2.0f32 }
+        if i >= 16u64 && i < 46u64 { src_f[i * 6u64] = 2.0f32 }
+        // Consonant release T/S burst
+        if i >= 40u64 && i < 46u64 {
+            ref_z[i] = ZONE_CONSONANT
+            ref_f[i * 6u64 + 2u64] = 3.5f32
+            ref_f[i * 6u64 + 4u64] = 2.5f32
+        }
+        if i >= 46u64 && i < 52u64 {
+            src_z[i] = ZONE_CONSONANT
+            src_f[i * 6u64 + 2u64] = 3.5f32
+            src_f[i * 6u64 + 4u64] = 2.5f32
+        }
+        i += 1u64
+    }
+
+    let map_out: [f32; 60] = [0.0f32; 60]
+    let n = cabi_solve_dtw(ref_f, 60u64, src_f, 60u64, ref_z, src_z, 20i32, 1.0f32, 1.0f32, mut map_out)
+    assert n == 60u64
+    // At ref frame 42 (middle of T/S burst), src should map near 48 (+/- 2.5 frames)
+    assert abs_f32(map_out[42u64] - 48.0f32) < 2.5f32
+    // Verify monotonic non-decreasing and strict 1.0 slope whenever inside src consonant span
+    let k: u64 = 1u64
+    while k < 60u64 {
+        assert map_out[k] >= map_out[k - 1u64]
+        let prev_u = clamp_f32(map_out[k - 1u64], 0.0f32, 59.0f32).to_u64()
+        if src_z[prev_u] == ZONE_CONSONANT && map_out[k - 1u64] < 58.0f32 {
+            assert abs_f32((map_out[k] - map_out[k - 1u64]) - 1.0f32) < 0.01f32
+        }
+        k += 1u64
+    }
+}
+
+test "5. pitch smoother removes octave glitch and segments two distinct vocal note blobs" {
+    let raw: [f32; 40] = [0.0f32; 40]
+    let z: [u8; 40] = [ZONE_VOWEL; 40]
+    let rms: [f32; 40] = [-16.0f32; 40]
+    let onset: [f32; 40] = [0.1f32; 40]
+
+    let i: u64 = 0u64
+    while i < 18u64 {
+        raw[i] = 60.0f32
+        i += 1u64
+    }
+    raw[9u64] = 72.0f32 // single-frame octave glitch!
+    // 2 frames silence/consonant gap
+    z[18u64] = ZONE_CONSONANT
+    z[19u64] = ZONE_CONSONANT
+    i = 20u64
+    while i < 40u64 {
+        raw[i] = 64.0f32
+        i += 1u64
+    }
+
+    let sm: [f32; 40] = [0.0f32; 40]
+    let ns = cabi_smooth_pitch(raw, z, mut sm)
+    assert ns == 40u64
+    assert abs_f32(sm[9u64] - 60.0f32) < 0.1f32
+
+    let blobs: [f32; 64] = [0.0f32; 64]
+    let nb = cabi_segment_blobs(sm, z, rms, onset, 0.005f32, mut blobs)
+    assert nb == 2u64
+    assert abs_f32(blobs[2u64] - 60.0f32) < 0.1f32
+    assert abs_f32(blobs[BLOB_STRIDE + 2u64] - 64.0f32) < 0.1f32
+}
+
+test "6. polyphonic chord detector identifies F5, Am, and Cmaj7 cleanly from chroma" {
+    let conf: [f32; 1] = [0.0f32; 1]
+    // F5 (F=5, C=0) in F major (root=5)
+    let c_f5: [f32; 12] = [0.85f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let r1 = match_chord_frame(c_f5, 0u64, 5i32, SCALE_MAJOR, mut conf)
+    assert (r1 >> 8i32) == 5i32
+    assert (r1 & 0xFFi32) == CHORD_POWER5
+
+    // A minor (A=9, C=0, E=4) in C major
+    let c_am: [f32; 12] = [0.9f32, 0.0f32, 0.0f32, 0.0f32, 0.85f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32]
+    let r2 = match_chord_frame(c_am, 0u64, 0i32, SCALE_MAJOR, mut conf)
+    assert (r2 >> 8i32) == 9i32
+    assert (r2 & 0xFFi32) == CHORD_MIN
+
+    // Cmaj7 (C=0, E=4, G=7, B=11)
+    let c_cmaj7: [f32; 12] = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.9f32, 0.0f32, 0.0f32, 0.9f32, 0.0f32, 0.0f32, 0.0f32, 0.85f32]
+    let r3 = match_chord_frame(c_cmaj7, 0u64, 0i32, SCALE_MAJOR, mut conf)
+    assert (r3 >> 8i32) == 0i32
+    assert (r3 & 0xFFi32) == CHORD_MAJ7
+}
+
+test "7. instrument pick-transient classifier and swipe-comp scorer invariants" {
+    let rms: [f32; 12] = [-70.0f32, -70.0f32, -12.0f32, -14.0f32, -16.0f32, -18.0f32, -19.0f32, -20.0f32, -21.0f32, -22.0f32, -70.0f32, -70.0f32]
+    let flux: [f32; 12] = [0.0f32, 0.0f32, 2.8f32, 0.4f32, 0.1f32, 0.1f32, 0.1f32, 0.1f32, 0.1f32, 0.1f32, 0.0f32, 0.0f32]
+    let hf: [f32; 12] = [0.1f32, 0.1f32, 0.45f32, 0.30f32, 0.25f32, 0.22f32, 0.20f32, 0.18f32, 0.16f32, 0.15f32, 0.1f32, 0.1f32]
+    let zones: [u8; 12] = [0u8; 12]
+    let n = cabi_classify_instrument_zones(rms, flux, hf, mut zones)
+    assert n == 12u64
+    assert zones[0u64] == INST_SILENCE
+    assert zones[2u64] == INST_PICK_TRANSIENT
+    assert zones[6u64] == INST_SUSTAIN
+
+    let s_good = cabi_score_comp_region(0.95f32, 8.0f32, 32.0f32, 0.72f32)
+    let s_bad = cabi_score_comp_region(0.60f32, 90.0f32, 18.0f32, 1.00f32)
+    assert s_good > 85.0f32
+    assert s_good > s_bad + 30.0f32
+}
+
+test "8. symmetric DTW has zero negative-drift bias on timbre-mismatched falsetto and locks 150ms late T/S" {
+    // 120 frames (600ms): ref has constant vowel with spectral offset vs src (simulating falsetto vs chest!)
+    // Identical timing (lag=0) must NOT drift negative even when local_d is large!
+    let ref_f: [f32; 720] = [0.0f32; 720]
+    let src_f: [f32; 720] = [0.0f32; 720]
+    let ref_z: [u8; 120] = [ZONE_VOWEL; 120]
+    let src_z: [u8; 120] = [ZONE_VOWEL; 120]
+
+    let i: u64 = 0u64
+    while i < 120u64 {
+        ref_f[i * 6u64] = 1.5f32
+        src_f[i * 6u64] = 1.5f32
+        // Deliberately mismatch em & eh spectral tilt (simulating falsetto vs chest)
+        ref_f[i * 6u64 + 1u64] = -1.0f32
+        src_f[i * 6u64 + 1u64] = 1.8f32
+        ref_f[i * 6u64 + 2u64] = -0.8f32
+        src_f[i * 6u64 + 2u64] = 2.0f32
+        if i == 20u64 || i == 70u64 {
+            ref_f[i * 6u64 + 3u64] = 3.5f32
+            src_f[i * 6u64 + 3u64] = 3.5f32
+        }
+        i += 1u64
+    }
+    let map_zero: [f32; 120] = [0.0f32; 120]
+    let n0 = cabi_solve_dtw(ref_f, 120u64, src_f, 120u64, ref_z, src_z, 40i32, 0.95f32, 0.80f32, mut map_zero)
+    assert n0 == 120u64
+    // Must remain dead-on zero lag (within +/- 1.5 frames across entire phrase!)
+    assert abs_f32(map_zero[20u64] - 20.0f32) < 1.5f32
+    assert abs_f32(map_zero[70u64] - 70.0f32) < 1.5f32
+    assert abs_f32(map_zero[100u64] - 100.0f32) < 2.0f32
+
+    // Now test 150ms (+30 frame) late T/S consonant ending:
+    let rf2: [f32; 720] = [0.0f32; 720]
+    let sf2: [f32; 720] = [0.0f32; 720]
+    let rz2: [u8; 120] = [ZONE_SILENCE; 120]
+    let sz2: [u8; 120] = [ZONE_SILENCE; 120]
+    i = 0u64
+    while i < 120u64 {
+        if i >= 10u64 && i < 65u64 {
+            rz2[i] = ZONE_VOWEL
+            rf2[i * 6u64] = 2.0f32
+            if i == 10u64 { rf2[i * 6u64 + 3u64] = 3.5f32 }
+        }
+        if i >= 65u64 && i < 72u64 {
+            rz2[i] = ZONE_CONSONANT
+            rf2[i * 6u64 + 2u64] = 3.5f32
+            rf2[i * 6u64 + 4u64] = 3.0f32
+        }
+        if i >= 12u64 && i < 95u64 {
+            sz2[i] = ZONE_VOWEL
+            sf2[i * 6u64] = 2.0f32
+            if i == 12u64 { sf2[i * 6u64 + 3u64] = 3.5f32 }
+        }
+        if i >= 95u64 && i < 102u64 {
+            sz2[i] = ZONE_CONSONANT
+            sf2[i * 6u64 + 2u64] = 3.5f32
+            sf2[i * 6u64 + 4u64] = 3.0f32
+        }
+        i += 1u64
+    }
+    let map_late: [f32; 120] = [0.0f32; 120]
+    let n1 = cabi_solve_dtw(rf2, 120u64, sf2, 120u64, rz2, sz2, 45i32, 0.96f32, 0.80f32, mut map_late)
+    assert n1 == 120u64
+    // Ref consonant midpoint (68) must map near Src consonant midpoint (98) within +/- 3 frames (15ms)!
+    assert abs_f32(map_late[68u64] - 98.0f32) < 3.0f32
+}

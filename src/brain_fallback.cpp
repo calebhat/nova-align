@@ -1,0 +1,517 @@
+// Pure C++20 drop-in fallback for `brain/nova_align_brain.h`.
+// Used automatically when the Blood v0.0.24 toolchain is not installed (or USE_BLOOD=0),
+// so anyone on Linux can clone and build NOVA Align with standard g++/clang++ in one command.
+
+#include "nova_align_brain.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+namespace {
+
+constexpr uint8_t ZONE_SILENCE = 0;
+constexpr uint8_t ZONE_VOWEL = 1;
+constexpr uint8_t ZONE_CONSONANT = 2;
+constexpr uint8_t ZONE_BREATH = 3;
+
+constexpr uint16_t MASK_CHROMATIC = 0x0FFFu;
+constexpr uint16_t MASK_MAJOR = 0x0AB5u;
+constexpr uint16_t MASK_MINOR = 0x05ADu;
+constexpr uint16_t MASK_HARMONIC_MINOR = 0x09ADu;
+constexpr uint16_t MASK_DORIAN = 0x06ADu;
+constexpr uint16_t MASK_MIXOLYDIAN = 0x06B5u;
+constexpr uint16_t MASK_PENT_MAJOR = 0x0295u;
+constexpr uint16_t MASK_PENT_MINOR = 0x04A9u;
+
+inline int mod12(int n) {
+    int r = n % 12;
+    return r < 0 ? r + 12 : r;
+}
+
+inline uint16_t scale_mask(int32_t sk) {
+    switch (sk) {
+        case 1: return MASK_MAJOR;
+        case 2: return MASK_MINOR;
+        case 3: return MASK_HARMONIC_MINOR;
+        case 4: return MASK_DORIAN;
+        case 5: return MASK_MIXOLYDIAN;
+        case 6: return MASK_PENT_MAJOR;
+        case 7: return MASK_PENT_MINOR;
+        default: return MASK_CHROMATIC;
+    }
+}
+
+inline bool is_in_scale(int pc, int32_t root_pc, int32_t sk) {
+    int rel = mod12(pc - root_pc);
+    return (scale_mask(sk) & (1u << rel)) != 0u;
+}
+
+inline uint16_t chord_mask(int q) {
+    static constexpr uint16_t MASKS[10] = {
+        0x0091u, 0x0089u, 0x0081u, 0x0891u, 0x0489u,
+        0x0491u, 0x0085u, 0x00A1u, 0x0049u, 0x0111u
+    };
+    return (q >= 0 && q < 10) ? MASKS[q] : 0x0091u;
+}
+
+inline float feat_dist(const float* rf, size_t ri, const float* sf, size_t si) {
+    const float* a = rf + ri * 6;
+    const float* b = sf + si * 6;
+    float s = 0.0f;
+    for (int k = 0; k < 6; ++k) {
+        float d = a[k] - b[k];
+        s += d * d;
+    }
+    return std::sqrt(s);
+}
+
+} // namespace
+
+extern "C" {
+
+int32_t blood_thread_enter(void) { return 0; }
+void blood_thread_leave(void) {}
+int32_t blood_last_trap_code(void) { return 0; }
+const char* blood_last_trap_msg(void) { return ""; }
+int32_t blood_cdylib_last_trap(void) { return 0; }
+
+float nova_align_snap_midi(float midi, int32_t root_pc, int32_t scale_kind) {
+    if (midi <= 0.0f) return 0.0f;
+    if (scale_mask(scale_kind) == MASK_CHROMATIC) return std::round(midi);
+    int center = static_cast<int>(std::round(midi));
+    int best = center;
+    float best_d = 999.0f;
+    for (int d = -6; d <= 6; ++d) {
+        int c = center + d;
+        if (c >= 12 && c <= 120 && is_in_scale(c, root_pc, scale_kind)) {
+            float dist = std::abs(midi - static_cast<float>(c));
+            if (dist < best_d) { best_d = dist; best = c; }
+        }
+    }
+    return static_cast<float>(best);
+}
+
+float nova_align_harmony_midi(float midi, int32_t root_pc, int32_t scale_kind, int32_t harmony_mode) {
+    if (midi <= 0.0f) return 0.0f;
+    if (harmony_mode == 7) return std::clamp(midi + 12.0f, 12.0f, 120.0f);
+    if (harmony_mode == 8) return std::clamp(midi - 12.0f, 12.0f, 120.0f);
+    int steps = 0;
+    switch (harmony_mode) {
+        case 1: steps = 2; break;
+        case 2: steps = -2; break;
+        case 3: steps = 4; break;
+        case 4: steps = -4; break;
+        case 5: steps = 5; break;
+        case 6: steps = -5; break;
+        default: return midi;
+    }
+    float snapped = nova_align_snap_midi(midi, root_pc, scale_kind);
+    float frac = midi - snapped;
+    int cur = static_cast<int>(snapped);
+    int dir = steps > 0 ? 1 : -1;
+    int rem = std::abs(steps);
+    int moved = 0;
+    for (int s = 0; s < 48 && moved < rem; ++s) {
+        cur = std::clamp(cur + dir, 12, 120);
+        if (is_in_scale(cur, root_pc, scale_kind)) ++moved;
+    }
+    return static_cast<float>(cur) + frac;
+}
+
+uint64_t nova_align_classify_zones(
+    const float* rms_db, size_t n,
+    const float* hf_ratio, size_t hf_len,
+    const float* zcr, size_t zcr_len,
+    const float* vc, size_t vc_len,
+    uint8_t* out_zones, size_t out_len
+) {
+    if (n == 0 || hf_len < n || zcr_len < n || vc_len < n || out_len < n) return 0;
+    std::vector<float> sr(rms_db, rms_db + n);
+    std::sort(sr.begin(), sr.end());
+    float p20 = sr[n / 5];
+    float p98 = sr[(n * 98) / 100];
+    float sil_thr = std::max(p20 + 6.0f, p98 - 36.0f);
+    sil_thr = std::clamp(sil_thr, -64.0f, p98 - 14.0f);
+    float breath_ceil = p98 - 22.0f;
+
+    for (size_t i = 0; i < n; ++i) {
+        float d = rms_db[i], hf = hf_ratio[i], z = zcr[i], v = vc[i];
+        if (d < sil_thr) out_zones[i] = ZONE_SILENCE;
+        else if (v >= 0.48f && hf < 0.62f && z < 0.28f) out_zones[i] = ZONE_VOWEL;
+        else if ((hf >= 0.36f || z >= 0.16f) && d >= sil_thr + 4.0f) {
+            if (v >= 0.68f && hf < 0.50f) out_zones[i] = ZONE_VOWEL;
+            else if (d < breath_ceil && hf < 0.44f && z < 0.22f) out_zones[i] = ZONE_BREATH;
+            else out_zones[i] = ZONE_CONSONANT;
+        } else if (v >= 0.34f && d >= breath_ceil) out_zones[i] = ZONE_VOWEL;
+        else out_zones[i] = ZONE_BREATH;
+    }
+    for (size_t k = 1; k + 1 < n; ++k) {
+        if (out_zones[k - 1] == out_zones[k + 1] && out_zones[k] != out_zones[k - 1]) out_zones[k] = out_zones[k - 1];
+    }
+    for (size_t k = 1; k + 1 < n; ++k) {
+        if (out_zones[k] == ZONE_BREATH && (hf_ratio[k] >= 0.32f || zcr[k] >= 0.15f) &&
+            (out_zones[k - 1] == ZONE_VOWEL || out_zones[k + 1] == ZONE_VOWEL)) {
+            out_zones[k] = ZONE_CONSONANT;
+        }
+    }
+    return n;
+}
+
+uint64_t nova_align_classify_instrument_zones(
+    const float* rms_db, size_t n,
+    const float* onset_flux, size_t on_len,
+    const float* hf_ratio, size_t hf_len,
+    uint8_t* out_zones, size_t out_len
+) {
+    if (n == 0 || on_len < n || hf_len < n || out_len < n) return 0;
+    std::vector<float> sr(rms_db, rms_db + n);
+    std::sort(sr.begin(), sr.end());
+    float p20 = sr[n / 5];
+    float p98 = sr[(n * 98) / 100];
+    float sil_thr = std::clamp(std::max(p20 + 6.0f, p98 - 38.0f), -64.0f, p98 - 14.0f);
+    for (size_t i = 0; i < n; ++i) {
+        if (rms_db[i] < sil_thr) out_zones[i] = 0;
+        else if (onset_flux[i] >= 1.55f && rms_db[i] >= sil_thr + 6.0f) out_zones[i] = 2;
+        else if (hf_ratio[i] < 0.08f && rms_db[i] < p98 - 18.0f) out_zones[i] = 3;
+        else out_zones[i] = 1;
+    }
+    for (size_t k = n; k-- > 2;) {
+        if (out_zones[k - 1] == 2 && rms_db[k] >= sil_thr) out_zones[k] = 2;
+    }
+    return n;
+}
+
+uint64_t nova_align_solve_dtw(
+    const float* ref_feats, size_t ref_feats_len, uint64_t ref_len,
+    const float* src_feats, size_t src_feats_len, uint64_t src_len,
+    const uint8_t* ref_zones, size_t ref_zones_len,
+    const uint8_t* src_zones, size_t src_zones_len,
+    int32_t max_shift_frames,
+    float consonant_tightness,
+    float vowel_tightness,
+    float* out_map_src, size_t out_len
+) {
+    if (ref_len < 4 || src_len < 4 || ref_feats_len < ref_len * 6 || src_feats_len < src_len * 6 ||
+        ref_zones_len < ref_len || src_zones_len < src_len || out_len < ref_len) return 0;
+
+    float c_tight = std::clamp(consonant_tightness, 0.0f, 1.0f);
+    float v_tight = std::clamp(vowel_tightness, 0.0f, 1.0f);
+    int band = std::clamp(max_shift_frames, 8, 120);
+    size_t stride = static_cast<size_t>(2 * band + 1);
+
+    int best_lag = 0;
+    float best_corr = -1e20f;
+    int lag_lim = std::min(band, 60);
+    for (int lag = -lag_lim; lag <= lag_lim; ++lag) {
+        float de = 0, d_o = 0, nre = 1e-6f, nse = 1e-6f, nro = 1e-6f, nso = 1e-6f;
+        for (uint64_t i = 0; i < ref_len; i += 2) {
+            int sj = static_cast<int>(i) + lag;
+            if (sj >= 0 && sj < static_cast<int>(src_len)) {
+                float re = ref_feats[i * 6], se = src_feats[sj * 6];
+                float ro = ref_feats[i * 6 + 3], so = src_feats[sj * 6 + 3];
+                de += re * se; nre += re * re; nse += se * se;
+                d_o += ro * so; nro += ro * ro; nso += so * so;
+            }
+        }
+        float sc = 0.45f * (de / std::sqrt(nre * nse)) + 0.55f * (d_o / std::sqrt(nro * nso));
+        if (sc > best_corr) { best_corr = sc; best_lag = lag; }
+    }
+
+    constexpr float INF = 1e20f;
+    std::vector<float> dp_prev(stride, INF), dp_curr(stride, INF), dp_prev2(stride, INF);
+    std::vector<uint8_t> bt(ref_len * stride, 0);
+
+    int start_lim = std::min(band, 24);
+    for (int off = -start_lim; off <= start_lim; ++off) {
+        int j = best_lag + off;
+        if (j >= 0 && j < static_cast<int>(src_len)) {
+            size_t slot = static_cast<size_t>(off + band);
+            dp_prev[slot] = feat_dist(ref_feats, 0, src_feats, static_cast<size_t>(j)) + 0.015f * std::abs(off);
+        }
+    }
+
+    const float pen_warp = 0.055f;
+    for (uint64_t i = 1; i < ref_len; ++i) {
+        int jc = best_lag + static_cast<int>(i);
+        uint8_t rz = ref_zones[i];
+        std::fill(dp_curr.begin(), dp_curr.end(), INF);
+        for (int off = -band; off <= band; ++off) {
+            int j = jc + off;
+            if (j < 0 || j >= static_cast<int>(src_len)) continue;
+            size_t ju = static_cast<size_t>(j);
+            size_t slot = static_cast<size_t>(off + band);
+            uint8_t sz = src_zones[ju];
+
+            float ld = (rz == ZONE_SILENCE && sz == ZONE_SILENCE) ? 0.0f : feat_dist(ref_feats, i, src_feats, ju);
+            if (rz == ZONE_CONSONANT && sz == ZONE_CONSONANT) ld *= 0.50f;
+            else if ((rz == ZONE_CONSONANT && sz == ZONE_VOWEL) || (rz == ZONE_VOWEL && sz == ZONE_CONSONANT)) ld += 1.8f;
+            else if ((rz == ZONE_SILENCE && sz == ZONE_VOWEL) || (rz == ZONE_VOWEL && sz == ZONE_SILENCE)) ld += 1.4f;
+
+            float c_diag = dp_prev[slot] + ld;
+            float c_skip_s = (slot >= 1) ? (dp_prev[slot - 1] + ld + pen_warp) : INF;
+            float c_skip_r = (i >= 2 && slot + 1 < stride) ? (dp_prev2[slot + 1] + 2.0f * ld + pen_warp) : INF;
+            if (sz == ZONE_CONSONANT) { c_skip_s += 1.2f; c_skip_r += 1.2f; }
+
+            float best = c_diag; uint8_t mv = 1;
+            if (c_skip_s < best) { best = c_skip_s; mv = 2; }
+            if (c_skip_r < best) { best = c_skip_r; mv = 3; }
+            if (best < INF * 0.5f) {
+                dp_curr[slot] = best + 0.0004f * std::abs(off);
+                bt[i * stride + slot] = mv;
+            }
+        }
+        dp_prev2 = dp_prev;
+        dp_prev = dp_curr;
+    }
+
+    size_t best_end = static_cast<size_t>(band);
+    float best_cost = INF;
+    for (int off = -band; off <= band; ++off) {
+        size_t slot = static_cast<size_t>(off + band);
+        float c = dp_prev[slot] + 0.002f * std::abs(off);
+        if (c < best_cost) { best_cost = c; best_end = slot; }
+    }
+
+    std::vector<float> raw(ref_len, -1.0f);
+    uint64_t ci = ref_len - 1;
+    size_t cs = best_end;
+    float max_src = static_cast<float>(src_len - 1);
+    while (ci > 0) {
+        int cur_off = static_cast<int>(cs) - band;
+        float cj = std::clamp(static_cast<float>(best_lag + static_cast<int>(ci) + cur_off), 0.0f, max_src);
+        raw[ci] = cj;
+        uint8_t mv = bt[ci * stride + cs];
+        if (mv == 1) { --ci; }
+        else if (mv == 2) { --ci; if (cs > 0) --cs; }
+        else if (mv == 3 && ci >= 2) { raw[ci - 1] = std::clamp(cj - 0.5f, 0.0f, max_src); ci -= 2; if (cs + 1 < stride) ++cs; }
+        else { --ci; }
+    }
+    raw[0] = std::clamp(static_cast<float>(best_lag + static_cast<int>(cs) - band), 0.0f, max_src);
+    for (uint64_t i = 1; i < ref_len; ++i) {
+        if (raw[i] < 0.0f) raw[i] = std::clamp(raw[i - 1] + 1.0f, 0.0f, max_src);
+    }
+
+    std::vector<float> sm = raw;
+    for (uint64_t vi = 0; vi < ref_len;) {
+        if (ref_zones[vi] != ZONE_VOWEL) { ++vi; continue; }
+        uint64_t vs = vi;
+        while (vi < ref_len && ref_zones[vi] == ZONE_VOWEL) ++vi;
+        if (vi - vs >= 8) {
+            float y0 = raw[vs], y1 = raw[vi - 1], sp = static_cast<float>(vi - 1 - vs);
+            for (uint64_t k = vs; k < vi; ++k) {
+                float u = static_cast<float>(k - vs) / sp;
+                sm[k] = 0.35f * raw[k] + 0.65f * (y0 + u * (y1 - y0));
+            }
+        }
+    }
+
+    static constexpr float W[9] = {0.028f, 0.066f, 0.124f, 0.180f, 0.204f, 0.180f, 0.124f, 0.066f, 0.028f};
+    std::vector<float> tmp(ref_len);
+    for (uint64_t i = 0; i < ref_len; ++i) {
+        float acc = 0, ws = 0;
+        for (int d = -4; d <= 4; ++d) {
+            int idx = std::clamp(static_cast<int>(i) + d, 0, static_cast<int>(ref_len - 1));
+            acc += sm[idx] * W[d + 4];
+            ws += W[d + 4];
+        }
+        tmp[i] = acc / ws;
+    }
+
+    for (uint64_t i = 0; i < ref_len; ++i) {
+        float id_j = std::clamp(static_cast<float>(i), 0.0f, max_src);
+        float mj = tmp[i];
+        size_t si = static_cast<size_t>(std::clamp(mj, 0.0f, max_src));
+        bool is_c = (ref_zones[i] == ZONE_CONSONANT || src_zones[si] == ZONE_CONSONANT);
+        float alpha = is_c ? c_tight : v_tight;
+        out_map_src[i] = id_j + alpha * (mj - id_j);
+    }
+
+    out_map_src[0] = std::clamp(out_map_src[0], 0.0f, max_src);
+    for (uint64_t i = 1; i < ref_len; ++i) {
+        float prev = out_map_src[i - 1];
+        size_t pu = static_cast<size_t>(std::clamp(prev, 0.0f, max_src));
+        float delta = out_map_src[i] - prev;
+        delta = (src_zones[pu] == ZONE_CONSONANT) ? 1.0f : std::clamp(delta, 0.64f, 1.56f);
+        out_map_src[i] = std::clamp(prev + delta, 0.0f, max_src);
+    }
+    return ref_len;
+}
+
+uint64_t nova_align_smooth_pitch(const float* raw_midi, size_t n, const uint8_t* zones, size_t zlen, float* out_midi, size_t olen) {
+    if (n == 0 || zlen < n || olen < n) return 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (zones[i] != ZONE_VOWEL || raw_midi[i] <= 0.0f) {
+            out_midi[i] = 0.0f;
+            continue;
+        }
+        float buf[5]; int cnt = 0;
+        for (int d = -2; d <= 2; ++d) {
+            int idx = static_cast<int>(i) + d;
+            if (idx >= 0 && idx < static_cast<int>(n) && raw_midi[idx] > 24.0f && raw_midi[idx] < 108.0f) {
+                buf[cnt++] = raw_midi[idx];
+            }
+        }
+        if (cnt >= 2) {
+            for (int a = 0; a < cnt; ++a) {
+                for (int b = a + 1; b < cnt; ++b) {
+                    if (buf[b] < buf[a]) std::swap(buf[a], buf[b]);
+                }
+            }
+            out_midi[i] = buf[cnt / 2];
+        } else {
+            out_midi[i] = raw_midi[i];
+        }
+    }
+    for (size_t i = 1; i + 1 < n; ++i) {
+        if (out_midi[i] > 0.0f && out_midi[i - 1] > 0.0f) {
+            float diff = out_midi[i] - out_midi[i - 1];
+            if (diff > 10.5f && diff < 13.5f) out_midi[i] -= 12.0f;
+            else if (diff < -10.5f && diff > -13.5f) out_midi[i] += 12.0f;
+        }
+    }
+    return n;
+}
+
+uint64_t nova_align_segment_blobs(
+    const float* smooth_midi, size_t n,
+    const uint8_t* zones, size_t zlen,
+    const float* rms_db, size_t rlen,
+    const float* onset_flux, size_t olen,
+    float hop_sec,
+    float* out_blobs, size_t out_len
+) {
+    size_t max_b = out_len / 8;
+    if (n == 0 || max_b == 0 || zlen < n || rlen < n || olen < n) return 0;
+    float hs = hop_sec > 0.0005f ? hop_sec : 0.005f;
+    size_t count = 0;
+    for (size_t i = 0; i < n && count < max_b;) {
+        if (smooth_midi[i] <= 0.0f || zones[i] != ZONE_VOWEL) { ++i; continue; }
+        size_t s = i;
+        float sum = smooth_midi[i]; size_t cnt = 1; ++i;
+        while (i < n) {
+            float m = smooth_midi[i];
+            if (m <= 0.0f || zones[i] != ZONE_VOWEL) break;
+            float c = sum / static_cast<float>(cnt);
+            if (std::abs(m - c) >= 0.85f && cnt >= 6) {
+                if (i + 1 >= n || smooth_midi[i + 1] <= 0.0f || std::abs(smooth_midi[i + 1] - c) >= 0.80f) break;
+            }
+            if (cnt >= 16 && onset_flux[i] >= 2.6f) break;
+            sum += m; ++cnt; ++i;
+        }
+        size_t e = i;
+        if (e - s < 6) continue;
+        size_t len = e - s;
+        float mean = sum / static_cast<float>(len);
+        float mid_t = static_cast<float>(len - 1) * 0.5f;
+        float num = 0, den = 1e-6f, rms_acc = 0;
+        for (size_t k = 0; k < len; ++k) {
+            float t = static_cast<float>(k) - mid_t;
+            float dy = (smooth_midi[s + k] - mean) * 100.0f;
+            num += t * dy; den += t * t; rms_acc += rms_db[s + k];
+        }
+        float slope = num / den;
+        float drift = std::clamp(slope * static_cast<float>(len), -200.0f, 200.0f);
+        float rsq = 0, prev_r = 0; size_t zc = 0;
+        for (size_t k = 0; k < len; ++k) {
+            float r = (smooth_midi[s + k] - mean) * 100.0f - slope * (static_cast<float>(k) - mid_t);
+            rsq += r * r;
+            if (k > 0 && ((prev_r < 0 && r >= 0) || (prev_r > 0 && r <= 0))) ++zc;
+            prev_r = r;
+        }
+        float vdepth = std::clamp(std::sqrt(rsq / static_cast<float>(len)) * 1.4142135f, 0.0f, 150.0f);
+        float dur = static_cast<float>(len) * hs;
+        float vhz = (dur > 0.12f && vdepth >= 8.0f) ? (static_cast<float>(zc) * 0.5f / dur) : 0.0f;
+        if (vhz < 3.0f || vhz > 9.5f) vhz = 0.0f;
+        float* b = out_blobs + count * 8;
+        b[0] = static_cast<float>(s); b[1] = static_cast<float>(e); b[2] = mean;
+        b[3] = drift; b[4] = vhz; b[5] = vdepth; b[6] = rms_acc / static_cast<float>(len); b[7] = 1.0f;
+        ++count;
+    }
+    return count;
+}
+
+uint64_t nova_align_segment_chords(
+    const float* chroma, size_t clen, uint64_t num_frames,
+    const float* rms_db, size_t rlen,
+    const uint8_t* zones, size_t zlen,
+    int32_t key_root_pc, int32_t key_scale_kind,
+    float* out_chords, size_t out_len
+) {
+    size_t max_c = out_len / 8;
+    if (num_frames < 8 || max_c == 0 || clen < num_frames * 12 || rlen < num_frames || zlen < num_frames) return 0;
+    std::vector<int> codes(num_frames, -1);
+    std::vector<float> confs(num_frames, 0.0f);
+
+    for (uint64_t f = 0; f < num_frames; ++f) {
+        if (zones[f] == 0) continue;
+        float avg[12] = {};
+        uint64_t w0 = f >= 3 ? f - 3 : 0, w1 = std::min(num_frames, f + 4);
+        for (uint64_t k = w0; k < w1; ++k) for (int b = 0; b < 12; ++b) avg[b] += chroma[k * 12 + b];
+        float nsq = 0; for (int b = 0; b < 12; ++b) nsq += avg[b] * avg[b];
+        if (nsq < 1e-7f) continue;
+        float inv = 1.0f / std::sqrt(nsq);
+        int best = -1; float bsc = -1e9f;
+        for (int r = 0; r < 12; ++r) {
+            bool rik = is_in_scale(r, key_root_pc, key_scale_kind);
+            for (int q = 0; q < 10; ++q) {
+                uint16_t mask = chord_mask(q);
+                float dot = 0, tnsq = 0, off = 0; int tik = 0, tot = 0;
+                for (int s = 0; s < 12; ++s) {
+                    int pc = mod12(r + s);
+                    float cv = avg[pc] * inv;
+                    if (mask & (1u << s)) {
+                        float w = (s == 0) ? 1.35f : (s == 7 ? 1.05f : 1.0f);
+                        dot += cv * w; tnsq += w * w; ++tot;
+                        if (is_in_scale(pc, key_root_pc, key_scale_kind)) ++tik;
+                    } else off += cv;
+                }
+                float pen = (q >= 3 && q <= 5) ? 0.035f : (q >= 6 ? 0.045f : 0.0f);
+                float kb = (rik && tik == tot) ? 0.06f : (rik ? 0.02f : 0.0f);
+                float sc = (dot / std::sqrt(tnsq)) - 0.14f * off - pen + kb;
+                if (sc > bsc) { bsc = sc; best = (r << 8) | q; }
+            }
+        }
+        codes[f] = best;
+        confs[f] = std::clamp(bsc, 0.0f, 1.0f);
+    }
+
+    for (uint64_t i = 0; i < num_frames;) {
+        int c = codes[i]; uint64_t j = i + 1;
+        while (j < num_frames && codes[j] == c) ++j;
+        if (c >= 0 && (j - i) < 16 && i > 0 && codes[i - 1] >= 0) {
+            for (uint64_t m = i; m < j; ++m) codes[m] = codes[i - 1];
+        }
+        i = j;
+    }
+
+    size_t cnt = 0;
+    for (uint64_t i = 0; i < num_frames && cnt < max_c;) {
+        int c = codes[i]; if (c < 0) { ++i; continue; }
+        uint64_t s = i, strums = 0; float ca = 0, ra = 0;
+        while (i < num_frames && codes[i] == c) {
+            ca += confs[i]; ra += rms_db[i];
+            if (zones[i] == 2 && (i == s || zones[i - 1] != 2)) ++strums;
+            ++i;
+        }
+        if (i - s < 16) continue;
+        float lf = static_cast<float>(i - s);
+        float* o = out_chords + cnt * 8;
+        o[0] = static_cast<float>(s); o[1] = static_cast<float>(i);
+        o[2] = static_cast<float>(c >> 8); o[3] = static_cast<float>(c & 0xFF);
+        o[4] = ca / lf; o[5] = ra / lf; o[6] = static_cast<float>(strums); o[7] = 1.0f;
+        ++cnt;
+    }
+    return cnt;
+}
+
+float nova_align_score_comp_region(float in_key_ratio, float mean_lag_ms, float snr_db, float peak_lin) {
+    float ps = std::clamp(in_key_ratio, 0.0f, 1.0f) * 100.0f;
+    float ks = std::clamp(1.0f - std::abs(mean_lag_ms) / 140.0f, 0.0f, 1.0f) * 100.0f;
+    float ss = std::clamp(snr_db / 36.0f, 0.0f, 1.0f) * 100.0f;
+    float hs = (peak_lin >= 0.995f) ? 25.0f : (peak_lin < 0.015f ? 15.0f : 100.0f);
+    return std::clamp(0.45f * ps + 0.35f * ks + 0.12f * ss + 0.08f * hs, 0.0f, 100.0f);
+}
+
+} // extern "C"

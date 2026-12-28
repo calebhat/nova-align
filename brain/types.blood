@@ -1,0 +1,204 @@
+/// Core constants, zone labels, musical scales, and diatonic harmony math
+/// for `nova_align_brain` (Blood v0.0.24).
+namespace nova_align_brain
+
+pub const ALIGN_BRAIN_VERSION: str = "0.1.0"
+
+// 3-zone vocal syllable classification labels
+pub const ZONE_SILENCE: u8 = 0u8
+pub const ZONE_VOWEL: u8 = 1u8
+pub const ZONE_CONSONANT: u8 = 2u8
+pub const ZONE_BREATH: u8 = 3u8
+
+// Scale kinds
+pub const SCALE_CHROMATIC: i32 = 0i32
+pub const SCALE_MAJOR: i32 = 1i32
+pub const SCALE_MINOR: i32 = 2i32
+pub const SCALE_HARMONIC_MINOR: i32 = 3i32
+pub const SCALE_DORIAN: i32 = 4i32
+pub const SCALE_MIXOLYDIAN: i32 = 5i32
+pub const SCALE_PENTATONIC_MAJOR: i32 = 6i32
+pub const SCALE_PENTATONIC_MINOR: i32 = 7i32
+
+// Diatonic harmony presets (degree offsets, or fixed semitone/octave tags)
+pub const HARM_UNISON: i32 = 0i32
+pub const HARM_THIRD_UP: i32 = 1i32
+pub const HARM_THIRD_DOWN: i32 = 2i32
+pub const HARM_FIFTH_UP: i32 = 3i32
+pub const HARM_FIFTH_DOWN: i32 = 4i32
+pub const HARM_SIXTH_UP: i32 = 5i32
+pub const HARM_SIXTH_DOWN: i32 = 6i32
+pub const HARM_OCTAVE_UP: i32 = 7i32
+pub const HARM_OCTAVE_DOWN: i32 = 8i32
+
+// Bitmasks for pitch classes relative to root (bit 0 = root .. bit 11 = maj7)
+pub const MASK_CHROMATIC: u16 = 0x0FFFu16
+pub const MASK_MAJOR: u16 = 0x0AB5u16          // 0,2,4,5,7,9,11
+pub const MASK_MINOR: u16 = 0x05ADu16          // 0,2,3,5,7,8,10
+pub const MASK_HARMONIC_MINOR: u16 = 0x09ADu16 // 0,2,3,5,7,8,11
+pub const MASK_DORIAN: u16 = 0x06ADu16         // 0,2,3,5,7,9,10
+pub const MASK_MIXOLYDIAN: u16 = 0x06B5u16     // 0,2,4,5,7,9,10
+pub const MASK_PENT_MAJOR: u16 = 0x0295u16     // 0,2,4,7,9
+pub const MASK_PENT_MINOR: u16 = 0x04A9u16     // 0,3,5,7,10
+
+pub const FEAT_DIM: u64 = 6u64
+pub const BLOB_STRIDE: u64 = 8u64
+pub const INF_F32: f32 = 1.0e20f32
+
+@budget(max_heap_allocs: 0)
+pub fn abs_f32(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mod12(n: i32) -> i32 {
+    let r = n % 12i32
+    if r < 0i32 { r + 12i32 } else { r }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn scale_mask(scale_kind: i32) -> u16 {
+    if scale_kind == SCALE_MAJOR {
+        MASK_MAJOR
+    } else if scale_kind == SCALE_MINOR {
+        MASK_MINOR
+    } else if scale_kind == SCALE_HARMONIC_MINOR {
+        MASK_HARMONIC_MINOR
+    } else if scale_kind == SCALE_DORIAN {
+        MASK_DORIAN
+    } else if scale_kind == SCALE_MIXOLYDIAN {
+        MASK_MIXOLYDIAN
+    } else if scale_kind == SCALE_PENTATONIC_MAJOR {
+        MASK_PENT_MAJOR
+    } else if scale_kind == SCALE_PENTATONIC_MINOR {
+        MASK_PENT_MINOR
+    } else {
+        MASK_CHROMATIC
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn is_pc_in_scale(pc: i32, root_pc: i32, scale_kind: i32) -> bool {
+    let rel = mod12(pc - root_pc)
+    let mask = scale_mask(scale_kind)
+    let bit = 1u16 << rel.to_u16()
+    (mask & bit) != 0u16
+}
+
+/// Snap a continuous MIDI pitch to the nearest note in the given key & scale.
+@budget(max_heap_allocs: 0)
+pub fn snap_midi_to_scale(midi: f32, root_pc: i32, scale_kind: i32) -> f32 {
+    if midi <= 0.0f32 {
+        return 0.0f32
+    }
+    let mask = scale_mask(scale_kind)
+    if mask == MASK_CHROMATIC {
+        return std.f64.round(midi.to_f64()).to_f32()
+    }
+    let center = std.f64.round(midi.to_f64()).to_i32()
+    let best_note = center
+    let best_dist = 999.0f32
+    let d: i32 = -6i32
+    while d <= 6i32 {
+        let cand = center + d
+        if cand >= 12i32 && cand <= 120i32 && is_pc_in_scale(cand, root_pc, scale_kind) {
+            let dist = abs_f32(midi - cand.to_f32())
+            if dist < best_dist {
+                best_dist = dist
+                best_note = cand
+            }
+        }
+        d += 1i32
+    }
+    best_note.to_f32()
+}
+
+/// Shift a MIDI note by `degree_steps` diatonic scale degrees inside `(root_pc, scale_kind)`.
+@budget(max_heap_allocs: 0)
+pub fn shift_diatonic_degrees(midi: f32, root_pc: i32, scale_kind: i32, degree_steps: i32) -> f32 {
+    if midi <= 0.0f32 {
+        return 0.0f32
+    }
+    if degree_steps == 0i32 {
+        return midi
+    }
+    let snapped = snap_midi_to_scale(midi, root_pc, scale_kind)
+    let frac = midi - snapped
+    let cur = snapped.to_i32()
+    let dir: i32 = if degree_steps > 0i32 { 1i32 } else { -1i32 }
+    let remaining = if degree_steps > 0i32 { degree_steps } else { -degree_steps }
+    let moved = 0i32
+    let safety = 0i32
+    while moved < remaining && safety < 48i32 {
+        cur += dir
+        if cur < 12i32 {
+            cur = 12i32
+            break
+        }
+        if cur > 120i32 {
+            cur = 120i32
+            break
+        }
+        if is_pc_in_scale(cur, root_pc, scale_kind) {
+            moved += 1i32
+        }
+        safety += 1i32
+    }
+    cur.to_f32() + frac
+}
+
+/// Compute harmony target MIDI pitch for a preset (`HARM_*`) in key/scale.
+@budget(max_heap_allocs: 0)
+pub fn compute_harmony_midi(midi: f32, root_pc: i32, scale_kind: i32, harmony_mode: i32) -> f32 {
+    if midi <= 0.0f32 {
+        return 0.0f32
+    }
+    if harmony_mode == HARM_UNISON {
+        midi
+    } else if harmony_mode == HARM_THIRD_UP {
+        shift_diatonic_degrees(midi, root_pc, scale_kind, 2i32)
+    } else if harmony_mode == HARM_THIRD_DOWN {
+        shift_diatonic_degrees(midi, root_pc, scale_kind, -2i32)
+    } else if harmony_mode == HARM_FIFTH_UP {
+        shift_diatonic_degrees(midi, root_pc, scale_kind, 4i32)
+    } else if harmony_mode == HARM_FIFTH_DOWN {
+        shift_diatonic_degrees(midi, root_pc, scale_kind, -4i32)
+    } else if harmony_mode == HARM_SIXTH_UP {
+        shift_diatonic_degrees(midi, root_pc, scale_kind, 5i32)
+    } else if harmony_mode == HARM_SIXTH_DOWN {
+        shift_diatonic_degrees(midi, root_pc, scale_kind, -5i32)
+    } else if harmony_mode == HARM_OCTAVE_UP {
+        clamp_f32(midi + 12.0f32, 12.0f32, 120.0f32)
+    } else if harmony_mode == HARM_OCTAVE_DOWN {
+        clamp_f32(midi - 12.0f32, 12.0f32, 120.0f32)
+    } else {
+        midi
+    }
+}

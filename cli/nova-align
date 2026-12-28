@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""NOVA Align CLI & IPC Bridge."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+SOCK_PATH = "/tmp/nova-align.sock"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def find_app_bin() -> str:
+    env_bin = os.environ.get("NOVA_ALIGN_APP_BIN")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    for cand in (
+        REPO_ROOT / "build" / "nova-align-app",
+        REPO_ROOT / "tools" / "nova-align" / "build" / "nova-align-app",
+        Path.home() / ".local" / "bin" / "nova-align-app",
+    ):
+        if cand.is_file():
+            return str(cand)
+    found = shutil.which("nova-align-app")
+    return found or str(REPO_ROOT / "build" / "nova-align-app")
+
+
+def send_ipc(payload: dict) -> dict | None:
+    if not Path(SOCK_PATH).exists():
+        return None
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(10.0)
+        s.connect(SOCK_PATH)
+        s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        data = b""
+        while True:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+            if b"\n" in data:
+                break
+        s.close()
+        return json.loads(data.decode("utf-8").strip())
+    except Exception:
+        return None
+
+
+def main() -> int:
+    app_bin = find_app_bin()
+    args = sys.argv[1:]
+    if not args:
+        subprocess.Popen([app_bin], start_new_session=True)
+        print(json.dumps({"ok": True, "launched": app_bin}))
+        return 0
+
+    cmd = args[0]
+    rest = args[1:]
+    if cmd == "status":
+        res = send_ipc({"cmd": "status"})
+        print(json.dumps(res or {"ok": False, "running": False}))
+        return 0 if res else 1
+    if cmd == "pull":
+        res = send_ipc({"cmd": "pull_bitwig"})
+        if res is None:
+            subprocess.Popen([app_bin, "--pull-bitwig", *rest], start_new_session=True)
+            print(json.dumps({"ok": True, "launched": True, "action": "pull_bitwig"}))
+            return 0
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
+    if cmd == "align":
+        res = send_ipc({"cmd": "align"})
+        print(json.dumps(res or {"ok": False, "error": "nova-align-app not running"}))
+        return 0 if (res and res.get("ok")) else 1
+    if cmd == "comp":
+        res = send_ipc({"cmd": "comp"})
+        print(json.dumps(res or {"ok": False, "error": "nova-align-app not running"}))
+        return 0 if (res and res.get("ok")) else 1
+    if cmd == "save":
+        payload = {"cmd": "save"}
+        if rest:
+            payload["path"] = rest[0]
+        res = send_ipc(payload)
+        print(json.dumps(res or {"ok": False, "error": "nova-align-app not running"}))
+        return 0 if (res and res.get("ok")) else 1
+    if cmd == "export-midi":
+        payload = {"cmd": "export_midi"}
+        if rest and rest[0].lstrip("-").isdigit():
+            payload["take"] = int(rest[0])
+        res = send_ipc(payload)
+        print(json.dumps(res or {"ok": False, "error": "nova-align-app not running"}))
+        return 0 if (res and res.get("ok")) else 1
+    if cmd == "render":
+        res = send_ipc({"cmd": "render_back"})
+        print(json.dumps(res or {"ok": False, "error": "nova-align-app not running"}))
+        return 0 if (res and res.get("ok")) else 1
+    if cmd == "headless":
+        return subprocess.call([app_bin, "--headless", *rest])
+
+    subprocess.Popen([app_bin, *args], start_new_session=True)
+    print(json.dumps({"ok": True, "launched": app_bin, "args": args}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

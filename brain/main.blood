@@ -1,0 +1,11 @@
+/// Minimal CLI entry point for `nova_align_brain`.
+namespace nova_align_brain
+
+pub fn main() -> i32 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(b"nova_align_brain 0.1.0 ready\n")?
+        0i32
+    } catch {
+        std.sys.IoError { .. } => 1i32
+    }
+}

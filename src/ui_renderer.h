@@ -1,0 +1,244 @@
+#pragma once
+
+#include "audio_preview.h"
+#include "nova_align_types.h"
+
+#include <SDL3/SDL.h>
+#include <SDL3_ttf/SDL_ttf.h>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace nova_align {
+
+struct RectF {
+    float x = 0, y = 0, w = 0, h = 0;
+    bool contains(float px, float py) const {
+        return px >= x && px <= x + w && py >= y && py <= y + h;
+    }
+    bool intersects(const RectF& o) const {
+        return x < o.x + o.w && x + w > o.x && y < o.y + o.h && y + h > o.y;
+    }
+};
+
+struct Color4 {
+    float r = 1, g = 1, b = 1, a = 1;
+};
+
+struct CachedGlyphText {
+    unsigned int tex_id = 0;
+    int w = 0;
+    int h = 0;
+    uint64_t last_used_frame = 0;
+};
+
+class WorkbenchUI {
+public:
+    WorkbenchUI();
+    ~WorkbenchUI();
+
+    bool init(int width, int height, bool hidden_offscreen = false);
+    void shutdown();
+
+    void attach(Session* session, std::mutex* sess_mutex, AudioPreviewEngine* audio);
+    void set_status(const std::string& msg);
+
+    // Load WAV files dropped onto window or passed on CLI
+    void load_audio_files(const std::vector<std::string>& paths);
+    bool load_backing_file(const std::string& path);
+
+    // Session persistence & MIDI export
+    bool save_session();
+    bool reload_session();
+    bool export_selected_midi();
+
+    // Event handling & frame rendering
+    bool process_event(const SDL_Event& ev);
+    void render_frame();
+
+    // Capture current OpenGL backbuffer as PNG (for automated visual QA)
+    bool save_screenshot_png(const std::string& path);
+
+    SDL_Window* window() const { return window_; }
+    bool should_quit() const { return should_quit_; }
+
+private:
+    // Low-level OpenGL 2D drawing helpers
+    void begin_2d();
+    void fill_rect(float x, float y, float w, float h, Color4 c);
+    void stroke_rect(float x, float y, float w, float h, Color4 c, float lw = 1.0f);
+    void fill_rounded_rect(float x, float y, float w, float h, float r, Color4 c);
+    void draw_line(float x0, float y0, float x1, float y1, Color4 c, float lw = 1.0f);
+    void draw_text(const std::string& text, float x, float y, Color4 c, bool small = false, bool bold = false);
+    float measure_text_w(const std::string& text, bool small = false, bool bold = false);
+    std::string truncate_to_width(const std::string& text, float max_w, bool small = false, bool bold = false);
+    void push_clip(float x, float y, float w, float h);
+    void pop_clip();
+
+    // Reusable UI widgets (immediate mode with hit-testing)
+    bool draw_button(const std::string& id, RectF r, const std::string& label,
+                     bool active = false, Color4 accent = {0.0f, 0.85f, 1.0f, 1.0f},
+                     bool small = false, bool allow_input = true);
+    bool draw_slider(const std::string& id, RectF r, const std::string& label,
+                     float& val, float vmin, float vmax, const std::string& unit_fmt,
+                     Color4 accent = {0.0f, 0.85f, 1.0f, 1.0f}, bool allow_input = true);
+    void draw_scrollbar(const std::string& id, RectF track, float& scroll_y,
+                        float view_h, float content_h);
+    void draw_loop_overlay(RectF area);
+
+    // Layout & sub-view renderers
+    void render_top_bar();
+    void render_sidebar();
+    void render_ruler(RectF area);
+    void render_align_lanes(RectF area);
+    void render_pitch_blobs(RectF area);
+    void render_swipe_comp(RectF area);
+    void render_bottom_bar();
+
+    // Undo / Redo stack
+    struct UndoEntry {
+        int take_idx = -1;
+        std::vector<PitchBlob> blobs;
+        std::vector<WarpPin> pins;
+        std::vector<ChordBlob> chords;
+        float consonant_tightness = 0.95f;
+        float vowel_tightness = 0.78f;
+        float sibilant_duck_db = -6.0f;
+        float breath_gain_db = -6.0f;
+        bool match_guide_tail = true;
+        float pitch_correct_pct = 0.0f;
+        float pitch_drift_pct = 0.0f;
+        float pitch_transition_pct = 35.0f;
+        float vibrato_scale_pct = 100.0f;
+        float vib_add_depth_c = 0.0f;
+        float formant_shift_st = 0.0f;
+        bool auto_formant_harmony = true;
+        int32_t harmony_mode = HARM_UNISON;
+    };
+    UndoEntry capture_undo_entry(int take_idx) const;
+    void apply_undo_entry(const UndoEntry& e);
+    void push_undo_snapshot(int take_idx = -1);
+    void undo();
+    void redo();
+
+    // Selection & SHM helpers
+    static int count_selected_blobs(const Take& tk);
+    static void clear_blob_selection(Take& tk);
+    void sync_shm_session_path(const std::string& path);
+    static void SDLCALL on_backing_dialog_cb(void* userdata, const char* const* filelist, int filter);
+
+    // Coordinate conversions
+    int64_t total_timeline_samples() const;
+    float sample_to_x(int64_t samp, RectF canvas) const;
+    int64_t x_to_sample(float x, RectF canvas) const;
+    float midi_to_y(float midi, RectF canvas) const;
+    float y_to_midi(float y, RectF canvas) const;
+
+    SDL_Window* window_ = nullptr;
+    SDL_GLContext gl_ctx_ = nullptr;
+    TTF_Font* font_reg_ = nullptr;
+    TTF_Font* font_bold_ = nullptr;
+    TTF_Font* font_small_ = nullptr;
+
+    Session* session_ = nullptr;
+    std::mutex* sess_mutex_ = nullptr;
+    AudioPreviewEngine* audio_ = nullptr;
+
+    int win_w_ = 1440;
+    int win_h_ = 860;
+    uint64_t frame_num_ = 0;
+    bool should_quit_ = false;
+    bool drag_drop_hover_ = false;
+    std::vector<std::string> pending_drop_files_;
+
+    // Async native file dialog callback handoff (for + BED)
+    std::mutex dialog_mutex_;
+    std::string pending_backing_file_;
+
+    // Viewport (time in samples, pitch in MIDI notes)
+    double view_start_samp_ = 0.0;
+    double view_end_samp_ = 48000.0 * 16.0;
+    float pitch_min_midi_ = 45.0f; // A2
+    float pitch_max_midi_ = 79.0f; // G5
+
+    // Scrollable regions (persisted across frames, clamped against content height)
+    float takes_scroll_y_ = 0.0f;
+    float takes_max_scroll_ = 0.0f;
+    RectF takes_list_rect_{};
+
+    float inspector_scroll_y_ = 0.0f;
+    float inspector_max_scroll_ = 0.0f;
+    RectF inspector_rect_{};
+
+    float align_scroll_y_ = 0.0f;
+    float align_max_scroll_ = 0.0f;
+
+    float comp_scroll_y_ = 0.0f;
+    float comp_max_scroll_ = 0.0f;
+
+    std::string active_scrollbar_id_;
+    float scrollbar_drag_offset_y_ = 0.0f;
+
+    // Mouse / interaction state
+    float mouse_x_ = 0.0f;
+    float mouse_y_ = 0.0f;
+    bool mouse_down_ = false;
+    bool mouse_just_pressed_ = false;
+    bool mouse_double_clicked_ = false;
+    bool mouse_just_released_ = false;
+    bool mouse_right_pressed_ = false;
+    bool shift_held_ = false;
+    bool ctrl_held_ = false;
+    bool alt_held_ = false;
+
+    std::string active_slider_id_;
+    bool slider_dirty_align_ = false;
+    bool slider_dirty_pitch_ = false;
+
+    // Ruler playhead seek & loop bracket drag
+    bool dragging_ruler_ = false;
+    bool dragging_loop_ = false;
+    int64_t loop_drag_anchor_ = 0;
+
+    bool panning_canvas_ = false;
+    float pan_start_x_ = 0.0f;
+    double pan_orig_start_ = 0.0;
+    double pan_orig_end_ = 0.0;
+
+    // Warp pin drag state (View 1)
+    int drag_pin_take_ = -1;
+    int drag_pin_idx_ = -1;
+
+    // Pitch / Chord blob drag & marquee multi-select state (View 2)
+    int drag_blob_idx_ = -1;
+    int drag_blob_mode_ = 0; // 1 = pitch vertical, 2 = vibrato edge, 3 = poly chord transpose
+    float drag_blob_start_y_ = 0.0f;
+    float drag_blob_orig_val_ = 0.0f;
+    std::vector<std::pair<int, float>> drag_multi_orig_vals_;
+    int last_audition_st_ = -9999;
+    uint64_t last_audition_ms_ = 0;
+
+    bool marquee_active_ = false;
+    float marquee_x0_ = 0.0f;
+    float marquee_y0_ = 0.0f;
+    float marquee_x1_ = 0.0f;
+    float marquee_y1_ = 0.0f;
+
+    int selected_blob_idx_ = -1;
+    int selected_chord_idx_ = -1;
+
+    // Deferred actions triggered during immediate-mode draw
+    std::string pending_action_;
+    int pending_take_idx_ = -1;
+    bool needs_re_render_take_ = false;
+    int re_render_take_idx_ = -1;
+
+    std::string status_msg_ = "Drag & drop vocal WAVs (Alt+drop for Backing Bed) or click PULL BITWIG.";
+    std::unordered_map<std::string, CachedGlyphText> text_cache_;
+
+    std::vector<UndoEntry> undo_stack_;
+    std::vector<UndoEntry> redo_stack_;
+};
+
+} // namespace nova_align

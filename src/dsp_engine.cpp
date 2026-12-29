@@ -7999,7 +7999,9 @@ AudioToGuideResult convert_audio_to_vocal_guide_layer(
             prev_src_phrase = ss.orig_phrase_idx;
             prev_src_word = ss.orig_word_idx;
             ++res.lyrics_mapped;
-        } else if (mapped_idx == -1 && !cur_ph.syllables.empty()) {
+        } else if ((mapped_idx == -1 || (opts.map_existing_lyrics && !src_syls.empty())) && !cur_ph.syllables.empty()) {
+            // In lyric-mapping mode, treat extra/unmapped vocal sub-notes strictly as melisma sustain "-"
+            // (never splicing raw MIDI note labels like "G3" into English lyrics or splitting multi-syllable words!)
             sy.text = "-";
             sy.word_idx = cur_ph.syllables.back().word_idx;
             sy.syl_idx = cur_ph.syllables.back().syl_idx + 1;
@@ -8192,10 +8194,14 @@ bool run_optional_ctc_word_aligner(
         std::filesystem::remove(tmp_in, ec);
     }
 
-    // Parse last JSON line from stdout
-    size_t lpos = stdout_str.rfind('{');
-    if (lpos == std::string::npos) return false;
-    std::string json_line = stdout_str.substr(lpos);
+    // Parse last non-empty JSON line from stdout (never rfind('{') which lands inside the last word object!)
+    size_t end_pos = stdout_str.find_last_not_of(" \t\r\n");
+    if (end_pos == std::string::npos) return false;
+    size_t line_start = stdout_str.rfind('\n', end_pos);
+    line_start = (line_start == std::string::npos) ? 0 : (line_start + 1);
+    size_t lpos = stdout_str.find('{', line_start);
+    if (lpos == std::string::npos || lpos > end_pos) return false;
+    std::string json_line = stdout_str.substr(lpos, end_pos - lpos + 1);
     JsonParser jp{json_line, 0};
     JsonVal root;
     if (!jp.parse_val(root) || root.type != JsonVal::Object) return false;

@@ -1288,7 +1288,18 @@ std::string handle_ipc_request(NovaAlignClap* p, const std::string& raw_req) {
         std::string gst = arg.str("guide_synth_timbre");
         if (!vid.empty()) vg->set("active_variation_id", JVal::make_str(vid));
         if (!lid.empty()) vg->set("active_layer_id", JVal::make_str(lid));
-        if (!gsm.empty()) vg->set("guide_synth_mode", JVal::make_str(gsm));
+        if (!gsm.empty()) {
+            vg->set("guide_synth_mode", JVal::make_str(gsm));
+            vg->set("hear_lead_on_harmony", JVal::make_bool(gsm != "off"));
+        }
+        if (const JVal* hl = arg.get("hear_lead"); hl && hl->type == JVal::Bool) {
+            vg->set("hear_lead_on_harmony", JVal::make_bool(hl->bval));
+            if (!hl->bval) {
+                vg->set("guide_synth_mode", JVal::make_str("off"));
+            } else if (vg->str("guide_synth_mode") == "off") {
+                vg->set("guide_synth_mode", JVal::make_str("auto_duck"));
+            }
+        }
         if (!gst.empty()) vg->set("guide_synth_timbre", JVal::make_str(gst));
         if (!vm.empty()) {
             root.set("active_view", JVal::make_str(vm));

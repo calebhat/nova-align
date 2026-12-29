@@ -346,6 +346,9 @@ private:
     std::function<void()> on_toggle_transport_;
     PhraseAuditOverlay pending_redo_overlay_;
     std::string pending_gen_layer_role_;
+    std::string pending_remove_layer_id_;
+    std::vector<std::string> sg_flash_layer_ids_;
+    uint64_t sg_flash_until_ms_ = 0;
     std::string pending_output_device_;
     std::mutex toast_mutex_;
     std::string coach_toast_;

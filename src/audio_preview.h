@@ -62,9 +62,16 @@ public:
     std::string active_playback_device() const;
     std::string preferred_playback_device() const;
 
-    // Live Guide Synth Volume (-24..+12 dB), SingGuide Zoom (1.5..12 bars), Practice Speed & Pre-Roll Click
+    // Live Guide Synth Volume (-24..+12 dB), Hear Lead / Guide Mode (lock-free 1:1 sync), Zoom, Speed & Click
     void set_guide_gain_db(float db, bool persist_config = false);
     float guide_gain_db() const { return guide_gain_db_.load(std::memory_order_relaxed); }
+    void set_guide_synth_mode(GuideSynthMode mode);
+    GuideSynthMode guide_synth_mode() const {
+        return static_cast<GuideSynthMode>(guide_synth_mode_.load(std::memory_order_acquire));
+    }
+    void set_hear_lead_enabled(bool enabled);
+    bool hear_lead_enabled() const { return hear_lead_active_.load(std::memory_order_acquire); }
+    void sync_guide_state_from_session(const VocalGuide& vg);
     void set_sing_zoom_bars(float bars, bool persist_config = false);
     float sing_zoom_bars() const { return sing_zoom_bars_.load(std::memory_order_relaxed); }
     bool has_sing_zoom_override() const { return sing_zoom_override_.load(std::memory_order_acquire); }
@@ -214,9 +221,15 @@ private:
     std::atomic<float> meter_r_{0.0f};
     std::atomic<float> phase_corr_{1.0f};
 
-    // Guide Synth gain (-24..+12 dB), SingGuide zoom bars, practice speed & pre-roll click state
+    // Guide Synth gain (-24..+12 dB), lock-free Hear Lead / Guide Mode, SingGuide zoom, speed & click state
     std::atomic<float> guide_gain_db_{0.0f};
     std::atomic<bool> guide_gain_override_{false};
+    std::atomic<int32_t> guide_synth_mode_{static_cast<int32_t>(GuideSynthMode::AutoDuck)};
+    std::atomic<int32_t> last_active_guide_mode_{static_cast<int32_t>(GuideSynthMode::AutoDuck)};
+    std::atomic<bool> hear_lead_active_{true};
+    std::atomic<bool> voices_reset_requested_{false};
+    float guide_master_gain_ = 1.0f;
+    bool guide_ramp_initialized_ = false;
     std::atomic<float> sing_zoom_bars_{4.0f};
     std::atomic<bool> sing_zoom_override_{false};
     std::atomic<bool> host_stop_requested_{false};

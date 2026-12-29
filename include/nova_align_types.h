@@ -171,6 +171,7 @@ struct VocalGuide {
     std::string active_variation_id;
     std::string active_layer_id = "lead";
     GuideSynthMode guide_synth_mode = GuideSynthMode::AutoDuck;
+    GuideSynthMode last_active_guide_mode = GuideSynthMode::AutoDuck;
     GuideSynthTimbre guide_synth_timbre = GuideSynthTimbre::FormantWarm;
     float guide_gain_db = 0.0f;
     float zoom_bars = 4.0f;            // Persisted SingGuide phrase zoom window (1.5..12.0 bars)
@@ -179,6 +180,39 @@ struct VocalGuide {
     MicCoaching default_mic_coaching;
     std::vector<VocalVariation> variations;
     std::vector<PhraseAuditOverlay> active_redo_overlays;
+
+    bool is_hear_lead_enabled() const {
+        return guide_synth_mode != GuideSynthMode::Off && hear_lead_on_harmony;
+    }
+    void set_guide_synth_mode(GuideSynthMode mode) {
+        if (mode != GuideSynthMode::Off) {
+            last_active_guide_mode = mode;
+            guide_synth_mode = mode;
+            hear_lead_on_harmony = true;
+        } else {
+            if (guide_synth_mode != GuideSynthMode::Off) {
+                last_active_guide_mode = guide_synth_mode;
+            }
+            guide_synth_mode = GuideSynthMode::Off;
+            hear_lead_on_harmony = false;
+        }
+    }
+    void set_hear_lead_enabled(bool enabled) {
+        if (enabled) {
+            GuideSynthMode restored = (last_active_guide_mode == GuideSynthMode::AlwaysOn)
+                ? GuideSynthMode::AlwaysOn
+                : GuideSynthMode::AutoDuck;
+            guide_synth_mode = restored;
+            last_active_guide_mode = restored;
+            hear_lead_on_harmony = true;
+        } else {
+            if (guide_synth_mode != GuideSynthMode::Off) {
+                last_active_guide_mode = guide_synth_mode;
+            }
+            guide_synth_mode = GuideSynthMode::Off;
+            hear_lead_on_harmony = false;
+        }
+    }
 
     const VocalVariation* active_variation() const {
         if (variations.empty()) return nullptr;

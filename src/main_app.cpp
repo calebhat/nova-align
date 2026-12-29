@@ -312,6 +312,7 @@ private:
                 if (raw.find("\"scale_kind\"") != std::string::npos) {
                     sess_.scale_kind = extract_json_int(raw, "scale_kind", sess_.scale_kind);
                 }
+                if (ok && audio_) audio_->sync_guide_state_from_session(sess_.vocal_guide);
                 if (ok && ui_) ui_->set_status("Loaded Vocal Guide via IPC (" + std::to_string(sess_.vocal_guide.variations.size()) + " variation(s)).");
             }
             if (ok) push_shm_after_edit();
@@ -424,6 +425,8 @@ private:
             std::string vm = extract_json_string(raw, "view_mode");
             if (vm.empty()) vm = extract_json_string(raw, "active_view");
             std::string gsm = extract_json_string(raw, "guide_synth_mode");
+            bool has_hl = (raw.find("\"hear_lead\"") != std::string::npos);
+            bool hl_val = extract_json_bool(raw, "hear_lead", true);
             {
                 std::lock_guard<std::mutex> lk(mtx_);
                 if (!vid.empty()) sess_.vocal_guide.active_variation_id = vid;
@@ -432,9 +435,11 @@ private:
                 else if (vm == "swipe_comp") sess_.view_mode = ViewMode::SwipeComp;
                 else if (vm == "align_lanes") sess_.view_mode = ViewMode::AlignLanes;
                 else if (vm == "pitch_blobs") sess_.view_mode = ViewMode::PitchBlobs;
-                if (gsm == "off") sess_.vocal_guide.guide_synth_mode = GuideSynthMode::Off;
-                else if (gsm == "always_on") sess_.vocal_guide.guide_synth_mode = GuideSynthMode::AlwaysOn;
-                else if (gsm == "auto_duck") sess_.vocal_guide.guide_synth_mode = GuideSynthMode::AutoDuck;
+                if (gsm == "off") sess_.vocal_guide.set_guide_synth_mode(GuideSynthMode::Off);
+                else if (gsm == "always_on") sess_.vocal_guide.set_guide_synth_mode(GuideSynthMode::AlwaysOn);
+                else if (gsm == "auto_duck") sess_.vocal_guide.set_guide_synth_mode(GuideSynthMode::AutoDuck);
+                if (has_hl) sess_.vocal_guide.set_hear_lead_enabled(hl_val);
+                if (audio_) audio_->sync_guide_state_from_session(sess_.vocal_guide);
             }
             push_shm_after_edit();
             return "{\"ok\":true}\n";

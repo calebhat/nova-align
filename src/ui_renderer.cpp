@@ -1746,7 +1746,9 @@ void WorkbenchUI::render_top_bar() {
     const float by = 13.0f;
     const float bh = 30.0f;
 
-    // 1. Brand Badge
+    // -----------------------------------------------------------------------
+    // Zone 1 (Left): Brand Badge + Key/Scale + Play/Stop
+    // -----------------------------------------------------------------------
     fill_rounded_rect_grad(12, by, 102, bh, 7.0f, {0.02f, 0.24f, 0.32f, 1.0f}, {0.01f, 0.16f, 0.22f, 1.0f});
     stroke_rounded_rect(12, by, 102, bh, 7.0f, {COL_CYAN.r, COL_CYAN.g, COL_CYAN.b, 0.85f}, 1.2f);
     fill_circle(24.0f, by + bh * 0.5f, 3.5f, COL_CYAN, 12);
@@ -1754,7 +1756,6 @@ void WorkbenchUI::render_top_bar() {
 
     float x = 122.0f;
 
-    // 2. Styled Key Root & Scale Dropdown Select Inputs (ZERO click-to-cycle!)
     static const std::vector<SelectOption> KEY_OPTS = {
         {"C", ""}, {"C#", "Db"}, {"D", ""}, {"D#", "Eb"}, {"E", ""}, {"F", ""},
         {"F#", "Gb"}, {"G", ""}, {"G#", "Ab"}, {"A", ""}, {"A#", "Bb"}, {"B", ""}
@@ -1774,7 +1775,7 @@ void WorkbenchUI::render_top_bar() {
         {"Harm Minor", "Raised 7"}, {"Dorian", "Minor 6"}, {"Mixolydian", "Flat 7"},
         {"Maj Pent", "5-note"}, {"Min Pent", "5-note"}
     };
-    draw_select("sel_scale", {x, by, 98.0f, bh}, scale_name(session_->scale_kind),
+    draw_select("sel_scale", {x, by, 96.0f, bh}, scale_name(session_->scale_kind),
                 SCALE_OPTS, std::clamp(static_cast<int>(session_->scale_kind), 0, 7),
                 [this](int idx) {
                     session_->scale_kind = std::clamp(idx, 0, 7);
@@ -1782,15 +1783,14 @@ void WorkbenchUI::render_top_bar() {
                     needs_re_render_take_ = true;
                     set_status(std::string("Project scale -> ") + note_name_pc(session_->key_root_pc) + " " + scale_name(session_->scale_kind));
                 }, COL_CYAN, 176.0f);
-    x += 104.0f;
+    x += 102.0f;
 
     draw_vdiv(x);
     x += 8.0f;
 
-    // 3. Transport Play/Stop (Vector Icon, synced with Bitwig when CLAP-linked!) + Raw/Proc A/B
     bool playing = audio_ && audio_->is_actively_playing();
     {
-        RectF pr{x, by, 66.0f, bh};
+        RectF pr{x, by, 68.0f, bh};
         bool can_hit = !is_select_open();
         bool hov = can_hit && pr.contains(mouse_x_, mouse_y_);
         float ht = animate_scalar("h:play", hov ? 1.0f : 0.0f, 20.0f);
@@ -1801,25 +1801,34 @@ void WorkbenchUI::render_top_bar() {
         fill_rounded_rect_grad(pr.x, pr.y, pr.w, pr.h, 7.0f, bg_top, bg_bot);
         stroke_rounded_rect(pr.x, pr.y, pr.w, pr.h, 7.0f, bd, playing ? 1.35f : 1.0f);
         draw_play_icon(pr.x + 15.0f, pr.y + pr.h * 0.5f, 11.0f, playing, playing ? COL_EMERALD : COL_TEXT);
-        draw_text(playing ? "Stop" : "Play", pr.x + 26.0f, pr.y + 7.5f,
+        draw_text(playing ? "Stop" : "Play", pr.x + 27.0f, pr.y + 7.5f,
                   playing ? COL_TEXT : lerp_col(COL_TEXT_SUB, COL_TEXT, ht), true, true);
         if (hov && mouse_just_pressed_) {
             if (on_toggle_transport_) on_toggle_transport_();
             else if (audio_) audio_->toggle_play();
         }
     }
-    x += 70.0f;
+    const float left_end = x + 68.0f;
 
-    if (draw_button("bypass", {x, by, 54.0f, bh}, session_->bypass_processed ? "RAW" : "PROC",
-                    session_->bypass_processed, COL_AMBER, true)) {
-        session_->bypass_processed = !session_->bypass_processed;
-    }
-    x += 60.0f;
+    // -----------------------------------------------------------------------
+    // Zone 3 (Right, Contextual per Tab): Compute right-aligned block first so
+    // Center Segmented Switcher can sit cleanly centered with zero collision!
+    // -----------------------------------------------------------------------
+    const ViewMode vm = session_->view_mode;
+    const bool show_align_btn = (vm == ViewMode::SwipeComp || vm == ViewMode::AlignLanes);
+    const bool show_proc_btn  = (vm == ViewMode::AlignLanes || vm == ViewMode::PitchBlobs);
+    const bool show_render_btn = (vm != ViewMode::SingGuide);
 
-    draw_vdiv(x);
-    x += 8.0f;
+    float right_w = 56.0f + 6.0f + 92.0f; // Save + Session v (always present)
+    if (show_render_btn) right_w += 98.0f + 14.0f; // Render Back + hairline divider
+    if (show_proc_btn)   right_w += 54.0f + 6.0f;  // PROC/RAW
+    if (show_align_btn)  right_w += 58.0f + 6.0f;  // Align
 
-    // 4. Apple-Grade Segmented View Switcher with 60fps Sliding Active Pill
+    const float right_start = static_cast<float>(win_w_) - 12.0f - right_w;
+
+    // -----------------------------------------------------------------------
+    // Zone 2 (Center): Apple-Grade Segmented View Switcher (1 Sing | 2 Comp | 3 Align | 4 Pitch)
+    // -----------------------------------------------------------------------
     {
         struct ViewTab { ViewMode mode; const char* label; Color4 accent; };
         static const ViewTab TABS[4] = {
@@ -1828,10 +1837,14 @@ void WorkbenchUI::render_top_bar() {
             {ViewMode::AlignLanes, "3 Align", COL_CYAN},
             {ViewMode::PitchBlobs, "4 Pitch", COL_VIOLET},
         };
-        const float seg_w = 72.0f;
+        const float seg_w = 78.0f;
         const float pad = 3.0f;
         const float track_w = seg_w * 4.0f + pad * 2.0f;
-        RectF track{x, by, track_w, bh};
+        const float ideal_cx = (static_cast<float>(win_w_) - track_w) * 0.5f;
+        const float track_x = std::clamp(ideal_cx, left_end + 14.0f,
+                                         std::max(left_end + 14.0f, right_start - track_w - 14.0f));
+
+        RectF track{track_x, by, track_w, bh};
         fill_rounded_rect(track.x, track.y, track.w, track.h, 8.0f, {0.055f, 0.064f, 0.084f, 1.0f});
         stroke_rounded_rect(track.x, track.y, track.w, track.h, 8.0f, {0.18f, 0.21f, 0.28f, 0.9f}, 1.0f);
 
@@ -1881,81 +1894,80 @@ void WorkbenchUI::render_top_bar() {
                 }
             }
         }
-        x += track_w + 8.0f;
     }
 
-    draw_vdiv(x);
-    x += 8.0f;
-
-    // 5. Studio Workflow Actions
-    if (draw_button("pull_bw", {x, by, 66.0f, bh}, "Pull BW", false, COL_CYAN, true)) {
-        pending_action_ = "pull_bitwig";
-    }
-    x += 70.0f;
-
-    if (draw_button("align_all", {x, by, 56.0f, bh}, "Align", false, COL_EMERALD, true)) {
-        pending_action_ = "align_all";
-    }
-    x += 60.0f;
-
-    if (draw_button("add_harm", {x, by, 62.0f, bh}, "+ Harm", false, COL_VIOLET, true)) {
-        pending_action_ = "dup_safe_harmony";
-    }
-    x += 66.0f;
-
-    bool has_bed = !session_->backing_audio.empty();
-    RectF bed_btn{x, by, 50.0f, bh};
-    if (draw_button("add_bed", bed_btn, has_bed ? "Bed" : "+ Bed", has_bed, COL_SLATE, true)) {
-        if (has_bed && shift_held_) {
-            session_->backing_audio.clear();
-            session_->backing_path.clear();
-            set_status("Cleared Backing Reference Bed.");
-        } else {
-            const char* def_loc = session_->project_dir.empty() ? nullptr : session_->project_dir.c_str();
-            SDL_ShowOpenFileDialog(on_backing_dialog_cb, this, window_, BACKING_FILE_FILTERS, 2, def_loc, false);
-            set_status("Select a Backing Instrumental WAV (or Alt+drop any audio file onto the window).");
+    // -----------------------------------------------------------------------
+    // Zone 3 (Right): Contextual Post-Record Actions + Save + Session Dropdown
+    // -----------------------------------------------------------------------
+    float rx = right_start;
+    if (show_align_btn) {
+        if (draw_button("align_all", {rx, by, 58.0f, bh}, "Align", false, COL_EMERALD, true)) {
+            pending_action_ = "align_all";
         }
+        rx += 64.0f;
     }
-    if (!is_select_open() && bed_btn.contains(mouse_x_, mouse_y_) && mouse_right_pressed_ && has_bed) {
-        session_->backing_audio.clear();
-        session_->backing_path.clear();
-        set_status("Cleared Backing Reference Bed.");
+    if (show_proc_btn) {
+        if (draw_button("bypass", {rx, by, 54.0f, bh}, session_->bypass_processed ? "RAW" : "PROC",
+                        session_->bypass_processed, COL_AMBER, true)) {
+            session_->bypass_processed = !session_->bypass_processed;
+        }
+        rx += 60.0f;
     }
-    x += 54.0f;
+    if (show_render_btn) {
+        if (draw_button("render_back", {rx, by, 98.0f, bh}, "Render Back", true, COL_EMERALD, true)) {
+            pending_action_ = "render_back";
+        }
+        rx += 105.0f;
+        draw_vdiv(rx);
+        rx += 7.0f;
+    }
 
-    if (draw_button("export_midi", {x, by, 48.0f, bh}, "MIDI", false, COL_VIOLET, true)) {
-        pending_action_ = "export_midi";
-    }
-    x += 52.0f;
-
-    if (draw_button("save_btn", {x, by, 48.0f, bh}, "Save", false, COL_CYAN, true)) {
+    if (draw_button("save_btn", {rx, by, 56.0f, bh}, "Save", false, COL_CYAN, true)) {
         pending_action_ = "save_session";
     }
-    x += 54.0f;
+    rx += 62.0f;
 
-    // 6. Right-Aligned Return Mode Select + Export Layers + Primary Render Back CTA
-    float right_w = 326.0f;
-    float right_x = std::max(x + 8.0f, static_cast<float>(win_w_) - right_w - 12.0f);
-    bool dup_mode = (session_->return_mode == ReturnMode::DuplicateTracksWithFX);
-    static const std::vector<SelectOption> RET_OPTS = {
-        {"Replace In-Place", "Mute raw clips"},
-        {"Duplicate + FX",   "Keep original"}
+    const bool has_bed = !session_->backing_audio.empty();
+    const bool dup_mode = (session_->return_mode == ReturnMode::DuplicateTracksWithFX);
+    std::vector<SelectOption> sess_opts = {
+        {"Pull from Bitwig",         "DAW takes"},
+        {"Import Backing Bed",       has_bed ? "Loaded" : "WAV / FLAC"},
+        {"Export MIDI",              "Pitch -> SMF"},
+        {"Export Layers",            "SingGuide -> BW"},
+        {"Render Back to Bitwig",    "Commit audio"},
+        {"Return: Replace In-Place", dup_mode ? "Mute raw" : "Active"},
+        {"Return: Duplicate Tracks", dup_mode ? "Active" : "Keep FX"}
     };
-    draw_select("sel_return_mode", {right_x, by, 106.0f, bh},
-                dup_mode ? "Dup + FX" : "Replace", RET_OPTS, dup_mode ? 1 : 0,
+    if (has_bed) {
+        sess_opts.push_back({"Clear Backing Bed", "Remove"});
+    }
+    draw_select("sel_session_menu", {rx, by, 92.0f, bh}, "Session",
+                sess_opts, dup_mode ? 6 : 5,
                 [this](int idx) {
-                    session_->return_mode = (idx == 1) ? ReturnMode::DuplicateTracksWithFX : ReturnMode::ReplaceInPlace;
-                    set_status(session_->return_mode == ReturnMode::ReplaceInPlace
-                               ? "Return Path: Replace in-place on original Bitwig tracks (raw clips muted non-destructively)."
-                               : "Return Path: Duplicate original Bitwig tracks preserving all vocal FX layers.");
-                }, COL_AMBER, 210.0f);
-
-    if (draw_button("export_layers", {right_x + 112.0f, by, 106.0f, bh}, "Export Layers", true, COL_CYAN, true)) {
-        pending_action_ = "export_layers";
-    }
-    if (draw_button("render_back", {right_x + 224.0f, by, 102.0f, bh}, "Render Back", true, COL_EMERALD, true)) {
-        pending_action_ = "render_back";
-    }
+                    if (idx == 0) {
+                        pending_action_ = "pull_bitwig";
+                    } else if (idx == 1) {
+                        const char* def_loc = session_->project_dir.empty() ? nullptr : session_->project_dir.c_str();
+                        SDL_ShowOpenFileDialog(on_backing_dialog_cb, this, window_, BACKING_FILE_FILTERS, 2, def_loc, false);
+                        set_status("Select a Backing Instrumental WAV (or Alt+drop any audio file onto the window).");
+                    } else if (idx == 2) {
+                        pending_action_ = "export_midi";
+                    } else if (idx == 3) {
+                        pending_action_ = "export_layers";
+                    } else if (idx == 4) {
+                        pending_action_ = "render_back";
+                    } else if (idx == 5) {
+                        session_->return_mode = ReturnMode::ReplaceInPlace;
+                        set_status("Return Mode -> Replace In-Place (raw clips muted non-destructively).");
+                    } else if (idx == 6) {
+                        session_->return_mode = ReturnMode::DuplicateTracksWithFX;
+                        set_status("Return Mode -> Duplicate Tracks (preserves original vocal FX chains).");
+                    } else if (idx == 7) {
+                        session_->backing_audio.clear();
+                        session_->backing_path.clear();
+                        set_status("Cleared Backing Reference Bed.");
+                    }
+                }, COL_CYAN, 260.0f);
 }
 
 void WorkbenchUI::render_sidebar() {
@@ -3604,9 +3616,9 @@ void WorkbenchUI::render_sing_guide(RectF area) {
         return r.empty() ? "NOVA FX" : r;
     };
 
-    const float dock_h = 108.0f;
+    const float dock_h = 82.0f;
     const float prompter_h = 126.0f;
-    const float coach_w = std::clamp(area.w * 0.27f, 340.0f, 392.0f);
+    const float coach_w = std::clamp(area.w * 0.255f, 340.0f, 384.0f);
 
     RectF dock{area.x, area.y, area.w, dock_h};
     RectF prompter{area.x, area.y + dock_h, area.w, prompter_h};
@@ -3617,7 +3629,7 @@ void WorkbenchUI::render_sing_guide(RectF area) {
     const double bpm = std::max(40.0, session_->bpm);
     const double spb = 60.0 / bpm;
 
-    // Locate latest / active take for the active layer (for compact Take Strip & live audit pill)
+    // Locate latest / active take for the active layer (for Setup take actions & compact Audit Fit pill)
     int latest_take_idx = -1;
     if (session_->selected_take_idx >= 0 && session_->selected_take_idx < static_cast<int>(session_->takes.size()) &&
         (vg.active_layer_id.empty() || session_->takes[static_cast<size_t>(session_->selected_take_idx)].layer_id == vg.active_layer_id)) {
@@ -3636,17 +3648,20 @@ void WorkbenchUI::render_sing_guide(RectF area) {
     }
 
     // -----------------------------------------------------------------------
-    // 1. Top 3-Row Apple Select Dock + AKG P120 Studio Coach Card
+    // 1. Clean 2-Row SingGuide Dock + Compact AKG P120 Studio Coach Card
     // -----------------------------------------------------------------------
     fill_rounded_rect_grad(dock.x, dock.y, dock.w, dock.h, 0.0f, {0.086f, 0.098f, 0.126f, 1.0f}, COL_PANEL);
     draw_line(dock.x, dock.y + dock.h - 0.5f, dock.x + dock.w, dock.y + dock.h - 0.5f, COL_BORDER);
 
-    float max_left_x = dock.x + dock.w - coach_w - 16.0f;
-
-    // Row 1 (y + 7): Variation Select + Layer Select + Guide Mode Select + Timbre Select + Speed Select + Hear Lead
-    float rx = dock.x + 12.0f;
-    float r1y = dock.y + 7.0f;
+    const float max_left_x = dock.x + dock.w - coach_w - 18.0f;
     const float row_h = 28.0f;
+    const float r1y = dock.y + 9.0f;
+    const float r2y = dock.y + 45.0f;
+
+    // -----------------------------------------------------------------------
+    // Row 1: Song/Variation Select | Full Unclipped Vocal Track Pills | + Add Track v
+    // -----------------------------------------------------------------------
+    float rx = dock.x + 12.0f;
 
     if (vg.variations.empty()) {
         fill_rounded_rect(rx, r1y, 174.0f, row_h, 7.0f, COL_SURFACE);
@@ -3662,237 +3677,301 @@ void WorkbenchUI::render_sing_guide(RectF area) {
             var_opts.push_back({nm, v.source});
             if (v.id == vg.active_variation_id) var_cur = static_cast<int>(vi);
         }
-        draw_select("sel_sg_var", {rx, r1y, 152.0f, row_h}, var_opts[var_cur].label, var_opts, var_cur,
+        std::string var_lbl = var_opts[var_cur].label;
+        float var_w = std::clamp(measure_text_w(var_lbl, true, true) + 36.0f, 112.0f, 178.0f);
+        draw_select("sel_sg_var", {rx, r1y, var_w, row_h}, var_lbl, var_opts, var_cur,
                     [this](int idx) {
                         auto& g = session_->vocal_guide;
                         if (idx >= 0 && idx < static_cast<int>(g.variations.size())) {
                             g.active_variation_id = g.variations[idx].id;
-                            set_status("Switched Vocal Guide variation -> " +
+                            // Keep active_layer_id valid in the newly chosen variation
+                            bool has_cur = false;
+                            for (const auto& l : g.variations[idx].layers) {
+                                if (l.id == g.active_layer_id) { has_cur = true; break; }
+                            }
+                            if (!has_cur && !g.variations[idx].layers.empty()) {
+                                g.active_layer_id = g.variations[idx].layers[0].id;
+                                active_comp_layer_ = g.active_layer_id;
+                            }
+                            sg_chart_dirty_ = true;
+                            set_status("Switched Vocal Guide -> " +
                                        (g.variations[idx].name.empty() ? g.variations[idx].id : g.variations[idx].name));
                         }
-                    }, COL_CYAN, 210.0f);
-        rx += 158.0f;
+                    }, COL_CYAN, 224.0f);
+        rx += var_w + 8.0f;
     }
 
-    // Active Layer Select (with live take count & accuracy sublabels!)
-    struct LayerTab { std::string id; std::string label; };
+    draw_line(rx, r1y + 4.0f, rx, r1y + row_h - 4.0f, {0.26f, 0.30f, 0.38f, 0.55f}, 1.0f);
+    rx += 9.0f;
+
+    // Build visible Vocal Track Pills (FULL unclipped labels + active glowing dot + take count!)
+    struct LayerTab { std::string id; std::string label; std::string role; int takes; float best_pct; };
     std::vector<LayerTab> ltabs;
+    auto clean_layer_label = [](const std::string& id, const std::string& name) -> std::string {
+        if (name == "Main Lead" || (name.empty() && id == "lead")) return "Lead";
+        if (name == "Harmony -3rd (Safe)") return "Harmony -3rd";
+        if (!name.empty()) return name;
+        if (id == "double_l") return "Double L";
+        if (id == "double_r") return "Double R";
+        if (id == "harm_lo3") return "Harmony -3rd";
+        if (id == "harm_hi3") return "Harmony +3rd";
+        if (id == "oohs") return "Oohs";
+        return id;
+    };
+    auto layer_accent = [](const std::string& id, const std::string& role) -> Color4 {
+        if (id == "lead" || role == "lead") return COL_EMERALD;
+        if (id.find("double") != std::string::npos || role.find("double") != std::string::npos) return COL_CYAN;
+        if (id.find("harm") != std::string::npos || role.find("harm") != std::string::npos) return COL_VIOLET;
+        if (id.find("ooh") != std::string::npos || role.find("ooh") != std::string::npos) return COL_AMBER;
+        return COL_CYAN;
+    };
+
     if (const VocalVariation* v = vg.active_variation(); v && !v->layers.empty()) {
         for (const auto& l : v->layers) {
-            ltabs.push_back({l.id, l.name.empty() ? l.id : l.name});
+            int t_cnt = 0;
+            float best_pct = -1.0f;
+            for (const auto& tk : session_->takes) {
+                if (tk.layer_id == l.id && !tk.trashed) {
+                    ++t_cnt;
+                    if (tk.guide_score.scored_syllables > 0) best_pct = std::max(best_pct, tk.guide_score.pitch_pct);
+                }
+            }
+            ltabs.push_back({l.id, clean_layer_label(l.id, l.name), l.role, t_cnt, best_pct});
         }
     } else {
-        ltabs = {
-            {"lead", "Main Lead"}, {"double_l", "Double L"}, {"double_r", "Double R"},
-            {"harm_lo3", "Harm -3rd"}, {"oohs", "Oohs/Ahs"}
-        };
+        ltabs.push_back({"lead", "Lead", "lead", 0, -1.0f});
     }
-    std::vector<SelectOption> layer_opts;
-    int layer_cur = 0;
+
+    int active_tab_idx = 0;
     for (size_t li = 0; li < ltabs.size(); ++li) {
-        int t_cnt = 0;
-        float best_pct = -1.0f;
-        for (const auto& tk : session_->takes) {
-            if (tk.layer_id == ltabs[li].id && !tk.trashed) {
-                ++t_cnt;
-                if (tk.guide_score.scored_syllables > 0) best_pct = std::max(best_pct, tk.guide_score.pitch_pct);
+        if (ltabs[li].id == vg.active_layer_id) { active_tab_idx = static_cast<int>(li); break; }
+    }
+
+    // Check accent flash for newly added tracks (visual feedback without hijacking the vocalist off Lead!)
+    const uint64_t now_ticks = SDL_GetTicks();
+    float flash_alpha = 0.0f;
+    if (!sg_flash_layer_ids_.empty()) {
+        if (snap_animations_ || now_ticks >= sg_flash_until_ms_) {
+            sg_flash_layer_ids_.clear();
+        } else {
+            float rem = static_cast<float>(sg_flash_until_ms_ - now_ticks) / 1800.0f;
+            flash_alpha = std::clamp(rem, 0.0f, 1.0f) * (0.55f + 0.45f * std::sin(static_cast<float>(now_ticks) * 0.014f));
+            any_anim_active_ = true;
+        }
+    }
+    auto is_flashing = [&](const std::string& id) -> bool {
+        if (flash_alpha <= 0.01f) return false;
+        for (const auto& fid : sg_flash_layer_ids_) if (fid == id) return true;
+        return false;
+    };
+
+    const float add_btn_w = 108.0f;
+    const float more_btn_w = 72.0f;
+    const float pills_limit_x = max_left_x - add_btn_w - 6.0f;
+
+    auto measure_pill_w = [&](const LayerTab& lt, bool is_act) -> float {
+        float w = 12.0f + (is_act ? 14.0f : 0.0f) + measure_text_w(lt.label, true, true) + 12.0f;
+        if (lt.takes > 0) {
+            w += measure_text_w(std::to_string(lt.takes), true, true) + 14.0f;
+        }
+        return std::ceil(w);
+    };
+
+    // Fit as many full-label pills as comfortably possible (max 5 visible inline, rest in More v)
+    std::vector<size_t> visible_indices;
+    std::vector<size_t> overflow_indices;
+    float sim_x = rx;
+    for (size_t li = 0; li < ltabs.size(); ++li) {
+        bool is_act = (static_cast<int>(li) == active_tab_idx);
+        float pw = measure_pill_w(ltabs[li], is_act);
+        bool remaining_after = (li + 1 < ltabs.size());
+        float cap_x = (remaining_after || !overflow_indices.empty())
+            ? (pills_limit_x - more_btn_w - 6.0f)
+            : pills_limit_x;
+        if (visible_indices.size() < 5 && (visible_indices.empty() || sim_x + pw <= cap_x)) {
+            visible_indices.push_back(li);
+            sim_x += pw + 6.0f;
+        } else {
+            overflow_indices.push_back(li);
+        }
+    }
+    // Always keep the currently active layer visible directly in the strip!
+    if (!overflow_indices.empty()) {
+        auto it_act = std::find(overflow_indices.begin(), overflow_indices.end(), static_cast<size_t>(active_tab_idx));
+        if (it_act != overflow_indices.end() && !visible_indices.empty()) {
+            size_t swapped = visible_indices.back();
+            visible_indices.back() = *it_act;
+            *it_act = swapped;
+        }
+    }
+
+    for (size_t li : visible_indices) {
+        const auto& lt = ltabs[li];
+        const bool is_act = (static_cast<int>(li) == active_tab_idx);
+        const bool fl = is_flashing(lt.id);
+        const float pw = measure_pill_w(lt, is_act);
+        const Color4 acc = layer_accent(lt.id, lt.role);
+        RectF pr{rx, r1y, pw, row_h};
+
+        bool can_hit = !is_select_open();
+        bool hov = can_hit && pr.contains(mouse_x_, mouse_y_);
+        float ht = animate_scalar("sg_trk_h:" + lt.id, hov ? 1.0f : 0.0f, 20.0f);
+        float at = animate_scalar("sg_trk_a:" + lt.id, is_act ? 1.0f : 0.0f, 18.0f);
+
+        Color4 base_top = lerp_col(COL_CARD, COL_CARD_HI, ht);
+        Color4 act_top  = {acc.r * 0.28f + 0.04f, acc.g * 0.28f + 0.05f, acc.b * 0.28f + 0.07f, 1.0f};
+        Color4 bg_top   = lerp_col(base_top, act_top, at);
+        if (fl) bg_top  = lerp_col(bg_top, act_top, flash_alpha * 0.85f);
+        Color4 bg_bot   = lift_col(bg_top, -0.02f);
+        Color4 bd       = lerp_col(lerp_col(COL_BORDER, COL_BORDER_HI, ht), acc, std::max(at, fl ? flash_alpha : 0.0f));
+
+        if (is_act || fl) {
+            float glow_a = is_act ? 0.16f : (0.24f * flash_alpha);
+            fill_rounded_rect(pr.x - 1.0f, pr.y - 1.0f, pr.w + 2.0f, pr.h + 2.0f, 8.0f,
+                              {acc.r, acc.g, acc.b, glow_a});
+        }
+        fill_rounded_rect_grad(pr.x, pr.y, pr.w, pr.h, 7.0f, bg_top, bg_bot);
+        draw_line(pr.x + 7.0f, pr.y + 1.0f, pr.x + pr.w - 7.0f, pr.y + 1.0f,
+                  {1.0f, 1.0f, 1.0f, is_act ? 0.14f : (0.04f + 0.04f * ht)}, 1.0f);
+        stroke_rounded_rect(pr.x, pr.y, pr.w, pr.h, 7.0f, bd, (is_act || fl) ? 1.45f : 1.0f);
+
+        float tx = pr.x + 11.0f;
+        if (is_act) {
+            fill_circle(tx + 3.5f, pr.y + pr.h * 0.5f, 3.6f, acc, 12);
+            tx += 13.0f;
+        }
+        Color4 tc = is_act ? COL_TEXT : lerp_col(COL_TEXT_SUB, COL_TEXT, std::max(ht, fl ? flash_alpha : 0.0f));
+        draw_text(lt.label, tx, pr.y + (pr.h - 14.0f) * 0.5f - 0.5f, tc, true, true);
+
+        if (lt.takes > 0) {
+            std::string tb = std::to_string(lt.takes);
+            float bw = measure_text_w(tb, true, true) + 9.0f;
+            float bx = pr.x + pr.w - bw - 6.0f;
+            fill_rounded_rect(bx, pr.y + 6.0f, bw, pr.h - 12.0f, 5.0f,
+                              is_act ? Color4{acc.r, acc.g, acc.b, 0.28f} : Color4{0.18f, 0.22f, 0.30f, 0.90f});
+            draw_text(tb, bx + 4.5f, pr.y + 6.5f, is_act ? acc : COL_TEXT_DIM, true, true);
+        }
+
+        if (hov && mouse_just_pressed_) {
+            vg.active_layer_id = lt.id;
+            active_comp_layer_ = lt.id;
+            sg_chart_dirty_ = true;
+            set_status("Recording track -> " + lt.label);
+        }
+        rx += pw + 6.0f;
+    }
+
+    if (!overflow_indices.empty()) {
+        std::vector<SelectOption> more_opts;
+        std::vector<std::string> more_ids;
+        std::vector<std::string> more_labels;
+        for (size_t oi : overflow_indices) {
+            const auto& lt = ltabs[oi];
+            std::string sub;
+            if (lt.takes > 0) {
+                char sb[32];
+                if (lt.best_pct >= 0.0f) std::snprintf(sb, sizeof(sb), "%d takes · %.0f%%", lt.takes, lt.best_pct);
+                else std::snprintf(sb, sizeof(sb), "%d takes", lt.takes);
+                sub = sb;
             }
+            more_opts.push_back({lt.label, sub});
+            more_ids.push_back(lt.id);
+            more_labels.push_back(lt.label);
         }
-        std::string sub;
-        if (t_cnt > 0) {
-            char sb[32];
-            if (best_pct >= 0.0f) std::snprintf(sb, sizeof(sb), "%d takes · %.0f%%", t_cnt, best_pct);
-            else std::snprintf(sb, sizeof(sb), "%d takes", t_cnt);
-            sub = sb;
+        draw_select("sel_sg_more_layers", {rx, r1y, more_btn_w, row_h},
+                    "More", more_opts, -1,
+                    [this, more_ids, more_labels](int idx) {
+                        if (idx >= 0 && idx < static_cast<int>(more_ids.size())) {
+                            session_->vocal_guide.active_layer_id = more_ids[idx];
+                            active_comp_layer_ = more_ids[idx];
+                            sg_chart_dirty_ = true;
+                            set_status("Recording track -> " + more_labels[idx]);
+                        }
+                    }, COL_VIOLET, 196.0f);
+        rx += more_btn_w + 6.0f;
+    }
+
+    // Single clean "+ Add Track v" Apple Select Dropdown (appends track WITHOUT hijacking active track!)
+    {
+        const std::string cur_id = ltabs[static_cast<size_t>(active_tab_idx)].id;
+        const std::string cur_lbl = ltabs[static_cast<size_t>(active_tab_idx)].label;
+        const bool can_remove = (cur_id != "lead" && ltabs.size() > 1);
+        std::vector<SelectOption> add_opts = {
+            {"Add Harmony (-3rd)",    "Below Lead"},
+            {"Add Harmony (+3rd)",    "Ceiling-safe"},
+            {"Add Double L/R",        "Wide stereo"},
+            {"Add Oohs / Choir Pad",  "Sustained"}
+        };
+        if (can_remove) {
+            add_opts.push_back({"Remove Current Track", cur_lbl});
         }
-        layer_opts.push_back({ltabs[li].label, sub});
-        if (vg.active_layer_id == ltabs[li].id) layer_cur = static_cast<int>(li);
+        draw_select("sel_sg_add_track", {rx, r1y, add_btn_w, row_h}, "+ Add Track",
+                    add_opts, -1,
+                    [this, cur_id](int idx) {
+                        if (idx == 0) {
+                            pending_gen_layer_role_ = "harm_lo3";
+                            pending_action_ = "gen_guide_layer";
+                        } else if (idx == 1) {
+                            pending_gen_layer_role_ = "harm_hi3";
+                            pending_action_ = "gen_guide_layer";
+                        } else if (idx == 2) {
+                            pending_gen_layer_role_ = "double_lr";
+                            pending_action_ = "gen_guide_layer";
+                        } else if (idx == 3) {
+                            pending_gen_layer_role_ = "oohs";
+                            pending_action_ = "gen_guide_layer";
+                        } else if (idx == 4) {
+                            pending_remove_layer_id_ = cur_id;
+                            pending_action_ = "remove_guide_layer";
+                        }
+                    }, COL_VIOLET, 240.0f);
     }
-    draw_select("sel_sg_layer", {rx, r1y, 144.0f, row_h},
-                "Layer: " + layer_opts[layer_cur].label, layer_opts, layer_cur,
-                [this, ltabs](int idx) {
-                    if (idx >= 0 && idx < static_cast<int>(ltabs.size())) {
-                        session_->vocal_guide.active_layer_id = ltabs[idx].id;
-                        active_comp_layer_ = ltabs[idx].id;
-                        set_status("Active SingGuide layer -> " + ltabs[idx].label);
-                    }
-                }, COL_VIOLET, 210.0f);
-    rx += 150.0f;
 
-    static const std::vector<SelectOption> GSM_OPTS = {
-        {"Off",       "Silent"},
-        {"Auto-Duck", "Ducks on mic"},
-        {"Always On", "Continuous"}
-    };
-    int gsm_idx = std::clamp(static_cast<int>(vg.guide_synth_mode), 0, 2);
-    draw_select("sel_sg_mode", {rx, r1y, 134.0f, row_h},
-                "Guide: " + GSM_OPTS[gsm_idx].label, GSM_OPTS, gsm_idx,
-                [this](int idx) {
-                    session_->vocal_guide.guide_synth_mode = static_cast<GuideSynthMode>(std::clamp(idx, 0, 2));
-                }, COL_EMERALD, 196.0f);
-    rx += 140.0f;
+    // -----------------------------------------------------------------------
+    // Row 2: Pitch Guide Cluster (Guide Pitch ON/OFF + Guide Vol + Mode + Timbre)
+    //      | View & Setup Cluster (Zoom + Speed + Click + Setup v)
+    // -----------------------------------------------------------------------
+    float r2x = dock.x + 12.0f;
 
-    static const std::vector<SelectOption> GST_OPTS = {
-        {"Formant Warm",   "Natural vowel"},
-        {"Formant Bright", "Cut-through"},
-        {"Soft Bell",      "Pitch cue"}
-    };
-    int gst_idx = std::clamp(static_cast<int>(vg.guide_synth_timbre), 0, 2);
-    draw_select("sel_sg_timbre", {rx, r1y, 122.0f, row_h},
-                GST_OPTS[gst_idx].label, GST_OPTS, gst_idx,
-                [this](int idx) {
-                    session_->vocal_guide.guide_synth_timbre = static_cast<GuideSynthTimbre>(std::clamp(idx, 0, 2));
-                }, COL_VIOLET, 206.0f);
-    rx += 128.0f;
-
-    float cur_spd = audio_ ? audio_->practice_speed() : session_->practice_speed;
-    static const float SPDS[3] = {1.0f, 0.85f, 0.75f};
-    static const std::vector<SelectOption> SPD_OPTS = {
-        {"1.0x",  "Full tempo"},
-        {"0.85x", "Practice"},
-        {"0.75x", "Slow drill"}
-    };
-    int spd_idx = (cur_spd < 0.80f) ? 2 : (cur_spd < 0.92f ? 1 : 0);
-    draw_select("sel_sg_speed", {rx, r1y, 74.0f, row_h},
-                SPD_OPTS[spd_idx].label, SPD_OPTS, spd_idx,
-                [this](int idx) {
-                    int si = std::clamp(idx, 0, 2);
-                    session_->practice_speed = SPDS[si];
-                    if (audio_) audio_->set_practice_speed(SPDS[si]);
-                    set_status("Practice speed -> " + SPD_OPTS[si].label + " (standalone Guide Synth tempo)");
-                }, COL_AMBER, 160.0f);
-    rx += 80.0f;
-
-    if (rx + 86.0f <= max_left_x) {
-        if (draw_button("sg_hear_lead", {rx, r1y, 86.0f, row_h}, "Hear Lead",
-                        vg.hear_lead_on_harmony, COL_CYAN, true)) {
-            vg.hear_lead_on_harmony = !vg.hear_lead_on_harmony;
+    // 2a. Crisp 1-Click "Guide Pitch" ON/OFF Pill (silences BOTH guide_voice_ & lead_ref_voice_, 1:1 synced!)
+    const bool guide_pitch_on = vg.is_hear_lead_enabled();
+    {
+        RectF gp_r{r2x, r2y, 108.0f, row_h};
+        bool can_hit = !is_select_open();
+        bool hov = can_hit && gp_r.contains(mouse_x_, mouse_y_);
+        float ht = animate_scalar("h:sg_gp", hov ? 1.0f : 0.0f, 20.0f);
+        float at = animate_scalar("a:sg_gp", guide_pitch_on ? 1.0f : 0.0f, 18.0f);
+        Color4 bg_top = lerp_col(lerp_col(COL_CARD, COL_CARD_HI, ht),
+                                 {0.05f, 0.28f, 0.24f, 1.0f}, at);
+        Color4 bg_bot = lift_col(bg_top, -0.02f);
+        Color4 bd = lerp_col(lerp_col(COL_BORDER, COL_BORDER_HI, ht), COL_EMERALD, at);
+        if (at > 0.1f) {
+            fill_rounded_rect(gp_r.x - 1.0f, gp_r.y - 1.0f, gp_r.w + 2.0f, gp_r.h + 2.0f, 8.0f,
+                              {COL_EMERALD.r, COL_EMERALD.g, COL_EMERALD.b, 0.14f * at});
         }
-    }
-
-    // Row 2 (y + 40): Capture Arm + Calibrate + Count-In + Click + Ceiling-Safe Layer Generators
-    float l2x = dock.x + 12.0f;
-    float r2y = dock.y + 40.0f;
-
-    bool armed = audio_ && audio_->capture_armed();
-    bool rec_now = audio_ && audio_->is_recording_take();
-    if (draw_button("sg_arm", {l2x, r2y, 92.0f, row_h}, rec_now ? "Rec Live" : (armed ? "Armed" : "Capture"),
-                    armed || rec_now, COL_ROSE, true)) {
-        if (audio_) audio_->set_capture_armed(!armed);
-    }
-    if (armed || rec_now) {
-        float pulse = snap_animations_ ? 1.0f : (0.55f + 0.45f * std::sin(static_cast<float>(SDL_GetTicks()) * 0.008f));
-        fill_circle(l2x + 12.0f, r2y + row_h * 0.5f, 3.6f, {COL_ROSE.r, COL_ROSE.g, COL_ROSE.b, pulse}, 12);
-    }
-    l2x += 98.0f;
-
-    CalibrationState cstate = audio_ ? audio_->calibration_state() : CalibrationState::Idle;
-    std::string cal_lbl = "Calib";
-    if (cstate == CalibrationState::Running) {
-        cal_lbl = "Calib...";
-    } else if (audio_ && audio_->input_latency_samples() > 0) {
-        char cb[24];
-        std::snprintf(cb, sizeof(cb), "Lat %.1fms", audio_->last_calibration_ms());
-        cal_lbl = cb;
-    }
-    if (draw_button("sg_calib", {l2x, r2y, 82.0f, row_h}, cal_lbl,
-                    cstate == CalibrationState::Running, COL_AMBER, true)) {
-        if (audio_) {
-            audio_->start_latency_calibration();
-            set_status("Running 3-click hardware ADC loopback latency calibration...");
+        fill_rounded_rect_grad(gp_r.x, gp_r.y, gp_r.w, gp_r.h, 7.0f, bg_top, bg_bot);
+        stroke_rounded_rect(gp_r.x, gp_r.y, gp_r.w, gp_r.h, 7.0f, bd, guide_pitch_on ? 1.35f : 1.0f);
+        fill_circle(gp_r.x + 13.0f, gp_r.y + gp_r.h * 0.5f, 3.6f,
+                    guide_pitch_on ? COL_EMERALD : Color4{0.34f, 0.38f, 0.46f, 1.0f}, 12);
+        draw_text("Guide Pitch", gp_r.x + 23.0f, gp_r.y + (gp_r.h - 14.0f) * 0.5f - 0.5f,
+                  guide_pitch_on ? COL_TEXT : lerp_col(COL_TEXT_DIM, COL_TEXT_SUB, ht), true, true);
+        if (hov && mouse_just_pressed_) {
+            const bool next_on = !guide_pitch_on;
+            vg.set_hear_lead_enabled(next_on);
+            if (audio_) audio_->set_hear_lead_enabled(next_on);
+            sg_chart_dirty_ = true;
+            set_status(next_on
+                ? (std::string("Guide Pitch ON (") +
+                   (vg.guide_synth_mode == GuideSynthMode::AlwaysOn ? "Always On)" : "Auto-Duck)"))
+                : "Guide Pitch OFF — follow-along pitch guide silenced.");
         }
-    }
-    l2x += 88.0f;
-
-    bool ci_now = audio_ && audio_->is_counting_in();
-    if (draw_button("sg_countin", {l2x, r2y, 82.0f, row_h}, ci_now ? "Counting" : "Count-In",
-                    ci_now, COL_CYAN, true)) {
-        if (audio_) {
-            audio_->trigger_standalone_count_in(4);
-            set_status("4-beat count-in started — breathe and come in on beat 1!");
-        }
-    }
-    l2x += 88.0f;
-
-    bool click_on = audio_ && audio_->pre_roll_click_enabled();
-    if (draw_button("sg_click", {l2x, r2y, 82.0f, row_h}, click_on ? "Click On" : "Click Off",
-                    click_on, COL_EMERALD, true)) {
-        if (audio_) audio_->set_pre_roll_click_enabled(!click_on);
-    }
-    l2x += 92.0f;
-
-    draw_line(l2x, r2y + 4.0f, l2x, r2y + row_h - 4.0f, {0.26f, 0.30f, 0.38f, 0.55f}, 1.0f);
-    l2x += 10.0f;
-
-    draw_text("GENERATE:", l2x, r2y + 7.5f, COL_TEXT_DIM, true, true);
-    l2x += measure_text_w("GENERATE:", true, true) + 8.0f;
-
-    if (l2x + 92.0f <= max_left_x) {
-        if (draw_button("sg_gen_harm", {l2x, r2y, 92.0f, row_h}, "+ Harm -3rd", false, COL_VIOLET, true)) {
-            pending_gen_layer_role_ = "harm_lo3";
-            pending_action_ = "gen_guide_layer";
-        }
-        l2x += 98.0f;
-    }
-    if (l2x + 84.0f <= max_left_x) {
-        if (draw_button("sg_gen_dbl", {l2x, r2y, 84.0f, row_h}, "+ Dbl L/R", false, COL_EMERALD, true)) {
-            pending_gen_layer_role_ = "double_lr";
-            pending_action_ = "gen_guide_layer";
-        }
-        l2x += 90.0f;
-    }
-    if (l2x + 70.0f <= max_left_x) {
-        if (draw_button("sg_gen_oohs", {l2x, r2y, 70.0f, row_h}, "+ Oohs", false, COL_CYAN, true)) {
-            pending_gen_layer_role_ = "oohs";
-            pending_action_ = "gen_guide_layer";
-        }
+        r2x += gp_r.w + 6.0f;
     }
 
-    // Row 3 (y + 73): Output Device Select + Guide Volume Slider + Replay + Vector Star/Trash + Audit Fit Pill
-    float r3x = dock.x + 12.0f;
-    float r3y = dock.y + 73.0f;
-
-    // 3a. Unified Styled Output Device Select Dropdown
-    std::string act_dev = audio_ ? audio_->active_playback_device() : "Default";
-    std::string dev_short = act_dev;
-    if (dev_short.find("UMC404HD") != std::string::npos || dev_short.find("U192k") != std::string::npos) {
-        dev_short = "UMC404HD";
-    } else if (dev_short.size() > 16) {
-        dev_short = dev_short.substr(0, 15) + "..";
-    }
-    if (open_select_id_ == "sel_sg_output" && cached_output_devices_.empty() && audio_) {
-        cached_output_devices_ = audio_->list_playback_devices();
-    }
-    std::vector<SelectOption> out_opts;
-    std::vector<std::string> out_raw;
-    out_opts.push_back({"Default", "System"});
-    out_raw.push_back("Default");
-    for (const auto& d : cached_output_devices_) {
-        if (d == "Default") continue;
-        out_opts.push_back({d, ""});
-        out_raw.push_back(d);
-    }
-    int out_cur = 0;
-    for (size_t oi = 0; oi < out_raw.size(); ++oi) {
-        if (out_raw[oi] == act_dev) { out_cur = static_cast<int>(oi); break; }
-    }
-    draw_select("sel_sg_output", {r3x, r3y, 152.0f, row_h},
-                "Out: " + dev_short, out_opts, out_cur,
-                [this, out_raw](int idx) {
-                    if (idx >= 0 && idx < static_cast<int>(out_raw.size())) {
-                        pending_output_device_ = out_raw[idx];
-                        pending_action_ = "select_output_device";
-                    }
-                }, COL_CYAN, 290.0f);
-    if (open_select_id_ == "sel_sg_output" && select_just_toggled_ && audio_) {
-        cached_output_devices_ = audio_->list_playback_devices();
-    }
-    r3x += 158.0f;
-
-    // 3b. Tactile Guide Synth Volume Slider (-24..+12 dB, default 0 dB, thumb + wheel fine adjust + persist!)
+    // 2b. Tactile Guide Synth Volume Slider (-24..+12 dB) right beside Guide Pitch!
     {
         float g_db = audio_ ? audio_->guide_gain_db() : vg.guide_gain_db;
-        RectF vol_r{r3x, r3y, 206.0f, row_h};
+        RectF vol_r{r2x, r2y, 166.0f, row_h};
         sg_guide_vol_rect_ = vol_r;
         bool vol_hov = !is_select_open() && vol_r.contains(mouse_x_, mouse_y_);
         bool vol_act = (active_slider_id_ == "sg_guide_vol");
@@ -3919,24 +3998,63 @@ void WorkbenchUI::render_sing_guide(RectF area) {
             }
         }
         float norm = std::clamp((g_db + 24.0f) / 36.0f, 0.0f, 1.0f);
-        float zero_u = 24.0f / 36.0f; // 0 dB unity tick mark
+        float zero_u = 24.0f / 36.0f;
         fill_rounded_rect(tr_x, tr_y, tr_w, 4.5f, 2.25f, {0.13f, 0.16f, 0.22f, 1.0f});
         draw_line(tr_x + tr_w * zero_u, tr_y - 1.5f, tr_x + tr_w * zero_u, tr_y + 6.0f, {0.48f, 0.56f, 0.68f, 0.70f}, 1.0f);
-        Color4 bar_c = (g_db > 6.0f) ? COL_AMBER : COL_EMERALD;
+        Color4 bar_c = !guide_pitch_on ? COL_SLATE : ((g_db > 6.0f) ? COL_AMBER : COL_EMERALD);
         fill_rounded_rect(tr_x, tr_y, std::max(2.0f, tr_w * norm), 4.5f, 2.25f, bar_c);
         float thumb_x = tr_x + tr_w * norm;
-        fill_circle(thumb_x, tr_y + 2.25f, vol_act ? 5.8f : 4.8f, COL_TEXT, 14);
-        fill_circle(thumb_x, tr_y + 2.25f, vol_act ? 3.0f : 2.4f, bar_c, 12);
+        fill_circle(thumb_x, tr_y + 2.25f, vol_act ? 5.6f : 4.6f, guide_pitch_on ? COL_TEXT : COL_TEXT_SUB, 14);
+        fill_circle(thumb_x, tr_y + 2.25f, vol_act ? 2.8f : 2.2f, bar_c, 12);
 
-        draw_text("Guide Vol", vol_r.x + 10.0f, vol_r.y + 2.5f, COL_TEXT_SUB, true, true);
+        draw_text("Guide Vol", vol_r.x + 10.0f, vol_r.y + 2.5f, guide_pitch_on ? COL_TEXT_SUB : COL_TEXT_DIM, true, true);
         char vb[24];
         std::snprintf(vb, sizeof(vb), "%+.0f dB", std::fabs(g_db) < 0.05f ? 0.0f : g_db);
         float vw = measure_text_w(vb, true, true);
         draw_text(vb, vol_r.x + vol_r.w - vw - 9.0f, vol_r.y + 2.5f, bar_c, true, true);
-        r3x += vol_r.w + 6.0f;
+        r2x += vol_r.w + 6.0f;
     }
 
-    // 3b2. Styled Apple Phrase Zoom Select Dropdown (default 4 Bars!)
+    // 2c. Compact Guide Mode Select (1:1 synced with Guide Pitch pill!)
+    static const std::vector<SelectOption> GSM_OPTS = {
+        {"Off",       "Silent"},
+        {"Auto-Duck", "Ducks on mic"},
+        {"Always On", "Continuous"}
+    };
+    int gsm_idx = std::clamp(static_cast<int>(vg.guide_synth_mode), 0, 2);
+    draw_select("sel_sg_mode", {r2x, r2y, 98.0f, row_h},
+                GSM_OPTS[gsm_idx].label, GSM_OPTS, gsm_idx,
+                [this](int idx) {
+                    int clamped = std::clamp(idx, 0, 2);
+                    GuideSynthMode next_mode = static_cast<GuideSynthMode>(clamped);
+                    session_->vocal_guide.set_guide_synth_mode(next_mode);
+                    if (audio_) audio_->set_guide_synth_mode(next_mode);
+                    sg_chart_dirty_ = true;
+                    set_status("Guide Pitch -> " + GSM_OPTS[clamped].label);
+                }, COL_EMERALD, 196.0f);
+    r2x += 104.0f;
+
+    // 2d. Compact Guide Timbre Select
+    static const std::vector<SelectOption> GST_OPTS = {
+        {"Formant Warm",   "Natural vowel"},
+        {"Formant Bright", "Cut-through"},
+        {"Soft Bell",      "Pitch cue"}
+    };
+    static const char* GST_SHORT[3] = {"Warm", "Bright", "Soft Bell"};
+    int gst_idx = std::clamp(static_cast<int>(vg.guide_synth_timbre), 0, 2);
+    draw_select("sel_sg_timbre", {r2x, r2y, 84.0f, row_h},
+                GST_SHORT[gst_idx], GST_OPTS, gst_idx,
+                [this](int idx) {
+                    session_->vocal_guide.guide_synth_timbre = static_cast<GuideSynthTimbre>(std::clamp(idx, 0, 2));
+                    sg_chart_dirty_ = true;
+                }, COL_VIOLET, 206.0f);
+    r2x += 92.0f;
+
+    // Hairline divider separating Pitch Guide cluster from View & Setup cluster
+    draw_line(r2x, r2y + 4.0f, r2x, r2y + row_h - 4.0f, {0.26f, 0.30f, 0.38f, 0.55f}, 1.0f);
+    r2x += 9.0f;
+
+    // 2e. Phrase Zoom Select (persisted in audio.json & session JSON)
     {
         static const float ZOOM_BARS[4] = {2.0f, 4.0f, 6.0f, 8.0f};
         static const std::vector<SelectOption> ZOOM_OPTS = {
@@ -3957,7 +4075,7 @@ void WorkbenchUI::render_sing_guide(RectF area) {
         } else {
             std::snprintf(zb, sizeof(zb), "Zoom: %.1f Bars", sg_zoom_bars_);
         }
-        draw_select("sel_sg_zoom", {r3x, r3y, 126.0f, row_h}, zb, ZOOM_OPTS, z_cur,
+        draw_select("sel_sg_zoom", {r2x, r2y, 114.0f, row_h}, zb, ZOOM_OPTS, z_cur,
                     [this](int idx) {
                         int zi = std::clamp(idx, 0, 3);
                         sg_zoom_bars_ = ZOOM_BARS[zi];
@@ -3966,54 +4084,196 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                         sg_chart_dirty_ = true;
                         set_status("SingGuide phrase zoom -> " + ZOOM_OPTS[zi].label + " (" + ZOOM_OPTS[zi].sublabel + ", saved)");
                     }, COL_CYAN, 178.0f);
-        r3x += 132.0f;
+        r2x += 120.0f;
     }
 
-    // 3c. Compact Take Strip: Instant Replay (R), Vector Star, Vector Trash & Live Audit Pill
+    // 2f. Practice Speed Select
+    float cur_spd = audio_ ? audio_->practice_speed() : session_->practice_speed;
+    static const float SPDS[3] = {1.0f, 0.85f, 0.75f};
+    static const std::vector<SelectOption> SPD_OPTS = {
+        {"1.0x",  "Full tempo"},
+        {"0.85x", "Practice"},
+        {"0.75x", "Slow drill"}
+    };
+    int spd_idx = (cur_spd < 0.80f) ? 2 : (cur_spd < 0.92f ? 1 : 0);
+    draw_select("sel_sg_speed", {r2x, r2y, 68.0f, row_h},
+                SPD_OPTS[spd_idx].label, SPD_OPTS, spd_idx,
+                [this](int idx) {
+                    int si = std::clamp(idx, 0, 2);
+                    session_->practice_speed = SPDS[si];
+                    if (audio_) audio_->set_practice_speed(SPDS[si]);
+                    set_status("Practice speed -> " + SPD_OPTS[si].label + " (standalone Guide Pitch tempo)");
+                }, COL_AMBER, 160.0f);
+    r2x += 74.0f;
+
+    // 2g. Click Toggle Pill
+    bool click_on = audio_ && audio_->pre_roll_click_enabled();
+    if (draw_button("sg_click", {r2x, r2y, 64.0f, row_h}, "Click", click_on, COL_EMERALD, true)) {
+        if (audio_) audio_->set_pre_roll_click_enabled(!click_on);
+        set_status(click_on ? "Pre-roll click OFF." : "Pre-roll click ON.");
+    }
+    r2x += 70.0f;
+
+    // 2h. Clean "Setup v" Apple Select Dropdown (Audio Output, Capture Arm, Count-In, Latency Calib + Take Actions!)
+    {
+        bool armed = audio_ && audio_->capture_armed();
+        bool rec_now = audio_ && audio_->is_recording_take();
+        bool ci_now = audio_ && audio_->is_counting_in();
+        CalibrationState cstate = audio_ ? audio_->calibration_state() : CalibrationState::Idle;
+        std::string cal_sub = "3-click test";
+        if (cstate == CalibrationState::Running) {
+            cal_sub = "Running...";
+        } else if (audio_ && audio_->input_latency_samples() > 0) {
+            char cb[24];
+            std::snprintf(cb, sizeof(cb), "%.1f ms", audio_->last_calibration_ms());
+            cal_sub = cb;
+        }
+        std::string act_dev = audio_ ? audio_->active_playback_device() : "Default";
+        if (open_select_id_ == "sel_sg_setup" && (cached_output_devices_.empty() || select_just_toggled_) && audio_) {
+            cached_output_devices_ = audio_->list_playback_devices();
+        }
+
+        enum class SetupKind { Capture, CountIn, Calib, Replay, Star, Trash, Output };
+        struct SetupEntry { SetupKind kind; std::string param; };
+        std::vector<SelectOption> setup_opts;
+        std::vector<SetupEntry> setup_entries;
+
+        setup_opts.push_back({rec_now ? "Capture: Recording Live" : (armed ? "Capture: Armed" : "Capture: Off"),
+                              armed ? "Click to disarm" : "Arm mic"});
+        setup_entries.push_back({SetupKind::Capture, ""});
+
+        setup_opts.push_back({ci_now ? "Count-In: Counting..." : "Count-In (4 Beats)", "Standalone"});
+        setup_entries.push_back({SetupKind::CountIn, ""});
+
+        setup_opts.push_back({"Mic Latency Calibration", cal_sub});
+        setup_entries.push_back({SetupKind::Calib, ""});
+
+        const bool has_take = (latest_take_idx >= 0 && latest_take_idx < static_cast<int>(session_->takes.size()));
+        if (has_take) {
+            const auto& ltk = session_->takes[static_cast<size_t>(latest_take_idx)];
+            bool replaying = audio_ && audio_->is_replaying_take();
+            setup_opts.push_back({replaying ? "Stop Take Replay" : "Replay Latest Take", "[R]"});
+            setup_entries.push_back({SetupKind::Replay, ""});
+
+            setup_opts.push_back({ltk.starred ? "Unstar Latest Take" : "Star Latest Take",
+                                  ltk.starred ? "Starred" : "+0.08 comp"});
+            setup_entries.push_back({SetupKind::Star, ""});
+
+            setup_opts.push_back({ltk.trashed ? "Restore Latest Take" : "Trash Latest Take",
+                                  ltk.trashed ? "Excluded" : "Exclude"});
+            setup_entries.push_back({SetupKind::Trash, ""});
+        }
+
+        int active_out_idx = -1;
+        auto push_output_entry = [&](const std::string& raw_name, const std::string& display_name, const std::string& fallback_sub) {
+            bool is_cur = (act_dev == raw_name) || (raw_name == "Default" && act_dev == "Default");
+            if (is_cur) active_out_idx = static_cast<int>(setup_opts.size());
+            setup_opts.push_back({"Output: " + display_name, is_cur ? "Active" : fallback_sub});
+            setup_entries.push_back({SetupKind::Output, raw_name});
+        };
+        push_output_entry("Default", "Default", "System");
+        for (const auto& d : cached_output_devices_) {
+            if (d == "Default") continue;
+            std::string short_d = d;
+            if (short_d.find("UMC404HD") != std::string::npos || short_d.find("U192k") != std::string::npos) {
+                short_d = "UMC404HD";
+            } else if (short_d.size() > 20) {
+                short_d = short_d.substr(0, 19) + "..";
+            }
+            push_output_entry(d, short_d, "Audio");
+        }
+
+        RectF setup_r{r2x, r2y, 82.0f, row_h};
+        draw_select("sel_sg_setup", setup_r, rec_now ? "Rec" : "Setup",
+                    setup_opts, active_out_idx,
+                    [this, setup_entries, latest_take_idx](int idx) {
+                        if (idx < 0 || idx >= static_cast<int>(setup_entries.size())) return;
+                        const auto& e = setup_entries[static_cast<size_t>(idx)];
+                        switch (e.kind) {
+                            case SetupKind::Capture:
+                                if (audio_) {
+                                    bool next_a = !audio_->capture_armed();
+                                    audio_->set_capture_armed(next_a);
+                                    set_status(next_a ? "Take Capture armed." : "Take Capture disarmed.");
+                                }
+                                break;
+                            case SetupKind::CountIn:
+                                if (audio_) {
+                                    audio_->trigger_standalone_count_in(4);
+                                    set_status("4-beat count-in started — breathe and come in on beat 1!");
+                                }
+                                break;
+                            case SetupKind::Calib:
+                                if (audio_) {
+                                    audio_->start_latency_calibration();
+                                    set_status("Running 3-click hardware ADC loopback latency calibration...");
+                                }
+                                break;
+                            case SetupKind::Replay:
+                                if (latest_take_idx >= 0) {
+                                    bool rep = audio_ && audio_->is_replaying_take();
+                                    pending_take_idx_ = latest_take_idx;
+                                    pending_action_ = rep ? "stop_replay" : "replay_take";
+                                }
+                                break;
+                            case SetupKind::Star:
+                                if (latest_take_idx >= 0 && latest_take_idx < static_cast<int>(session_->takes.size())) {
+                                    auto& tk = session_->takes[static_cast<size_t>(latest_take_idx)];
+                                    tk.starred = !tk.starred;
+                                    if (tk.starred) tk.trashed = false;
+                                    sg_chart_dirty_ = true;
+                                    set_status(tk.name + (tk.starred ? " starred (+0.08 Auto-Comp boost)." : " unstarred."));
+                                }
+                                break;
+                            case SetupKind::Trash:
+                                if (latest_take_idx >= 0 && latest_take_idx < static_cast<int>(session_->takes.size())) {
+                                    auto& tk = session_->takes[static_cast<size_t>(latest_take_idx)];
+                                    tk.trashed = !tk.trashed;
+                                    if (tk.trashed) tk.starred = false;
+                                    sg_chart_dirty_ = true;
+                                    set_status(tk.name + (tk.trashed ? " trashed (excluded from Auto-Comp)." : " restored."));
+                                }
+                                break;
+                            case SetupKind::Output:
+                                pending_output_device_ = e.param;
+                                pending_action_ = "select_output_device";
+                                break;
+                        }
+                    }, (armed || rec_now) ? COL_ROSE : COL_CYAN, 290.0f);
+        if (armed || rec_now) {
+            float pulse = snap_animations_ ? 1.0f : (0.55f + 0.45f * std::sin(static_cast<float>(SDL_GetTicks()) * 0.008f));
+            fill_circle(setup_r.x + setup_r.w - 23.0f, setup_r.y + setup_r.h * 0.5f, 3.2f,
+                        {COL_ROSE.r, COL_ROSE.g, COL_ROSE.b, pulse}, 10);
+        }
+        r2x += setup_r.w + 8.0f;
+    }
+
+    // 2i. Optional compact Live Audit Fit pill (only if latest take has a valid audit and room permits)
     if (latest_take_idx >= 0 && latest_take_idx < static_cast<int>(session_->takes.size())) {
-        auto& ltk = session_->takes[static_cast<size_t>(latest_take_idx)];
-        bool replaying = audio_ && audio_->is_replaying_take();
-        if (r3x + 88.0f <= max_left_x) {
-            if (draw_button("sg_replay", {r3x, r3y, 88.0f, row_h}, replaying ? "Stop [R]" : "Replay [R]",
-                            replaying, COL_CYAN, true)) {
-                pending_take_idx_ = latest_take_idx;
-                pending_action_ = replaying ? "stop_replay" : "replay_take";
-            }
-            r3x += 94.0f;
-        }
-        if (r3x + 32.0f <= max_left_x) {
-            if (draw_icon_button("sg_star", {r3x, r3y, 32.0f, row_h}, 0, ltk.starred, COL_AMBER)) {
-                ltk.starred = !ltk.starred;
-                if (ltk.starred) ltk.trashed = false;
-                sg_chart_dirty_ = true;
-                set_status(ltk.name + (ltk.starred ? " starred (+0.08 Auto-Comp boost)." : " unstarred."));
-            }
-            r3x += 36.0f;
-        }
-        if (r3x + 32.0f <= max_left_x) {
-            if (draw_icon_button("sg_trash", {r3x, r3y, 32.0f, row_h}, 1, ltk.trashed, COL_ROSE)) {
-                ltk.trashed = !ltk.trashed;
-                if (ltk.trashed) ltk.starred = false;
-                sg_chart_dirty_ = true;
-                set_status(ltk.name + (ltk.trashed ? " trashed (excluded from Auto-Comp)." : " restored."));
-            }
-            r3x += 38.0f;
-        }
-        if (ltk.vocal_audit.valid && r3x + 110.0f <= max_left_x) {
-            float pill_w = max_left_x - r3x;
-            char abuf[96];
-            std::snprintf(abuf, sizeof(abuf), "DIC %.0f · VOW %.0f · Fit: %s",
+        const auto& ltk = session_->takes[static_cast<size_t>(latest_take_idx)];
+        if (ltk.vocal_audit.valid && r2x + 110.0f <= max_left_x) {
+            float avail_w = max_left_x - r2x;
+            char abuf_full[96];
+            std::snprintf(abuf_full, sizeof(abuf_full), "DIC %.0f · VOW %.0f · %s",
                           ltk.vocal_audit.diction_score, ltk.vocal_audit.vowel_score,
                           short_rack_label(ltk.vocal_audit.best_fx_rack).c_str());
+            std::string pill_txt = abuf_full;
+            if (measure_text_w(pill_txt, true, true) + 18.0f > avail_w) {
+                char abuf_short[48];
+                std::snprintf(abuf_short, sizeof(abuf_short), "DIC %.0f · VOW %.0f",
+                              ltk.vocal_audit.diction_score, ltk.vocal_audit.vowel_score);
+                pill_txt = abuf_short;
+            }
+            float pill_w = std::min(avail_w, std::ceil(measure_text_w(pill_txt, true, true) + 18.0f));
             Color4 pc = (ltk.vocal_audit.diction_score >= 75.0f && ltk.vocal_audit.vowel_score >= 75.0f)
                 ? COL_EMERALD : ((ltk.vocal_audit.diction_score < 60.0f || ltk.vocal_audit.vowel_score < 60.0f) ? COL_ROSE : COL_AMBER);
-            fill_rounded_rect(r3x, r3y, pill_w, row_h, 7.0f, {pc.r * 0.14f, pc.g * 0.14f, pc.b * 0.14f, 0.92f});
-            stroke_rounded_rect(r3x, r3y, pill_w, row_h, 7.0f, {pc.r, pc.g, pc.b, 0.72f}, 1.0f);
-            draw_text(truncate_to_width(abuf, pill_w - 16.0f, true, true), r3x + 9.0f, r3y + 7.0f, pc, true, true);
+            fill_rounded_rect(r2x, r2y, pill_w, row_h, 7.0f, {pc.r * 0.14f, pc.g * 0.14f, pc.b * 0.14f, 0.92f});
+            stroke_rounded_rect(r2x, r2y, pill_w, row_h, 7.0f, {pc.r, pc.g, pc.b, 0.72f}, 1.0f);
+            draw_text(pill_txt, r2x + 9.0f, r2y + 7.0f, pc, true, true);
         }
     }
 
-    // Top-Right AKG P120 Mic Coach Pill + Click-to-Reset Traffic-Light Headroom Bar
+    // Top-Right Compact AKG P120 Studio Coach Card (clean 2-line word-wrapped cue, ZERO truncation!)
     // Immediate Early Phrase Promotion: promotes Phrase i+1 into main line the instant Phrase i ends!
     VocalLayer* active_layer = vg.active_layer();
     ChoirPhraseSelection phrase_sel;
@@ -4038,32 +4298,43 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                   : (hr.state == HeadroomState::Hot)  ? COL_AMBER
                   : (hr.state == HeadroomState::Optimal) ? COL_EMERALD : COL_TEXT_DIM;
 
-    RectF coach_box{dock.x + dock.w - coach_w - 10.0f, dock.y + 7.0f, coach_w, dock.h - 14.0f};
-    fill_rounded_rect_grad(coach_box.x, coach_box.y, coach_box.w, coach_box.h, 9.0f, COL_SURFACE, lift_col(COL_SURFACE, -0.015f));
-    stroke_rounded_rect(coach_box.x, coach_box.y, coach_box.w, coach_box.h, 9.0f,
+    RectF coach_box{dock.x + dock.w - coach_w - 10.0f, dock.y + 6.0f, coach_w, dock.h - 12.0f};
+    fill_rounded_rect_grad(coach_box.x, coach_box.y, coach_box.w, coach_box.h, 8.0f, COL_SURFACE, lift_col(COL_SURFACE, -0.015f));
+    stroke_rounded_rect(coach_box.x, coach_box.y, coach_box.w, coach_box.h, 8.0f,
                         hr.state == HeadroomState::Clip ? COL_ROSE : COL_BORDER, hr.state == HeadroomState::Clip ? 1.8f : 1.0f);
 
-    std::string mc_hdr = "AKG P120 · " + mc.distance_in + " · " + mc.angle_deg;
-    draw_text(truncate_to_width(mc_hdr, coach_box.w - 114.0f, true, true), coach_box.x + 10.0f, coach_box.y + 7.0f, COL_TEXT, true, true);
+    // Compact angle string so AKG P120 header never clips awkwardly
+    std::string angle_short = mc.angle_deg;
+    if (auto p = angle_short.find(" deg off-axis"); p != std::string::npos) {
+        angle_short.replace(p, 13, "° off");
+    } else if (auto p2 = angle_short.find(" off-axis"); p2 != std::string::npos) {
+        angle_short.replace(p2, 9, " off");
+    }
+    std::string mc_hdr = "AKG P120 · " + mc.distance_in + (angle_short.empty() ? "" : (" · " + angle_short));
+    float hdr_max_w = coach_box.w - 106.0f;
+    if (measure_text_w(mc_hdr, true, true) > hdr_max_w) {
+        mc_hdr = "AKG P120 · " + mc.distance_in;
+    }
+    draw_text(truncate_to_width(mc_hdr, hdr_max_w, true, true), coach_box.x + 10.0f, coach_box.y + 5.0f, COL_TEXT, true, true);
 
-    // P120 switch badges (HPF 300Hz, -20dB PAD)
-    float sw_x = coach_box.x + coach_box.w - 104.0f;
-    fill_rounded_rect(sw_x, coach_box.y + 5.0f, 44.0f, 18.0f, 5.0f,
+    // P120 switch badges (HPF, -20dB)
+    float sw_x = coach_box.x + coach_box.w - 98.0f;
+    fill_rounded_rect(sw_x, coach_box.y + 4.0f, 40.0f, 16.0f, 4.5f,
                       mc.hpf_300hz_on ? Color4{0.04f, 0.30f, 0.38f, 1.0f} : Color4{0.11f, 0.13f, 0.18f, 1.0f});
-    stroke_rounded_rect(sw_x, coach_box.y + 5.0f, 44.0f, 18.0f, 5.0f,
+    stroke_rounded_rect(sw_x, coach_box.y + 4.0f, 40.0f, 16.0f, 4.5f,
                         mc.hpf_300hz_on ? COL_CYAN : COL_BORDER, 1.0f);
-    draw_text("HPF", sw_x + 10.0f, coach_box.y + 7.0f, mc.hpf_300hz_on ? COL_CYAN : COL_TEXT_DIM, true, true);
-    fill_rounded_rect(sw_x + 48.0f, coach_box.y + 5.0f, 48.0f, 18.0f, 5.0f,
+    draw_text("HPF", sw_x + 8.0f, coach_box.y + 5.0f, mc.hpf_300hz_on ? COL_CYAN : COL_TEXT_DIM, true, true);
+    fill_rounded_rect(sw_x + 44.0f, coach_box.y + 4.0f, 46.0f, 16.0f, 4.5f,
                       mc.pad_20db_on ? Color4{0.38f, 0.14f, 0.20f, 1.0f} : Color4{0.11f, 0.13f, 0.18f, 1.0f});
-    stroke_rounded_rect(sw_x + 48.0f, coach_box.y + 5.0f, 48.0f, 18.0f, 5.0f,
+    stroke_rounded_rect(sw_x + 44.0f, coach_box.y + 4.0f, 46.0f, 16.0f, 4.5f,
                         mc.pad_20db_on ? COL_ROSE : COL_BORDER, 1.0f);
-    draw_text("-20dB", sw_x + 54.0f, coach_box.y + 7.0f, mc.pad_20db_on ? COL_ROSE : COL_TEXT_DIM, true, true);
+    draw_text("-20dB", sw_x + 49.0f, coach_box.y + 5.0f, mc.pad_20db_on ? COL_ROSE : COL_TEXT_DIM, true, true);
 
     // Smooth-Decay Click-to-Reset Peak-Hold Traffic-Light Bar (-48 .. 0 dBFS)
     float bar_x = coach_box.x + 10.0f;
-    float bar_y = coach_box.y + 29.0f;
-    float bar_w = coach_box.w - 96.0f;
-    RectF peak_hit{bar_x - 2.0f, bar_y - 3.0f, coach_box.w - 14.0f, 18.0f};
+    float bar_y = coach_box.y + 24.0f;
+    float bar_w = coach_box.w - 94.0f;
+    RectF peak_hit{bar_x - 2.0f, bar_y - 2.0f, coach_box.w - 14.0f, 15.0f};
     bool peak_hov = !is_select_open() && peak_hit.contains(mouse_x_, mouse_y_);
     if (peak_hov && mouse_just_pressed_ && audio_) {
         audio_->reset_peak_hold();
@@ -4071,11 +4342,11 @@ void WorkbenchUI::render_sing_guide(RectF area) {
         headroom_smooth_frac_ = 0.0f;
         set_status("Reset AKG P120 peak-hold & clip meter.");
     }
-    fill_rounded_rect(bar_x, bar_y, bar_w, 12.0f, 6.0f, {0.06f, 0.07f, 0.10f, 1.0f});
-    if (peak_hov) stroke_rounded_rect(bar_x, bar_y, bar_w, 12.0f, 6.0f, COL_CYAN, 1.0f);
+    fill_rounded_rect(bar_x, bar_y, bar_w, 9.0f, 4.5f, {0.06f, 0.07f, 0.10f, 1.0f});
+    if (peak_hov) stroke_rounded_rect(bar_x, bar_y, bar_w, 9.0f, 4.5f, COL_CYAN, 1.0f);
     float opt_x0 = bar_x + bar_w * ((48.0f - 18.0f) / 48.0f);
     float opt_x1 = bar_x + bar_w * ((48.0f - 6.0f) / 48.0f);
-    fill_rect(opt_x0, bar_y + 1.0f, opt_x1 - opt_x0, 10.0f, {0.14f, 0.89f, 0.64f, 0.18f});
+    fill_rect(opt_x0, bar_y + 1.0f, opt_x1 - opt_x0, 7.0f, {0.14f, 0.89f, 0.64f, 0.18f});
     float fill_frac = std::clamp((hold_db + 48.0f) / 48.0f, 0.0f, 1.0f);
     if (snap_animations_ || fill_frac >= headroom_smooth_frac_) {
         headroom_smooth_frac_ = fill_frac;
@@ -4084,21 +4355,47 @@ void WorkbenchUI::render_sing_guide(RectF area) {
         if (std::fabs(headroom_smooth_frac_ - fill_frac) > 0.002f) any_anim_active_ = true;
     }
     if (bar_w * headroom_smooth_frac_ > 2.0f) {
-        fill_rounded_rect(bar_x, bar_y + 1.0f, bar_w * headroom_smooth_frac_, 10.0f, 5.0f, hr_col);
+        fill_rounded_rect(bar_x, bar_y + 1.0f, bar_w * headroom_smooth_frac_, 7.0f, 3.5f, hr_col);
     }
 
     char db_buf[32];
     if (hr.state == HeadroomState::Clip) std::snprintf(db_buf, sizeof(db_buf), "CLIP %.1f", hold_db);
     else if (hold_db <= -90.0f) std::snprintf(db_buf, sizeof(db_buf), "-- dBFS");
     else std::snprintf(db_buf, sizeof(db_buf), "%.1f dB", hold_db);
-    draw_text(db_buf, bar_x + bar_w + 8.0f, bar_y - 1.0f, hr_col, true, true);
+    draw_text(db_buf, bar_x + bar_w + 8.0f, bar_y - 3.0f, hr_col, true, true);
 
-    draw_text(truncate_to_width(mc.technique_cue, coach_box.w - 20.0f, true, false),
-              coach_box.x + 10.0f, coach_box.y + 47.0f, COL_TEXT_SUB, true, false);
-    std::string sub_hint = peak_hov ? "Click meter bar to reset clip & peak hold"
-                                    : "Drag pitch vertically · Double-click word to edit";
-    draw_text(truncate_to_width(sub_hint, coach_box.w - 20.0f, true, false),
-              coach_box.x + 10.0f, coach_box.y + 67.0f, peak_hov ? COL_CYAN : COL_SLATE, true, false);
+    // Clean 2-Line Word-Wrapped Studio Coaching Cue (ZERO mid-word truncation!)
+    {
+        const float cue_max_w = coach_box.w - 20.0f;
+        const std::string& cue_src = peak_hov ? std::string("Click headroom meter to reset clip & peak hold.") : mc.technique_cue;
+        std::string line1, line2;
+        std::istringstream iss(cue_src);
+        std::string word;
+        bool on_line2 = false;
+        while (iss >> word) {
+            if (!on_line2) {
+                std::string cand = line1.empty() ? word : (line1 + " " + word);
+                if (line1.empty() || measure_text_w(cand, true, false) <= cue_max_w) {
+                    line1 = std::move(cand);
+                } else {
+                    on_line2 = true;
+                    line2 = word;
+                }
+            } else {
+                std::string cand = line2.empty() ? word : (line2 + " " + word);
+                if (measure_text_w(cand, true, false) <= cue_max_w) {
+                    line2 = std::move(cand);
+                } else {
+                    break; // Keep clean whole words on line 2 with zero broken fragments!
+                }
+            }
+        }
+        Color4 cue_col = peak_hov ? COL_CYAN : COL_TEXT_SUB;
+        draw_text(line1, coach_box.x + 10.0f, coach_box.y + 37.0f, cue_col, true, false);
+        if (!line2.empty()) {
+            draw_text(line2, coach_box.x + 10.0f, coach_box.y + 52.0f, cue_col, true, false);
+        }
+    }
 
     // -----------------------------------------------------------------------
     // 1.5 Blur-Free STATIC Choir Phrase Teleprompter + Bouncing Conductor Ball
@@ -4516,7 +4813,7 @@ void WorkbenchUI::render_sing_guide(RectF area) {
     }
 
     // Optional Ghost Lead layer dimly behind harmony layers
-    if (active_layer && active_layer->id != "lead" && vg.hear_lead_on_harmony) {
+    if (active_layer && active_layer->id != "lead" && vg.is_hear_lead_enabled()) {
         if (const VocalLayer* lead_l = vg.find_layer(vg.active_variation_id, "lead")) {
             for (const auto& ph : lead_l->phrases) {
                 for (const auto& sy : ph.syllables) {
@@ -5395,30 +5692,72 @@ void WorkbenchUI::render_frame() {
             set_status("Stopped take replay.");
         } else if (act == "gen_guide_layer") {
             bool ok = false;
-            std::string new_active;
+            std::vector<std::string> added_ids;
+            std::string added_desc;
             {
                 std::lock_guard<std::mutex> lk(*sess_mutex_);
                 if (pending_gen_layer_role_ == "double_lr") {
                     bool ok_l = generate_ceiling_safe_layer_in_guide(*session_, "double_l");
                     bool ok_r = generate_ceiling_safe_layer_in_guide(*session_, "double_r");
                     ok = ok_l || ok_r;
-                    new_active = "double_l";
+                    if (ok_l) added_ids.push_back("double_l");
+                    if (ok_r) added_ids.push_back("double_r");
+                    added_desc = "Double L & Double R";
                 } else {
                     ok = generate_ceiling_safe_layer_in_guide(*session_, pending_gen_layer_role_);
-                    new_active = pending_gen_layer_role_;
+                    if (ok) {
+                        std::string actual_id = pending_gen_layer_role_;
+                        // harm_hi3 auto-routes to harm_lo3 when Lead >= D4 for vocal ceiling safety
+                        if (pending_gen_layer_role_ == "harm_hi3") {
+                            if (const VocalVariation* v = session_->vocal_guide.active_variation()) {
+                                bool has_hi3 = false;
+                                for (const auto& l : v->layers) if (l.id == "harm_hi3") has_hi3 = true;
+                                if (!has_hi3) actual_id = "harm_lo3";
+                            }
+                        }
+                        added_ids.push_back(actual_id);
+                        if (actual_id == "harm_lo3") added_desc = "Harmony -3rd";
+                        else if (actual_id == "harm_hi3") added_desc = "Harmony +3rd";
+                        else if (actual_id == "oohs") added_desc = "Oohs Pad";
+                        else added_desc = actual_id;
+                    }
                 }
-                if (ok && !new_active.empty()) {
-                    session_->vocal_guide.active_layer_id = new_active;
-                    active_comp_layer_ = new_active;
-                }
+                // Deliberately keep active_layer_id untouched (never hijack the vocalist off Lead!)
             }
             if (ok) {
+                sg_flash_layer_ids_ = added_ids;
+                sg_flash_until_ms_ = SDL_GetTicks() + 1800u;
                 sg_chart_dirty_ = true;
-                set_status("Generated ceiling-safe SingGuide layer (" + pending_gen_layer_role_ + ", <= F4/G4 safe!).");
+                set_status("Added " + added_desc + " — click its pill in the Track Strip when ready to record.");
             } else {
-                set_status("Load a Lead VocalGuide chart first before generating harmony/double layers.");
+                set_status("Load a Lead VocalGuide chart first before adding harmony or double tracks.");
             }
             pending_gen_layer_role_.clear();
+        } else if (act == "remove_guide_layer") {
+            std::string removed_name;
+            {
+                std::lock_guard<std::mutex> lk(*sess_mutex_);
+                if (VocalVariation* v = session_->vocal_guide.active_variation()) {
+                    if (pending_remove_layer_id_ != "lead" && v->layers.size() > 1) {
+                        for (auto it = v->layers.begin(); it != v->layers.end(); ++it) {
+                            if (it->id == pending_remove_layer_id_) {
+                                removed_name = it->name.empty() ? it->id : it->name;
+                                v->layers.erase(it);
+                                break;
+                            }
+                        }
+                        if (!removed_name.empty()) {
+                            session_->vocal_guide.active_layer_id = v->layers.front().id;
+                            active_comp_layer_ = v->layers.front().id;
+                        }
+                    }
+                }
+            }
+            if (!removed_name.empty()) {
+                sg_chart_dirty_ = true;
+                set_status("Removed track '" + removed_name + "' — returned to Lead.");
+            }
+            pending_remove_layer_id_.clear();
         } else if (act == "align_all") {
             std::lock_guard<std::mutex> lk(*sess_mutex_);
             align_and_render_session(*session_, false);

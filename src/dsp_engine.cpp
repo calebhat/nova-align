@@ -3842,9 +3842,10 @@ void parse_vocal_guide_json_from(const JsonVal* obj, VocalGuide& vg) {
     vg.active_layer_id = obj->str("active_layer_id", vg.active_layer_id.empty() ? "lead" : vg.active_layer_id);
 
     std::string gsm = obj->str("guide_synth_mode");
-    if (gsm == "off") vg.guide_synth_mode = GuideSynthMode::Off;
-    else if (gsm == "always_on") vg.guide_synth_mode = GuideSynthMode::AlwaysOn;
-    else if (gsm == "auto_duck") vg.guide_synth_mode = GuideSynthMode::AutoDuck;
+    const bool has_gsm = !gsm.empty();
+    if (gsm == "off") vg.set_guide_synth_mode(GuideSynthMode::Off);
+    else if (gsm == "always_on") vg.set_guide_synth_mode(GuideSynthMode::AlwaysOn);
+    else if (gsm == "auto_duck") vg.set_guide_synth_mode(GuideSynthMode::AutoDuck);
 
     std::string gst = obj->str("guide_synth_timbre");
     if (gst == "formant_bright") vg.guide_synth_timbre = GuideSynthTimbre::FormantBright;
@@ -3854,7 +3855,13 @@ void parse_vocal_guide_json_from(const JsonVal* obj, VocalGuide& vg) {
     vg.guide_gain_db = std::clamp(static_cast<float>(obj->num("guide_gain_db", vg.guide_gain_db)), -24.0f, 12.0f);
     vg.zoom_bars = std::clamp(static_cast<float>(obj->num("zoom_bars", vg.zoom_bars)), 1.5f, 12.0f);
     vg.tolerance_cents = static_cast<float>(obj->num("tolerance_cents", vg.tolerance_cents));
-    vg.hear_lead_on_harmony = obj->boolean("hear_lead_on_harmony", vg.hear_lead_on_harmony);
+    if (const JsonVal* hl = obj->get("hear_lead_on_harmony"); hl && hl->type == JsonVal::Bool) {
+        if (!has_gsm) {
+            vg.set_hear_lead_enabled(hl->bval);
+        } else if (!hl->bval && vg.guide_synth_mode != GuideSynthMode::Off) {
+            vg.set_hear_lead_enabled(false);
+        }
+    }
     parse_mic_coaching_json(obj->get("default_mic_coaching"), vg.default_mic_coaching);
 
     if (const JsonVal* v_arr = obj->get("variations"); v_arr && v_arr->type == JsonVal::Array) {

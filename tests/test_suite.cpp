@@ -3510,6 +3510,160 @@ int main() {
             check_assert(audio_json_ok && sess_ok,
                          "SingGuide zoom_bars (8 Bars) persists cleanly in both audio.json and Session JSON v3", det.str());
         }
+
+        // 17.4 Hear Lead 1-Click ON/OFF Toggle & 1:1 Guide Mode Sync (Immediate Exact 0.0f Silence + Restore!)
+        {
+            AudioPreviewEngine ae;
+            std::string shm_id = "/nova-align-sync-qa-g17-hearlead-" + std::to_string(getpid());
+            ae.init(false, shm_id);
+
+            Session s;
+            s.bpm = 120.0;
+            s.view_mode = ViewMode::SingGuide;
+            s.vocal_guide.set_guide_synth_mode(GuideSynthMode::AlwaysOn);
+            s.vocal_guide.guide_gain_db = 0.0f;
+            s.vocal_guide.active_variation_id = "v1";
+            s.vocal_guide.active_layer_id = "lead";
+
+            VocalVariation var;
+            var.id = "v1";
+            VocalLayer lead_l;
+            lead_l.id = "lead"; lead_l.role = "lead";
+            VocalPhrase lph;
+            lph.id = "lp1"; lph.bar = 1; lph.bars = 4;
+            VocalSyllable lsy;
+            lsy.text = "Hold"; lsy.p_center_beat = 0.0; lsy.duration_beats = 12.0; lsy.midi_pitch = 64.0f; lsy.vowel = "AH";
+            lph.syllables.push_back(lsy);
+            lead_l.phrases.push_back(lph);
+
+            VocalLayer harm_l = lead_l;
+            harm_l.id = "harm_lo3"; harm_l.role = "harm_lo3";
+            harm_l.phrases[0].syllables[0].midi_pitch = 60.0f;
+            var.layers.push_back(lead_l);
+            var.layers.push_back(harm_l);
+            s.vocal_guide.variations.push_back(var);
+
+            std::mutex mtx;
+            ae.attach_session(&s, &mtx);
+            ae.set_guide_gain_db(0.0f, false);
+            ae.play();
+
+            // A) Lead layer: playing with AlwaysOn -> audible -> toggle Hear Lead OFF -> exact 0.0f silence!
+            std::vector<float> blk(1024 * 2, 0.0f);
+            float pk_lead_on = 0.0f;
+            for (int b = 0; b < 4; ++b) {
+                ae.render_stereo_block(blk.data(), 1024);
+                for (float v : blk) pk_lead_on = std::max(pk_lead_on, std::fabs(v));
+            }
+            const float last_on_l = blk[(1024 - 1) * 2];
+
+            ae.set_hear_lead_enabled(false);
+            bool sync_off_lead = !ae.hear_lead_enabled() &&
+                                 ae.guide_synth_mode() == GuideSynthMode::Off &&
+                                 !s.vocal_guide.is_hear_lead_enabled() &&
+                                 s.vocal_guide.guide_synth_mode == GuideSynthMode::Off;
+
+            std::vector<float> blk_fade(1024 * 2, 0.0f);
+            ae.render_stereo_block(blk_fade.data(), 1024);
+            // Click-free ramp at boundary + exact 0.0f silence after 240-sample (5 ms) ramp!
+            const float lead_boundary_step = std::fabs(blk_fade[0] - last_on_l);
+            float pk_lead_tail = 0.0f;
+            for (int i = 240; i < 1024; ++i) {
+                pk_lead_tail = std::max(pk_lead_tail, std::fabs(blk_fade[static_cast<size_t>(i) * 2 + 0]));
+                pk_lead_tail = std::max(pk_lead_tail, std::fabs(blk_fade[static_cast<size_t>(i) * 2 + 1]));
+            }
+            std::vector<float> blk_silent(1024 * 2, 0.0f);
+            ae.render_stereo_block(blk_silent.data(), 1024);
+            float pk_lead_silent = 0.0f;
+            for (float v : blk_silent) pk_lead_silent = std::max(pk_lead_silent, std::fabs(v));
+
+            // Toggle Hear Lead back ON -> restores prior AlwaysOn mode + audibility!
+            ae.set_hear_lead_enabled(true);
+            bool sync_on_lead = ae.hear_lead_enabled() &&
+                                ae.guide_synth_mode() == GuideSynthMode::AlwaysOn &&
+                                s.vocal_guide.is_hear_lead_enabled() &&
+                                s.vocal_guide.guide_synth_mode == GuideSynthMode::AlwaysOn;
+            float pk_lead_restored = 0.0f;
+            for (int b = 0; b < 4; ++b) {
+                ae.render_stereo_block(blk.data(), 1024);
+                for (float v : blk) pk_lead_restored = std::max(pk_lead_restored, std::fabs(v));
+            }
+
+            // B) Harmony layer (BOTH guide_voice_ AND lead_ref_voice_) with AutoDuck mode!
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                s.vocal_guide.active_layer_id = "harm_lo3";
+            }
+            ae.set_guide_synth_mode(GuideSynthMode::AutoDuck);
+            bool dropdown_on_sync = ae.hear_lead_enabled() &&
+                                    ae.guide_synth_mode() == GuideSynthMode::AutoDuck &&
+                                    s.vocal_guide.is_hear_lead_enabled();
+            float pk_harm_on = 0.0f;
+            for (int b = 0; b < 4; ++b) {
+                ae.render_stereo_block(blk.data(), 1024);
+                for (float v : blk) pk_harm_on = std::max(pk_harm_on, std::fabs(v));
+            }
+
+            // Click Hear Lead OFF -> silences BOTH guide_voice_ AND lead_ref_voice_ to exact 0.0f!
+            ae.set_hear_lead_enabled(false);
+            ae.render_stereo_block(blk_fade.data(), 1024);
+            float pk_harm_tail = 0.0f;
+            for (int i = 240; i < 1024; ++i) {
+                pk_harm_tail = std::max(pk_harm_tail, std::fabs(blk_fade[static_cast<size_t>(i) * 2 + 0]));
+                pk_harm_tail = std::max(pk_harm_tail, std::fabs(blk_fade[static_cast<size_t>(i) * 2 + 1]));
+            }
+            ae.render_stereo_block(blk_silent.data(), 1024);
+            float pk_harm_silent = 0.0f;
+            for (float v : blk_silent) pk_harm_silent = std::max(pk_harm_silent, std::fabs(v));
+
+            // Click Hear Lead ON -> restores AutoDuck cleanly + audibility!
+            ae.set_hear_lead_enabled(true);
+            bool restored_autoduck = ae.hear_lead_enabled() &&
+                                     ae.guide_synth_mode() == GuideSynthMode::AutoDuck &&
+                                     s.vocal_guide.guide_synth_mode == GuideSynthMode::AutoDuck;
+            float pk_harm_restored = 0.0f;
+            for (int b = 0; b < 4; ++b) {
+                ae.render_stereo_block(blk.data(), 1024);
+                for (float v : blk) pk_harm_restored = std::max(pk_harm_restored, std::fabs(v));
+            }
+
+            // C) Dropdown Guide: Off turns Hear Lead OFF and produces exact 0.0f silence!
+            ae.set_guide_synth_mode(GuideSynthMode::Off);
+            bool dropdown_off_sync = !ae.hear_lead_enabled() &&
+                                     ae.guide_synth_mode() == GuideSynthMode::Off &&
+                                     !s.vocal_guide.is_hear_lead_enabled();
+            ae.render_stereo_block(blk_fade.data(), 1024);
+            ae.render_stereo_block(blk_silent.data(), 1024);
+            float pk_dropdown_off = 0.0f;
+            for (float v : blk_silent) pk_dropdown_off = std::max(pk_dropdown_off, std::fabs(v));
+
+            // Picking Guide: Always On via dropdown turns Hear Lead back ON!
+            ae.set_guide_synth_mode(GuideSynthMode::AlwaysOn);
+            bool dropdown_always_on = ae.hear_lead_enabled() &&
+                                      ae.guide_synth_mode() == GuideSynthMode::AlwaysOn &&
+                                      s.vocal_guide.is_hear_lead_enabled();
+
+            ae.shutdown();
+            shm_unlink(shm_id.c_str());
+
+            std::ostringstream det;
+            det << "lead_on=" << pk_lead_on << " lead_step=" << lead_boundary_step
+                << " lead_tail=" << pk_lead_tail << " lead_sil=" << pk_lead_silent
+                << " lead_rest=" << pk_lead_restored
+                << " harm_on=" << pk_harm_on << " harm_tail=" << pk_harm_tail
+                << " harm_sil=" << pk_harm_silent << " harm_rest=" << pk_harm_restored
+                << " dd_off=" << pk_dropdown_off;
+            check_assert(pk_lead_on > 0.15f && sync_off_lead &&
+                         lead_boundary_step < 0.20f &&
+                         pk_lead_tail == 0.0f && pk_lead_silent == 0.0f &&
+                         sync_on_lead && pk_lead_restored > 0.15f &&
+                         dropdown_on_sync && pk_harm_on > 0.15f &&
+                         pk_harm_tail == 0.0f && pk_harm_silent == 0.0f &&
+                         restored_autoduck && pk_harm_restored > 0.15f &&
+                         dropdown_off_sync && pk_dropdown_off == 0.0f && dropdown_always_on,
+                         "Hear Lead 1-click toggle & Guide dropdown 1:1 sync silence guide_voice_+lead_ref_voice_ to exact 0.0f & restore prior mode",
+                         det.str());
+        }
     }
 
     std::cout << "\n=================================================================\n";

@@ -474,6 +474,63 @@ void AudioPreviewEngine::attach_session(Session* sess, std::mutex* sess_mutex) {
         if (sess->practice_speed >= 0.5f && sess->practice_speed <= 1.5f) {
             practice_speed_.store(sess->practice_speed, std::memory_order_relaxed);
         }
+        sync_guide_state_from_session(sess->vocal_guide);
+    }
+}
+
+void AudioPreviewEngine::sync_guide_state_from_session(const VocalGuide& vg) {
+    GuideSynthMode remembered = (vg.last_active_guide_mode != GuideSynthMode::Off)
+        ? vg.last_active_guide_mode
+        : ((vg.guide_synth_mode != GuideSynthMode::Off) ? vg.guide_synth_mode : GuideSynthMode::AutoDuck);
+    const bool enabled = vg.is_hear_lead_enabled();
+    const GuideSynthMode eff_mode = enabled ? vg.guide_synth_mode : GuideSynthMode::Off;
+    last_active_guide_mode_.store(static_cast<int32_t>(remembered), std::memory_order_relaxed);
+    guide_synth_mode_.store(static_cast<int32_t>(eff_mode), std::memory_order_release);
+    hear_lead_active_.store(enabled, std::memory_order_release);
+}
+
+void AudioPreviewEngine::set_guide_synth_mode(GuideSynthMode mode) {
+    if (mode != GuideSynthMode::Off) {
+        last_active_guide_mode_.store(static_cast<int32_t>(mode), std::memory_order_relaxed);
+        guide_synth_mode_.store(static_cast<int32_t>(mode), std::memory_order_release);
+        hear_lead_active_.store(true, std::memory_order_release);
+    } else {
+        int32_t prev = guide_synth_mode_.load(std::memory_order_relaxed);
+        if (prev != static_cast<int32_t>(GuideSynthMode::Off)) {
+            last_active_guide_mode_.store(prev, std::memory_order_relaxed);
+        }
+        guide_synth_mode_.store(static_cast<int32_t>(GuideSynthMode::Off), std::memory_order_release);
+        hear_lead_active_.store(false, std::memory_order_release);
+    }
+    if (session_ && sess_mutex_) {
+        std::unique_lock<std::mutex> lk(*sess_mutex_, std::try_to_lock);
+        if (lk.owns_lock()) {
+            session_->vocal_guide.set_guide_synth_mode(mode);
+        }
+    }
+}
+
+void AudioPreviewEngine::set_hear_lead_enabled(bool enabled) {
+    if (enabled) {
+        int32_t prev = last_active_guide_mode_.load(std::memory_order_relaxed);
+        GuideSynthMode restored = (prev == static_cast<int32_t>(GuideSynthMode::AlwaysOn))
+            ? GuideSynthMode::AlwaysOn
+            : GuideSynthMode::AutoDuck;
+        guide_synth_mode_.store(static_cast<int32_t>(restored), std::memory_order_release);
+        hear_lead_active_.store(true, std::memory_order_release);
+    } else {
+        int32_t prev = guide_synth_mode_.load(std::memory_order_relaxed);
+        if (prev != static_cast<int32_t>(GuideSynthMode::Off)) {
+            last_active_guide_mode_.store(prev, std::memory_order_relaxed);
+        }
+        guide_synth_mode_.store(static_cast<int32_t>(GuideSynthMode::Off), std::memory_order_release);
+        hear_lead_active_.store(false, std::memory_order_release);
+    }
+    if (session_ && sess_mutex_) {
+        std::unique_lock<std::mutex> lk(*sess_mutex_, std::try_to_lock);
+        if (lk.owns_lock()) {
+            session_->vocal_guide.set_hear_lead_enabled(enabled);
+        }
     }
 }
 
@@ -609,8 +666,7 @@ void AudioPreviewEngine::stop() {
     count_in_pending_beats_.store(0, std::memory_order_release);
     playhead_.store(0, std::memory_order_release);
     playhead_seek_gen_.fetch_add(1u, std::memory_order_release);
-    guide_voice_.reset();
-    lead_ref_voice_.reset();
+    voices_reset_requested_.store(true, std::memory_order_release);
 }
 void AudioPreviewEngine::toggle_play() {
     bool next = !playing_.load(std::memory_order_relaxed);
@@ -683,6 +739,8 @@ void AudioPreviewEngine::halt_all_playback_on_host_stop() {
     }
     guide_voice_.reset();
     lead_ref_voice_.reset();
+    guide_master_gain_ = 0.0f;
+    guide_ramp_initialized_ = false;
 }
 bool AudioPreviewEngine::bw_recording() const {
     return clap_linked() && shm_->bw_recording.load(std::memory_order_acquire) != 0u;
@@ -1208,6 +1266,7 @@ void AudioPreviewEngine::sync_state_with_clap_shm(Session& session, std::mutex& 
             {
                 std::lock_guard<std::mutex> lk(sess_mutex);
                 if (deserialize_session_json_str(session, body, true)) {
+                    sync_guide_state_from_session(session.vocal_guide);
                     for (const auto& tk : session.takes) {
                         if (!tk.audio_loaded) { need_async_audio = true; break; }
                     }
@@ -1415,6 +1474,14 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
     const bool linked = clap_linked();
     const bool host_playing_now = linked && (shm_->bw_playing.load(std::memory_order_acquire) != 0u);
 
+    // Consume lock-free voice reset requests (e.g. from stop() on UI thread) strictly on the audio thread
+    if (voices_reset_requested_.exchange(false, std::memory_order_acq_rel)) {
+        guide_voice_.reset();
+        lead_ref_voice_.reset();
+        guide_master_gain_ = 0.0f;
+        guide_ramp_initialized_ = false;
+    }
+
     // Strict Bitwig Transport-Stop Sync (audio-thread-only state reset & click-free 5ms ramp):
     // Consumes both live CLAP falling edge (bw_playing: 1 -> 0) and lock-free off-thread request_host_stop()!
     const bool explicit_stop = host_stop_requested_.exchange(false, std::memory_order_acq_rel);
@@ -1464,6 +1531,8 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
         }
         guide_voice_.reset();
         lead_ref_voice_.reset();
+        guide_master_gain_ = 0.0f;
+        guide_ramp_initialized_ = false;
     }
     prev_play_active_ = play_now;
 
@@ -1657,24 +1726,40 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
     const bool mix_backing = (!session_->backing_muted && !session_->backing_audio.empty() && !any_solo);
     const float backing_g = mix_backing ? (std::pow(10.0f, session_->backing_gain_db / 20.0f) * 0.7071f) : 0.0f;
 
-    // Guide Synth & Hear-Lead-While-Singing-Harmony configuration (-24..+12 dB)
-    const bool run_guide_synth = sing_guide_mode && active_layer &&
-                                 (session_->vocal_guide.guide_synth_mode != GuideSynthMode::Off);
+    // Lock-free atomic Guide Synth & Hear Lead configuration (-24..+12 dB)
+    const bool hear_lead_on = hear_lead_active_.load(std::memory_order_acquire);
+    const GuideSynthMode eff_guide_mode = static_cast<GuideSynthMode>(
+        guide_synth_mode_.load(std::memory_order_acquire));
+    const bool guide_pitch_enabled = sing_guide_mode && active_layer && hear_lead_on &&
+                                     (eff_guide_mode != GuideSynthMode::Off);
+    if (!sing_guide_mode) {
+        if (guide_ramp_initialized_) {
+            guide_voice_.reset();
+            lead_ref_voice_.reset();
+            guide_master_gain_ = 0.0f;
+            guide_ramp_initialized_ = false;
+        }
+    } else if (!guide_ramp_initialized_) {
+        guide_master_gain_ = guide_pitch_enabled ? 1.0f : 0.0f;
+        guide_ramp_initialized_ = true;
+    }
     const float eff_guide_db = guide_gain_override_.load(std::memory_order_acquire)
         ? guide_gain_db_.load(std::memory_order_relaxed)
         : session_->vocal_guide.guide_gain_db;
     const float guide_gain = std::pow(10.0f, std::clamp(eff_guide_db, -24.0f, 12.0f) / 20.0f);
     // Clean -32 dBFS vocal-activity threshold (ignores room/fan noise) with -8.5 dB audible duck floor
     const bool mic_hot = pitch_tracker_.live_rms_linear() > 0.025f;
-    const float duck_target = (session_->vocal_guide.guide_synth_mode == GuideSynthMode::AutoDuck && mic_hot)
+    const float duck_target = (eff_guide_mode == GuideSynthMode::AutoDuck && mic_hot)
         ? 0.3758f // -8.5 dB (still clearly audible over dense -11 LUFS drop mixes!)
         : 1.0f;
     const bool is_harmony_layer = active_layer && (active_layer->id != "lead" && active_layer->role != "lead");
-    const bool hear_lead = sing_guide_mode && is_harmony_layer && session_->vocal_guide.hear_lead_on_harmony;
+    const bool hear_lead_ref = guide_pitch_enabled && is_harmony_layer;
+    const bool need_lead_ref_lookup = sing_guide_mode && is_harmony_layer &&
+                                      (hear_lead_ref || guide_master_gain_ > 0.0f);
 
     // Locate best Lead audio buffer (comped Lead -> Lead guide take) for "Hear Lead While Singing Harmony"
     const std::vector<float>* lead_audio_ref = nullptr;
-    if (hear_lead) {
+    if (need_lead_ref_lookup) {
         for (const auto& lc : session_->comp_by_layer) {
             if (lc.layer_id == "lead" && lc.comp_enabled && !lc.rendered_audio.empty()) {
                 lead_audio_ref = &lc.rendered_audio;
@@ -1762,34 +1847,52 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
         }
 
         if (sing_guide_mode) {
-            // 1. Real-time 3-formant Vocal Guide Synth (Auto-Ducks -14 dB during live vocal input!)
-            if (run_guide_synth) {
-                float t_midi = 60.0f;
-                int t_vowel = 0;
-                bool t_vib = false;
-                bool has_note = lookup_layer_syllable_at_beat(active_layer, beat_now, t_midi, t_vowel, t_vib);
-                float gs = guide_voice_.tick(has_note, t_midi, t_vowel, t_vib,
-                                             session_->vocal_guide.guide_synth_timbre,
-                                             duck_target, static_cast<float>(SAMPLE_RATE)) * guide_gain;
-                sum_l += gs;
-                sum_r += gs;
+            // Click-free 5 ms (240 samples @ 48 kHz) master mute/unmute ramp for Hear Lead / Guide Synth
+            constexpr float GUIDE_RAMP_STEP = 1.0f / 240.0f;
+            if (guide_pitch_enabled) {
+                guide_master_gain_ = std::min(1.0f, guide_master_gain_ + GUIDE_RAMP_STEP);
+            } else if (guide_master_gain_ > 0.0f) {
+                guide_master_gain_ = std::max(0.0f, guide_master_gain_ - GUIDE_RAMP_STEP);
+                if (guide_master_gain_ <= 0.0f) {
+                    guide_master_gain_ = 0.0f;
+                    guide_voice_.reset();
+                    lead_ref_voice_.reset();
+                }
             }
-            // 2. "Hear Lead While Singing Harmony" (scaled by Guide Volume slider for consistent headroom!)
-            if (hear_lead) {
-                if (lead_audio_ref && pos >= 0 && pos < static_cast<int64_t>(lead_audio_ref->size())) {
-                    float ls = (*lead_audio_ref)[static_cast<size_t>(pos)] * 0.72f * guide_gain;
-                    sum_l += ls;
-                    sum_r += ls;
-                } else if (lead_layer) {
-                    float l_midi = 60.0f;
-                    int l_vowel = 0;
-                    bool l_vib = false;
-                    bool l_on = lookup_layer_syllable_at_beat(lead_layer, beat_now, l_midi, l_vowel, l_vib);
-                    float ls = lead_ref_voice_.tick(l_on, l_midi, l_vowel, l_vib,
-                                                    GuideSynthTimbre::FormantWarm,
-                                                    0.72f, static_cast<float>(SAMPLE_RATE)) * guide_gain * 0.72f;
-                    sum_l += ls;
-                    sum_r += ls;
+
+            if (guide_master_gain_ > 0.0f) {
+                const float g_scale = guide_gain * guide_master_gain_;
+                // 1. Real-time 3-formant Vocal Guide Synth (Auto-Ducks during live vocal input!)
+                if (active_layer) {
+                    float t_midi = 60.0f;
+                    int t_vowel = 0;
+                    bool t_vib = false;
+                    bool has_note = guide_pitch_enabled &&
+                        lookup_layer_syllable_at_beat(active_layer, beat_now, t_midi, t_vowel, t_vib);
+                    float gs = guide_voice_.tick(has_note, t_midi, t_vowel, t_vib,
+                                                 session_->vocal_guide.guide_synth_timbre,
+                                                 duck_target, static_cast<float>(SAMPLE_RATE)) * g_scale;
+                    sum_l += gs;
+                    sum_r += gs;
+                }
+                // 2. "Hear Lead While Singing Harmony" (scaled by Guide Volume & master mute ramp!)
+                if (is_harmony_layer) {
+                    if (lead_audio_ref && pos >= 0 && pos < static_cast<int64_t>(lead_audio_ref->size())) {
+                        float ls = (*lead_audio_ref)[static_cast<size_t>(pos)] * 0.72f * g_scale;
+                        sum_l += ls;
+                        sum_r += ls;
+                    } else if (lead_layer) {
+                        float l_midi = 60.0f;
+                        int l_vowel = 0;
+                        bool l_vib = false;
+                        bool l_on = guide_pitch_enabled &&
+                            lookup_layer_syllable_at_beat(lead_layer, beat_now, l_midi, l_vowel, l_vib);
+                        float ls = lead_ref_voice_.tick(l_on, l_midi, l_vowel, l_vib,
+                                                        GuideSynthTimbre::FormantWarm,
+                                                        0.72f, static_cast<float>(SAMPLE_RATE)) * g_scale * 0.72f;
+                        sum_l += ls;
+                        sum_r += ls;
+                    }
                 }
             }
         } else {

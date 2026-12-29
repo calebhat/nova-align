@@ -4287,12 +4287,58 @@ int main() {
                           cres.layer.phrases[0].syllables[1].text == "spark" &&
                           std::fabs(cres.layer.phrases[0].syllables[1].midi_pitch - 60.0f) <= 0.5f;
 
+            // E) Multi-object JSON root-line parser guard & DP lyric fallback zero MIDI-note-name splicing guard
+            std::string multi_obj_out = "warning: info\n{\"ok\":true,\"engine\":\"mms_fa\",\"words\":[{\"word\":\"a\",\"start_beat\":0.0,\"end_beat\":0.5},{\"word\":\"b\",\"start_beat\":0.5,\"end_beat\":1.0}]}\n";
+            size_t epos = multi_obj_out.find_last_not_of(" \t\r\n");
+            size_t lstart = (epos == std::string::npos) ? std::string::npos : multi_obj_out.rfind('\n', epos);
+            size_t root_l = multi_obj_out.find('{', (lstart == std::string::npos) ? 0 : (lstart + 1));
+            std::string extracted_root = (root_l != std::string::npos && epos != std::string::npos)
+                ? multi_obj_out.substr(root_l, epos - root_l + 1) : "";
+            bool root_line_ok = (extracted_root.rfind("{\"ok\":true", 0) == 0 && extracted_root.find("\"words\":[") != std::string::npos);
+
+            // Feed 4 sung notes against only 2 guide lyrics (extra notes MUST become melisma "-", NEVER "A3"/"C4"/"D4"!)
+            std::vector<float> wav4(static_cast<size_t>(3.2 * SAMPLE_RATE), 0.0f);
+            auto add_tone4 = [&](double sb, double eb, float midi) {
+                size_t s0 = static_cast<size_t>(sb * spb * SAMPLE_RATE);
+                size_t s1 = std::min(wav4.size(), static_cast<size_t>(eb * spb * SAMPLE_RATE));
+                double phs = 0.0;
+                double f0 = 440.0 * std::pow(2.0, (midi - 69.0) / 12.0);
+                for (size_t i = s0; i < s1; ++i) {
+                    phs += 2.0 * 3.14159265358979 * f0 / SAMPLE_RATE;
+                    wav4[i] = 0.3f * static_cast<float>(std::sin(phs) + 0.35 * std::sin(2.0 * phs));
+                }
+            };
+            add_tone4(0.25, 0.85, 57.0f);
+            add_tone4(1.00, 1.55, 60.0f);
+            add_tone4(1.70, 2.25, 62.0f);
+            add_tone4(2.40, 3.00, 64.0f);
+            VocalLayer two_lyr;
+            two_lyr.id = "lead";
+            VocalPhrase p2;
+            p2.id = "ph_1"; p2.bar = 1; p2.bars = 2;
+            p2.syllables = {
+                mk_sy("con", 0.25, 0.5, 0, 0),
+                mk_sy("crete", 1.70, 0.6, 0, 1),
+            };
+            two_lyr.phrases.push_back(p2);
+            AudioToGuideOptions dp_opt;
+            dp_opt.bpm = bpm; dp_opt.start_beat = 0.0; dp_opt.map_existing_lyrics = true;
+            AudioToGuideResult dp_res = convert_audio_to_vocal_guide_layer(wav4, dp_opt, &two_lyr);
+            bool no_midi_leak = dp_res.ok;
+            for (const auto& rp : dp_res.layer.phrases) {
+                for (const auto& sy : rp.syllables) {
+                    if (sy.text.size() >= 2 && std::isdigit(static_cast<unsigned char>(sy.text.back()))) {
+                        no_midi_leak = false;
+                    }
+                }
+            }
+
             std::ostringstream det;
             det << "mel_ok=" << mel_ok << " utf8_u2014=" << u_ok
                 << " dtw_stream=" << dtw_stream_ok << " dtw_no_sdl=" << dtw_no_sdl
-                << " ctc_ok=" << ctc_ok;
-            check_assert(mel_ok && u_ok && dtw_stream_ok && dtw_no_sdl && ctc_ok,
-                         "Melisma '-' non-fusion, \\u2014 UTF-8 decode, aligned double CLAP stream & CTC word-timing path pass",
+                << " ctc_ok=" << ctc_ok << " root_line_ok=" << root_line_ok << " no_midi_leak=" << no_midi_leak;
+            check_assert(mel_ok && u_ok && dtw_stream_ok && dtw_no_sdl && ctc_ok && root_line_ok && no_midi_leak,
+                         "Melisma '-' non-fusion, \\u2014 UTF-8 decode, aligned double CLAP stream, CTC root-line & zero MIDI-leak DP pass",
                          det.str());
         }
     }

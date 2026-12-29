@@ -216,16 +216,19 @@ float AudioPreviewEngine::GuideSynthVoice::tick(bool active, float target_midi, 
 
     float sig = 0.0f;
     if (timbre == GuideSynthTimbre::SoftBell) {
-        // Warm Rhodes / soft bell pitch guide
+        // Warm Rhodes / soft bell pitch guide (calibrated ~-6 dBFS @ 0 dB gain)
         double w = 2.0 * static_cast<double>(PI_F) * phase;
         float bell_decay = std::exp(-note_age_sec * 2.2f);
-        sig = static_cast<float>(0.68 * std::sin(w) + 0.24 * bell_decay * std::sin(2.0 * w) +
-                                 0.08 * bell_decay * std::sin(3.0 * w));
+        float raw = static_cast<float>(0.68 * std::sin(w) + 0.24 * bell_decay * std::sin(2.0 * w) +
+                                       0.08 * bell_decay * std::sin(3.0 * w));
+        sig = raw * 0.56f;
     } else {
-        // Soft band-limited glottal-like harmonic source -> 3 parallel vowel formant resonators
+        // Rich band-limited glottal harmonic source -> 3 parallel vowel formant resonators
+        // Calibrated so 0 dB gain peaks clearly around -6 dBFS (~0.50 linear) over dense mixes
         double w = 2.0 * static_cast<double>(PI_F) * phase;
+        float fund = static_cast<float>(std::sin(w));
         float glottal = static_cast<float>(
-            0.55 * std::sin(w) +
+            0.55 * fund +
             0.38 * std::sin(2.0 * w) +
             0.28 * std::sin(3.0 * w) +
             0.20 * std::sin(4.0 * w) +
@@ -236,8 +239,9 @@ float AudioPreviewEngine::GuideSynthVoice::tick(bool active, float target_midi, 
         float y1 = f1.process(glottal);
         float y2 = f2.process(glottal);
         float y3 = f3.process(glottal);
-        float bright = (timbre == GuideSynthTimbre::FormantBright) ? 0.65f : 0.42f;
-        sig = (y1 * 1.35f + y2 * (0.95f * bright + 0.35f) + y3 * (0.45f * bright)) * 0.62f;
+        float bright = (timbre == GuideSynthTimbre::FormantBright) ? 0.78f : 0.52f;
+        float raw = (y1 * 2.15f + y2 * (1.85f * bright + 0.72f) + y3 * (0.95f * bright) + 0.24f * fund) * 1.05f;
+        sig = std::tanh(raw * 0.85f) * 0.58f;
     }
 
     return sig * env * duck_gain;
@@ -458,7 +462,9 @@ void AudioPreviewEngine::attach_session(Session* sess, std::mutex* sess_mutex) {
     sess_mutex_ = sess_mutex;
     if (sess) {
         if (!guide_gain_override_.load(std::memory_order_relaxed)) {
-            guide_gain_db_.store(std::clamp(sess->vocal_guide.guide_gain_db, -24.0f, 6.0f), std::memory_order_relaxed);
+            guide_gain_db_.store(std::clamp(sess->vocal_guide.guide_gain_db, -24.0f, 12.0f), std::memory_order_relaxed);
+        } else {
+            sess->vocal_guide.guide_gain_db = guide_gain_db_.load(std::memory_order_relaxed);
         }
         if (sess->practice_speed >= 0.5f && sess->practice_speed <= 1.5f) {
             practice_speed_.store(sess->practice_speed, std::memory_order_relaxed);
@@ -466,13 +472,16 @@ void AudioPreviewEngine::attach_session(Session* sess, std::mutex* sess_mutex) {
     }
 }
 
-void AudioPreviewEngine::set_guide_gain_db(float db) {
-    float c = std::clamp(db, -24.0f, 6.0f);
+void AudioPreviewEngine::set_guide_gain_db(float db, bool persist_config) {
+    float c = std::clamp(db, -24.0f, 12.0f);
     guide_gain_db_.store(c, std::memory_order_relaxed);
     guide_gain_override_.store(true, std::memory_order_release);
     if (session_ && sess_mutex_) {
         std::unique_lock<std::mutex> lk(*sess_mutex_, std::try_to_lock);
         if (lk.owns_lock()) session_->vocal_guide.guide_gain_db = c;
+    }
+    if (persist_config) {
+        save_audio_calibration();
     }
 }
 
@@ -607,6 +616,46 @@ bool AudioPreviewEngine::clap_linked() const {
     return age < 2'000'000'000ULL;
 }
 
+bool AudioPreviewEngine::bw_playing() const {
+    return clap_linked() && shm_->bw_playing.load(std::memory_order_acquire) != 0u;
+}
+void AudioPreviewEngine::halt_all_playback_on_host_stop() {
+    playing_.store(false, std::memory_order_release);
+    count_in_active_.store(false, std::memory_order_release);
+    count_in_beat_idx_.store(-1, std::memory_order_relaxed);
+    count_in_pending_beats_.store(0, std::memory_order_release);
+    count_in_samples_left_ = 0;
+    replay_active_.store(false, std::memory_order_release);
+    replaying_take_idx_.store(-1, std::memory_order_relaxed);
+    replay_progress_.store(0.0f, std::memory_order_relaxed);
+    {
+        std::unique_lock<std::mutex> rlk(replay_mutex_, std::try_to_lock);
+        if (rlk.owns_lock()) {
+            replay_pos_ = 0;
+            replay_buf_.clear();
+        }
+    }
+    {
+        std::unique_lock<std::mutex> plk(preview_mutex_, std::try_to_lock);
+        if (plk.owns_lock()) {
+            preview_active_ = false;
+            preview_pos_ = 0;
+        }
+    }
+    if (shm_) {
+        shm_->app_streaming_to_clap.store(0u, std::memory_order_release);
+    }
+    if (std::fabs(last_out_l_) > 1e-5f || std::fabs(last_out_r_) > 1e-5f) {
+        stop_fade_l_ = last_out_l_;
+        stop_fade_r_ = last_out_r_;
+        stop_fade_total_ = 240; // 5 ms smooth click-free ramp @ 48 kHz
+        stop_fade_samples_ = stop_fade_total_;
+    } else {
+        stop_fade_samples_ = 0;
+    }
+    guide_voice_.reset();
+    lead_ref_voice_.reset();
+}
 bool AudioPreviewEngine::bw_recording() const {
     return clap_linked() && shm_->bw_recording.load(std::memory_order_acquire) != 0u;
 }
@@ -706,6 +755,11 @@ bool AudioPreviewEngine::load_audio_calibration() {
     int lat = static_cast<int>(std::llround(read_num("input_latency_samples", 0.0)));
     float nudge = static_cast<float>(read_num("manual_offset_ms", 0.0));
     std::string pref_dev = read_str("preferred_output_device");
+    if (body.find("\"guide_gain_db\"") != std::string::npos) {
+        float gg = std::clamp(static_cast<float>(read_num("guide_gain_db", 0.0)), -24.0f, 12.0f);
+        guide_gain_db_.store(gg, std::memory_order_relaxed);
+        guide_gain_override_.store(true, std::memory_order_release);
+    }
     set_input_latency_samples(lat);
     set_manual_latency_nudge_ms(nudge);
     last_calib_ms_.store(static_cast<float>(lat) * 1000.0f / static_cast<float>(SAMPLE_RATE), std::memory_order_relaxed);
@@ -734,6 +788,7 @@ bool AudioPreviewEngine::save_audio_calibration() const {
         << "  \"input_latency_samples\": " << lat << ",\n"
         << "  \"input_latency_ms\": " << (static_cast<float>(lat) * 1000.0f / static_cast<float>(SAMPLE_RATE)) << ",\n"
         << "  \"manual_offset_ms\": " << nudge << ",\n"
+        << "  \"guide_gain_db\": " << guide_gain_db_.load(std::memory_order_relaxed) << ",\n"
         << "  \"preferred_output_device\": \"" << json_escape_cfg(pref_dev) << "\"\n"
         << "}\n";
     return ofs.good();
@@ -1314,16 +1369,36 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
         shm_->sing_guide_active.store(sing_guide_mode ? 1u : 0u, std::memory_order_release);
     }
 
+    const bool linked = clap_linked();
+    const bool host_playing_now = linked && (shm_->bw_playing.load(std::memory_order_acquire) != 0u);
+
+    // Strict Bitwig Transport-Stop Sync:
+    // Whenever host transport transitions playing: true -> false, IMMEDIATELY silence Guide Synth,
+    // Hear Lead, backing bed, count-in, take replay & blob preview with a click-free 5ms ramp!
+    if (prev_bw_playing_ && !host_playing_now) {
+        halt_all_playback_on_host_stop();
+    }
+    prev_bw_playing_ = host_playing_now;
+
     bool play_now = playing_.load(std::memory_order_acquire);
     bool slaved_to_bw = false;
     bool bw_is_rec = false;
     double cur_bpm = 128.0;
     double cur_beat_start = 0.0;
 
-    if (clap_linked() && shm_->bw_playing.load(std::memory_order_acquire) != 0u) {
+    if (host_playing_now) {
+        // Slave cleanly to Bitwig without double-triggering local standalone playback or leaving
+        // local `playing_` armed after Bitwig stops!
+        playing_.store(false, std::memory_order_release);
+        if (replay_active_.load(std::memory_order_relaxed)) {
+            replay_active_.store(false, std::memory_order_release);
+            replaying_take_idx_.store(-1, std::memory_order_relaxed);
+            replay_progress_.store(0.0f, std::memory_order_relaxed);
+        }
         bw_is_rec = (shm_->bw_recording.load(std::memory_order_acquire) != 0u);
         double bw_bpm = shm_->bw_bpm.load(std::memory_order_relaxed);
         double bw_beat = shm_->bw_song_pos_beats.load(std::memory_order_relaxed);
+        if (bw_bpm <= 20.0 && session_) bw_bpm = std::max(40.0, session_->bpm);
         if (bw_bpm > 20.0) {
             cur_bpm = bw_bpm;
             cur_beat_start = bw_beat;
@@ -1336,14 +1411,48 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
         }
     }
 
+    // Smooth click-free fade-out whenever active playback transitions playing -> stopped locally too
+    if (prev_play_active_ && !play_now && stop_fade_samples_ <= 0) {
+        if (std::fabs(last_out_l_) > 1e-5f || std::fabs(last_out_r_) > 1e-5f) {
+            stop_fade_l_ = last_out_l_;
+            stop_fade_r_ = last_out_r_;
+            stop_fade_total_ = 240;
+            stop_fade_samples_ = stop_fade_total_;
+        }
+        guide_voice_.reset();
+        lead_ref_voice_.reset();
+    }
+    prev_play_active_ = play_now;
+
     // Clean Monitoring Split: in SingGuide OR while Bitwig is recording, NEVER push to CLAP out_ring!
-    const bool allow_clap_out_ring = clap_linked() && !sing_guide_mode && !bw_is_rec;
+    const bool allow_clap_out_ring = linked && !sing_guide_mode && !bw_is_rec;
 
     if (!play_now) {
         if (shm_ && !allow_clap_out_ring) {
             shm_->app_streaming_to_clap.store(0u, std::memory_order_release);
         }
         float pk = 0.0f;
+        if (stop_fade_samples_ > 0) {
+            const float inv_tot = 1.0f / static_cast<float>(std::max(1, stop_fade_total_));
+            for (int i = 0; i < frames && stop_fade_samples_ > 0; ++i) {
+                --stop_fade_samples_;
+                float g = static_cast<float>(stop_fade_samples_) * inv_tot;
+                float fl = stop_fade_l_ * g;
+                float fr = stop_fade_r_ * g;
+                out_interleaved[i * 2 + 0] += fl;
+                out_interleaved[i * 2 + 1] += fr;
+                pk = std::max(pk, std::max(std::abs(fl), std::abs(fr)));
+            }
+            if (stop_fade_samples_ <= 0) {
+                stop_fade_l_ = 0.0f;
+                stop_fade_r_ = 0.0f;
+                last_out_l_ = 0.0f;
+                last_out_r_ = 0.0f;
+            }
+        } else {
+            last_out_l_ = 0.0f;
+            last_out_r_ = 0.0f;
+        }
         bool had_preview = false;
         bool had_replay = false;
         if (replay_active_.load(std::memory_order_acquire)) {
@@ -1505,16 +1614,17 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
     const bool mix_backing = (!session_->backing_muted && !session_->backing_audio.empty() && !any_solo);
     const float backing_g = mix_backing ? (std::pow(10.0f, session_->backing_gain_db / 20.0f) * 0.7071f) : 0.0f;
 
-    // Guide Synth & Hear-Lead-While-Singing-Harmony configuration
+    // Guide Synth & Hear-Lead-While-Singing-Harmony configuration (-24..+12 dB)
     const bool run_guide_synth = sing_guide_mode && active_layer &&
                                  (session_->vocal_guide.guide_synth_mode != GuideSynthMode::Off);
     const float eff_guide_db = guide_gain_override_.load(std::memory_order_acquire)
         ? guide_gain_db_.load(std::memory_order_relaxed)
         : session_->vocal_guide.guide_gain_db;
-    const float guide_gain = std::pow(10.0f, std::clamp(eff_guide_db, -24.0f, 6.0f) / 20.0f);
-    const bool mic_hot = pitch_tracker_.live_rms_linear() > 0.008f; // > -42 dBFS triggers -14 dB auto-duck
+    const float guide_gain = std::pow(10.0f, std::clamp(eff_guide_db, -24.0f, 12.0f) / 20.0f);
+    // Clean -32 dBFS vocal-activity threshold (ignores room/fan noise) with -8.5 dB audible duck floor
+    const bool mic_hot = pitch_tracker_.live_rms_linear() > 0.025f;
     const float duck_target = (session_->vocal_guide.guide_synth_mode == GuideSynthMode::AutoDuck && mic_hot)
-        ? 0.1995f // -14.0 dB
+        ? 0.3758f // -8.5 dB (still clearly audible over dense -11 LUFS drop mixes!)
         : 1.0f;
     const bool is_harmony_layer = active_layer && (active_layer->id != "lead" && active_layer->role != "lead");
     const bool hear_lead = sing_guide_mode && is_harmony_layer && session_->vocal_guide.hear_lead_on_harmony;
@@ -1621,10 +1731,10 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
                 sum_l += gs;
                 sum_r += gs;
             }
-            // 2. "Hear Lead While Singing Harmony" (plays recorded/comped Lead or Lead guide at -6 dB!)
+            // 2. "Hear Lead While Singing Harmony" (scaled by Guide Volume slider for consistent headroom!)
             if (hear_lead) {
                 if (lead_audio_ref && pos >= 0 && pos < static_cast<int64_t>(lead_audio_ref->size())) {
-                    float ls = (*lead_audio_ref)[static_cast<size_t>(pos)] * 0.50f;
+                    float ls = (*lead_audio_ref)[static_cast<size_t>(pos)] * 0.72f * guide_gain;
                     sum_l += ls;
                     sum_r += ls;
                 } else if (lead_layer) {
@@ -1634,7 +1744,7 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
                     bool l_on = lookup_layer_syllable_at_beat(lead_layer, beat_now, l_midi, l_vowel, l_vib);
                     float ls = lead_ref_voice_.tick(l_on, l_midi, l_vowel, l_vib,
                                                     GuideSynthTimbre::FormantWarm,
-                                                    0.65f, static_cast<float>(SAMPLE_RATE)) * guide_gain * 0.55f;
+                                                    0.72f, static_cast<float>(SAMPLE_RATE)) * guide_gain * 0.72f;
                     sum_l += ls;
                     sum_r += ls;
                 }
@@ -1681,12 +1791,15 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
             }
         }
 
-        // Soft-clip safety limiter at -0.5 dBFS
-        sum_l = std::tanh(sum_l * 0.9f) * 0.95f;
-        sum_r = std::tanh(sum_r * 0.9f) * 0.95f;
+        // Clean soft-clip safety limiter at -1.0 dBFS (~0.89125 linear) so +12 dB never clips harshly
+        constexpr float LIM_CEIL = 0.89125f;
+        sum_l = LIM_CEIL * std::tanh(sum_l / LIM_CEIL);
+        sum_r = LIM_CEIL * std::tanh(sum_r / LIM_CEIL);
 
         out_interleaved[i * 2 + 0] = sum_l;
         out_interleaved[i * 2 + 1] = sum_r;
+        last_out_l_ = sum_l;
+        last_out_r_ = sum_r;
 
         pk_l = std::max(pk_l, std::abs(sum_l));
         pk_r = std::max(pk_r, std::abs(sum_r));

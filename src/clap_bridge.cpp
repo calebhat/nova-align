@@ -1483,9 +1483,31 @@ bool pl_activate(const clap_plugin_t* plugin, double sample_rate, uint32_t, uint
     return true;
 }
 
-void pl_deactivate(const clap_plugin_t*) {}
+void pl_deactivate(const clap_plugin_t* plugin) {
+    auto* p = plugin ? static_cast<NovaAlignClap*>(plugin->plugin_data) : nullptr;
+    if (!p || p->dormant_passthrough.load(std::memory_order_relaxed)) return;
+    if (p->shm) {
+        p->shm->bw_playing.store(0u, std::memory_order_release);
+        p->shm->bw_recording.store(0u, std::memory_order_release);
+    }
+    if (p->legacy_shm) {
+        p->legacy_shm->bw_playing.store(0u, std::memory_order_release);
+        p->legacy_shm->bw_recording.store(0u, std::memory_order_release);
+    }
+}
 bool pl_start_processing(const clap_plugin_t*) { return true; }
-void pl_stop_processing(const clap_plugin_t*) {}
+void pl_stop_processing(const clap_plugin_t* plugin) {
+    auto* p = plugin ? static_cast<NovaAlignClap*>(plugin->plugin_data) : nullptr;
+    if (!p || p->dormant_passthrough.load(std::memory_order_relaxed)) return;
+    if (p->shm) {
+        p->shm->bw_playing.store(0u, std::memory_order_release);
+        p->shm->bw_recording.store(0u, std::memory_order_release);
+    }
+    if (p->legacy_shm) {
+        p->legacy_shm->bw_playing.store(0u, std::memory_order_release);
+        p->legacy_shm->bw_recording.store(0u, std::memory_order_release);
+    }
+}
 void pl_reset(const clap_plugin_t*) {}
 
 // 100% LOCK-FREE, ZERO-ALLOCATION REAL-TIME AUDIO CALLBACK
@@ -1543,8 +1565,8 @@ clap_process_status pl_process(const clap_plugin_t* plugin, const clap_process_t
         s->bw_heartbeat_ns.store(hb_ns, std::memory_order_release);
         s->bw_block_size.store(n, std::memory_order_relaxed);
         if (proc->transport) {
-            s->bw_playing.store(is_playing ? 1u : 0u, std::memory_order_relaxed);
-            s->bw_recording.store(is_recording ? 1u : 0u, std::memory_order_relaxed);
+            s->bw_playing.store(is_playing ? 1u : 0u, std::memory_order_release);
+            s->bw_recording.store(is_recording ? 1u : 0u, std::memory_order_release);
             s->bw_looping.store(is_looping ? 1u : 0u, std::memory_order_relaxed);
             s->bw_pre_roll.store(is_pre_roll ? 1u : 0u, std::memory_order_relaxed);
             if (has_tempo) s->bw_bpm.store(tempo_val, std::memory_order_relaxed);
@@ -1553,6 +1575,9 @@ clap_process_status pl_process(const clap_plugin_t* plugin, const clap_process_t
                 s->bw_loop_start_beats.store(loop_start, std::memory_order_relaxed);
                 s->bw_loop_end_beats.store(loop_end, std::memory_order_relaxed);
             }
+        } else {
+            s->bw_playing.store(0u, std::memory_order_release);
+            s->bw_recording.store(0u, std::memory_order_release);
         }
     };
     publish_transport(p->shm);

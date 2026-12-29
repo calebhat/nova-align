@@ -172,7 +172,7 @@ struct VocalGuide {
     std::string active_layer_id = "lead";
     GuideSynthMode guide_synth_mode = GuideSynthMode::AutoDuck;
     GuideSynthTimbre guide_synth_timbre = GuideSynthTimbre::FormantWarm;
-    float guide_gain_db = -9.0f;
+    float guide_gain_db = 0.0f;
     float tolerance_cents = 35.0f;
     bool hear_lead_on_harmony = true;
     MicCoaching default_mic_coaching;

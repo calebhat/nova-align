@@ -5,6 +5,7 @@
 
 #include <SDL3/SDL.h>
 #include <SDL3_ttf/SDL_ttf.h>
+#include <algorithm>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -45,6 +46,9 @@ public:
     void attach(Session* session, std::mutex* sess_mutex, AudioPreviewEngine* audio);
     void set_status(const std::string& msg);
     void set_on_cue_bitwig_loop(std::function<void(double, double)> cb) { on_cue_bitwig_loop_ = std::move(cb); }
+    void set_on_toggle_transport(std::function<void()> cb) { on_toggle_transport_ = std::move(cb); }
+    void set_sing_zoom_bars(float bars) { sg_zoom_bars_ = std::clamp(bars, 1.5f, 12.0f); }
+    float sing_zoom_bars() const { return sg_zoom_bars_; }
     void notify_take_captured(const std::string& summary_toast);
 
     // Load WAV files dropped onto window or passed on CLI
@@ -105,7 +109,9 @@ private:
     void draw_close_icon(float cx, float cy, float radius, Color4 c);
     void draw_play_icon(float cx, float cy, float size, bool playing, Color4 c);
     void draw_text(const std::string& text, float x, float y, Color4 c, bool small = false, bool bold = false);
+    void draw_text_font(TTF_Font* font, const char* key_pfx, const std::string& text, float x, float y, Color4 c);
     float measure_text_w(const std::string& text, bool small = false, bool bold = false);
+    float measure_text_w_font(TTF_Font* font, const char* key_pfx, const std::string& text);
     float text_line_h(bool small = false, bool bold = false) const;
     std::string truncate_to_width(const std::string& text, float max_w, bool small = false, bool bold = false);
     void push_clip(float x, float y, float w, float h);
@@ -194,6 +200,9 @@ private:
     TTF_Font* font_bold_ = nullptr;
     TTF_Font* font_small_ = nullptr;
     TTF_Font* font_small_bold_ = nullptr;
+    TTF_Font* font_choir_cur_ = nullptr;
+    TTF_Font* font_choir_med_ = nullptr;
+    TTF_Font* font_choir_next_ = nullptr;
     bool snap_animations_ = false;
     bool any_anim_active_ = false;
     double last_render_cpu_ms_ = 0.0;
@@ -327,8 +336,13 @@ private:
     void cancel_sg_lyric_edit();
     float sing_min_midi_ = 48.0f;
     float sing_max_midi_ = 69.0f;
+    float sg_zoom_bars_ = 4.0f; // Default 4 full bars (16 beats) phrase window!
+    RectF sg_highway_rect_{};
+    RectF sg_guide_vol_rect_{};
+    bool sg_guide_vol_dirty_save_ = false;
     std::string active_comp_layer_ = "lead";
     std::function<void(double, double)> on_cue_bitwig_loop_;
+    std::function<void()> on_toggle_transport_;
     PhraseAuditOverlay pending_redo_overlay_;
     std::string pending_gen_layer_role_;
     std::string pending_output_device_;

@@ -52,6 +52,17 @@ BitwigResult export_midi_to_bitwig(Session& session, int take_idx, std::string* 
 // Quick health check for Bitwig native agent (:61172)
 bool is_bitwig_agent_reachable();
 
+// Spacebar / Transport pass-through decision & Bitwig Play/Pause RPCs (:61172 TCP + :50701 UDP fallback)
+enum class SpacebarAction : int {
+    Ignore = 0,
+    ToggleBitwig = 1,
+    ToggleLocal = 2,
+};
+SpacebarAction resolve_spacebar_action(bool text_edit_active, bool bitwig_connected);
+bool query_bitwig_transport_playing(bool& out_playing, int timeout_ms = 350);
+bool set_bitwig_transport_playing(bool playing, int timeout_ms = 450);
+bool toggle_bitwig_transport(int known_playing_hint = -1, bool* out_new_playing = nullptr, int timeout_ms = 450);
+
 // Query active Bitwig project directory via :61172 (or empty if offline/unsaved)
 std::string query_bitwig_project_dir();
 

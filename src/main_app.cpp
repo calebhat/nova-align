@@ -21,6 +21,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -788,6 +789,7 @@ int main(int argc, char** argv) {
     int win_h = 860;
     double loop_start_sec = -1.0;
     double loop_end_sec = -1.0;
+    double seek_beat_override = -1.0;
     int select_blobs_n = 0;
 
     for (int i = 1; i < argc; ++i) {
@@ -815,6 +817,8 @@ int main(int argc, char** argv) {
         else if (arg == "--key" && i + 1 < argc) key_override = argv[++i];
         else if (arg == "--bpm" && i + 1 < argc) {
             try { bpm_override = std::stod(argv[++i]); } catch (...) {}
+        } else if (arg == "--seek-beat" && i + 1 < argc) {
+            try { seek_beat_override = std::stod(argv[++i]); } catch (...) {}
         } else if (arg == "--width" && i + 1 < argc) {
             try { win_w = std::clamp(std::stoi(argv[++i]), 960, 3840); } catch (...) {}
         } else if (arg == "--height" && i + 1 < argc) {
@@ -964,6 +968,35 @@ int main(int argc, char** argv) {
     ui.set_on_cue_bitwig_loop([](double b0, double b1) {
         std::thread([b0, b1]() { cue_bitwig_transport_loop(b0, b1); }).detach();
     });
+    auto transport_rpc_inflight = std::make_shared<std::atomic<bool>>(false);
+    ui.set_on_toggle_transport([&audio, &ui, transport_rpc_inflight]() {
+        if (transport_rpc_inflight->exchange(true, std::memory_order_acq_rel)) return;
+        const bool linked = audio.clap_linked();
+        const int hint = linked ? (audio.bw_playing() ? 1 : 0) : -1;
+        if (hint == 1) {
+            audio.stop_replay();
+        } else if (hint == 0) {
+            audio.pause();
+        }
+        std::thread([&audio, &ui, transport_rpc_inflight, hint]() {
+            bool new_playing = false;
+            bool ok = toggle_bitwig_transport(hint, &new_playing, 450);
+            if (ok) {
+                if (!new_playing) {
+                    audio.halt_all_playback_on_host_stop();
+                } else {
+                    audio.pause();
+                }
+                ui.set_status(new_playing ? "Bitwig transport -> Playing (CLAP synced)."
+                                          : "Bitwig transport -> Stopped.");
+            } else {
+                audio.toggle_play();
+                ui.set_status(audio.is_playing() ? "Standalone preview -> Playing."
+                                                 : "Standalone preview -> Stopped.");
+            }
+            transport_rpc_inflight->store(false, std::memory_order_release);
+        }).detach();
+    });
 
     if (!session.session_file.empty() && audio.shared_sync()) {
         std::snprintf(audio.shared_sync()->session_path,
@@ -1011,6 +1044,11 @@ int main(int argc, char** argv) {
     if (auto_export_midi && !session.takes.empty()) {
         ui.export_selected_midi();
     }
+    if (seek_beat_override >= 0.0) {
+        double bpm_s = std::max(40.0, session.bpm);
+        double rel_sec = std::max(0.0, (seek_beat_override - session.timeline_start_beat) * (60.0 / bpm_s));
+        audio.seek_sample(static_cast<int64_t>(std::llround(rel_sec * SAMPLE_RATE)));
+    }
     if (loop_end_sec > loop_start_sec && loop_start_sec >= 0.0) {
         int64_t s0 = static_cast<int64_t>(std::round(loop_start_sec * SAMPLE_RATE));
         int64_t s1 = static_cast<int64_t>(std::round(loop_end_sec * SAMPLE_RATE));
@@ -1024,10 +1062,11 @@ int main(int argc, char** argv) {
         if (poly_assign_flag) ui.set_poly_assign_mode(true);
         if (!screenshot_sing.empty()) {
             session.view_mode = ViewMode::SingGuide;
-            ui.set_open_select("");
+            ui.set_open_select(open_select_id);
             ui.render_frame();
             ui.render_frame();
             ui.save_screenshot_png(screenshot_sing);
+            ui.set_open_select("");
         }
         if (!screenshot_align.empty()) {
             session.view_mode = ViewMode::AlignLanes;

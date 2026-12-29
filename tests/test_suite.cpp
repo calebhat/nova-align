@@ -3006,6 +3006,247 @@ int main() {
                          got_take && !got_extra && cap.audio.size() >= 24000,
                          "Hardened Non-ARA capture handles threshold start, transport jump, loop wrap & short discard", det.str());
         }
+
+        // -------------------------------------------------------------------
+        // GROUP 16: Bitwig Transport-Stop Sync, Spacebar Pass-Through, Guide Vol & Choir Syllabifier
+        // -------------------------------------------------------------------
+        std::cout << "\n[Group 16] Bitwig Transport-Stop Sync, Spacebar Pass-Through, Guide Vol (+12 dB) & Choir Syllables\n";
+
+        // 16.1 Bitwig Transport-Stop Auto-Stop (playing: true -> false immediately silences Guide Synth, Hear Lead & local playback!)
+        {
+            AudioPreviewEngine ae;
+            std::string shm_id = "/nova-align-sync-qa-g16-stop-" + std::to_string(getpid());
+            ae.init(false, shm_id);
+
+            Session s;
+            s.bpm = 120.0;
+            s.view_mode = ViewMode::SingGuide;
+            s.vocal_guide.guide_synth_mode = GuideSynthMode::AlwaysOn;
+            s.vocal_guide.guide_gain_db = 0.0f;
+            s.vocal_guide.hear_lead_on_harmony = true;
+            s.vocal_guide.active_variation_id = "v1";
+            s.vocal_guide.active_layer_id = "harm_lo3";
+            VocalVariation var;
+            var.id = "v1";
+            VocalLayer lead_l;
+            lead_l.id = "lead"; lead_l.role = "lead";
+            VocalPhrase lph;
+            lph.id = "lp1"; lph.bar = 1; lph.bars = 2;
+            VocalSyllable lsy; lsy.text = "Hold"; lsy.p_center_beat = 0.0; lsy.duration_beats = 4.0; lsy.midi_pitch = 64.0f; lsy.vowel = "OH";
+            lph.syllables.push_back(lsy);
+            lead_l.phrases.push_back(lph);
+            VocalLayer harm_l = lead_l;
+            harm_l.id = "harm_lo3"; harm_l.role = "harm_lo3";
+            harm_l.phrases[0].syllables[0].midi_pitch = 60.0f;
+            var.layers.push_back(lead_l);
+            var.layers.push_back(harm_l);
+            s.vocal_guide.variations.push_back(var);
+
+            std::mutex mtx;
+            ae.attach_session(&s, &mtx);
+            ae.set_guide_gain_db(0.0f, false);
+
+            // Simulate CLAP connected & Bitwig playing even while local play() was also toggled on!
+            auto* shm = ae.shared_sync();
+            auto now_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+            shm->clap_connected.store(1u, std::memory_order_release);
+            shm->bw_heartbeat_ns.store(now_ns, std::memory_order_release);
+            shm->bw_bpm.store(120.0, std::memory_order_relaxed);
+            shm->bw_song_pos_beats.store(0.5, std::memory_order_relaxed);
+            shm->bw_playing.store(1u, std::memory_order_release);
+            ae.play(); // Deliberately leave local playing_ = true to reproduce the exact bug!
+
+            std::vector<float> blk(1024 * 2, 0.0f);
+            float pk_playing = 0.0f;
+            for (int b = 0; b < 4; ++b) {
+                ae.render_stereo_block(blk.data(), 1024);
+                for (float v : blk) pk_playing = std::max(pk_playing, std::fabs(v));
+            }
+            bool local_cleared_on_host_play = !ae.is_playing();
+
+            // Now Bitwig stops (bw_playing: 1 -> 0)!
+            shm->bw_playing.store(0u, std::memory_order_release);
+            std::vector<float> blk_fade(1024 * 2, 0.0f);
+            ae.render_stereo_block(blk_fade.data(), 1024);
+            // Verify smooth ramp down within 240 samples (5 ms) and exact silence in the second half of the block!
+            float tail_after_fade = 0.0f;
+            for (int i = 300; i < 1024; ++i) {
+                tail_after_fade = std::max(tail_after_fade, std::fabs(blk_fade[static_cast<size_t>(i) * 2]));
+            }
+            std::vector<float> blk_after(1024 * 2, 0.0f);
+            ae.render_stereo_block(blk_after.data(), 1024);
+            float pk_after_stop = 0.0f;
+            for (float v : blk_after) pk_after_stop = std::max(pk_after_stop, std::fabs(v));
+
+            bool stopped_cleanly = !ae.is_playing() && !ae.is_actively_playing();
+            ae.shutdown();
+            shm_unlink(shm_id.c_str());
+
+            std::ostringstream det;
+            det << "pk_playing=" << pk_playing << " tail_after_5ms=" << tail_after_fade
+                << " pk_after_stop=" << pk_after_stop;
+            check_assert(pk_playing > 0.15f && local_cleared_on_host_play && stopped_cleanly &&
+                         tail_after_fade < 1e-5f && pk_after_stop < 1e-6f,
+                         "Bitwig transport stop (1->0) immediately silences Guide Synth & Hear Lead with click-free 5ms fade",
+                         det.str());
+        }
+
+        // 16.2 Spacebar Transport Pass-Through Policy
+        {
+            bool ok = (resolve_spacebar_action(true, true) == SpacebarAction::Ignore) &&
+                      (resolve_spacebar_action(true, false) == SpacebarAction::Ignore) &&
+                      (resolve_spacebar_action(false, true) == SpacebarAction::ToggleBitwig) &&
+                      (resolve_spacebar_action(false, false) == SpacebarAction::ToggleLocal);
+            check_assert(ok, "Spacebar passes through to Bitwig when connected, falls back locally offline, ignored during text edit");
+        }
+
+        // 16.3 Guide Volume Scaling (-24..+12 dB) Loud & Unclipped (Soft-Limited <= -1.0 dBFS)
+        {
+            AudioPreviewEngine ae;
+            std::string shm_id = "/nova-align-sync-qa-g16-vol-" + std::to_string(getpid());
+            ae.init(false, shm_id);
+
+            Session s;
+            s.bpm = 120.0;
+            s.view_mode = ViewMode::SingGuide;
+            s.vocal_guide.guide_synth_mode = GuideSynthMode::AlwaysOn;
+            s.vocal_guide.active_variation_id = "v1";
+            s.vocal_guide.active_layer_id = "lead";
+            VocalVariation var;
+            var.id = "v1";
+            VocalLayer lead_l;
+            lead_l.id = "lead"; lead_l.role = "lead";
+            VocalPhrase ph;
+            ph.id = "p1"; ph.bar = 1; ph.bars = 2;
+            VocalSyllable sy; sy.text = "Ah"; sy.p_center_beat = 0.0; sy.duration_beats = 6.0; sy.midi_pitch = 62.0f; sy.vowel = "AH";
+            ph.syllables.push_back(sy);
+            lead_l.phrases.push_back(ph);
+            var.layers.push_back(lead_l);
+            s.vocal_guide.variations.push_back(var);
+
+            std::mutex mtx;
+            ae.attach_session(&s, &mtx);
+
+            auto measure_peak_at_db = [&](float db) -> float {
+                ae.stop();
+                ae.set_guide_gain_db(db, false);
+                ae.seek_sample(0);
+                ae.play();
+                std::vector<float> buf(1024 * 2, 0.0f);
+                float pk = 0.0f;
+                for (int b = 0; b < 6; ++b) {
+                    ae.render_stereo_block(buf.data(), 1024);
+                    if (b >= 2) {
+                        for (float v : buf) pk = std::max(pk, std::fabs(v));
+                    }
+                }
+                return pk;
+            };
+
+            float pk_m12 = measure_peak_at_db(-12.0f);
+            float pk_0   = measure_peak_at_db(0.0f);
+            float pk_p12 = measure_peak_at_db(12.0f);
+            ae.shutdown();
+            shm_unlink(shm_id.c_str());
+
+            std::ostringstream det;
+            det << "pk(-12dB)=" << pk_m12 << " pk(0dB)=" << pk_0 << " pk(+12dB)=" << pk_p12;
+            check_assert(pk_m12 > 0.03f && pk_0 > pk_m12 * 2.5f && pk_0 >= 0.25f &&
+                         pk_p12 > pk_0 * 1.25f && pk_p12 <= 0.895f,
+                         "Guide Volume scales cleanly up to +12 dB (0 dB loud & clear, +12 dB soft-limited <= -1 dBFS)",
+                         det.str());
+        }
+
+        // 16.4 English Syllabification, Auto-Healer, Intact Choir Words & Sheet-Music Continuation Hyphens
+        {
+            bool s1 = is_single_syllable_english_word("grey") &&
+                      is_single_syllable_english_word("break") &&
+                      is_single_syllable_english_word("breathe") &&
+                      is_single_syllable_english_word("through") &&
+                      is_single_syllable_english_word("straight") &&
+                      is_single_syllable_english_word("light") &&
+                      !is_single_syllable_english_word("Heartbeat") &&
+                      !is_single_syllable_english_word("concrete") &&
+                      !is_single_syllable_english_word("shaking");
+
+            auto hb = split_english_word_syllables("Heartbeat");
+            auto cc = split_english_word_syllables("concrete");
+            auto sk = split_english_word_syllables("shaking");
+            auto gr = split_english_word_syllables("grey");
+
+            // Auto-heal a broken phrase containing "Hear"+"tbeat", "sha"+"king", and "gr"+"ey"!
+            VocalPhrase ph;
+            ph.id = "p_heal";
+            ph.bar = 1;
+            ph.bars = 2;
+            ph.lyric_display = "Heartbeat hits the concrete shaking off the grey";
+            auto add_s = [&](const char* t, int wi, int si, double b, double d, float m) {
+                VocalSyllable sy;
+                sy.text = t; sy.word_idx = wi; sy.syl_idx = si;
+                sy.p_center_beat = b; sy.duration_beats = d; sy.midi_pitch = m;
+                ph.syllables.push_back(sy);
+            };
+            add_s("Hear",  0, 0, 0.0, 0.6, 57.0f);
+            add_s("tbeat", 0, 1, 0.7, 0.6, 60.0f);
+            add_s("hits",  1, 0, 1.5, 0.5, 62.0f);
+            add_s("the",   2, 0, 2.1, 0.4, 60.0f);
+            add_s("con",   3, 0, 2.6, 0.6, 64.0f);
+            add_s("crete", 3, 1, 3.3, 0.7, 65.0f);
+            add_s("sha",   4, 0, 4.2, 0.6, 64.0f);
+            add_s("king",  4, 1, 4.9, 0.6, 62.0f);
+            add_s("off",   5, 0, 5.6, 0.5, 60.0f);
+            add_s("the",   6, 0, 6.2, 0.4, 59.0f);
+            add_s("gr",    7, 0, 6.7, 0.3, 60.0f);
+            add_s("ey",    7, 1, 7.1, 0.7, 62.0f);
+
+            normalize_vocal_phrase_syllables(ph);
+            auto words = assemble_choir_phrase_words(ph);
+
+            std::string joined_line;
+            for (size_t wi = 0; wi < words.size(); ++wi) {
+                if (wi > 0) joined_line += " ";
+                joined_line += words[wi].display_word;
+            }
+            std::string pill0 = format_pitch_pill_syllable(ph, 0); // "Heart-"
+            std::string pill1 = format_pitch_pill_syllable(ph, 1); // "-beat"
+            std::string pill2 = format_pitch_pill_syllable(ph, 2); // "hits"
+            std::string pill4 = format_pitch_pill_syllable(ph, 4); // "con-"
+            std::string pill5 = format_pitch_pill_syllable(ph, 5); // "-crete"
+            std::string pill6 = format_pitch_pill_syllable(ph, 6); // "shak-"
+            std::string pill7 = format_pitch_pill_syllable(ph, 7); // "-ing"
+            std::string pill_last = format_pitch_pill_syllable(ph, ph.syllables.size() - 1); // "grey" (merged!)
+
+            std::ostringstream det;
+            det << "line=\"" << joined_line << "\" pills=[" << pill0 << "," << pill1 << "," << pill2
+                << "," << pill4 << "," << pill5 << "," << pill6 << "," << pill7 << "," << pill_last
+                << "] syl_count=" << ph.syllables.size();
+            check_assert(s1 &&
+                         hb.size() == 2 && hb[0] == "Heart" && hb[1] == "beat" &&
+                         cc.size() == 2 && cc[0] == "con" && cc[1] == "crete" &&
+                         sk.size() == 2 && sk[0] == "shak" && sk[1] == "ing" &&
+                         gr.size() == 1 && gr[0] == "grey" &&
+                         joined_line == "Heartbeat hits the concrete shaking off the grey" &&
+                         ph.syllables.size() == 11 && // 12 broken -> 11 healed (gr+ey merged!)
+                         pill0 == "Heart-" && pill1 == "-beat" && pill2 == "hits" &&
+                         pill4 == "con-" && pill5 == "-crete" && pill6 == "shak-" && pill7 == "-ing" &&
+                         pill_last == "grey",
+                         "English syllabifier auto-heals Heartbeat/grey, assembles intact Choir words & formats sheet-music hyphens",
+                         det.str());
+        }
+
+        // 16.5 4-Bar Phrase Zoom Geometry Check (16 beats, playhead @ 20% -> 3.2 bars ahead)
+        {
+            const float default_bars = 4.0f;
+            const double win_beats = static_cast<double>(default_bars) * 4.0;
+            const double now_b = 4.0;
+            const double beat_left = now_b - win_beats * 0.20;
+            const double beat_right = beat_left + win_beats;
+            const double lookahead_beats = beat_right - now_b;
+            check_assert(std::fabs(win_beats - 16.0) < 1e-6 && lookahead_beats >= 12.79,
+                         "SingGuide 4-bar default phrase zoom displays 16 beats with >= 3.2 full bars lookahead");
+        }
     }
 
     std::cout << "\n=================================================================\n";

@@ -62,8 +62,8 @@ public:
     std::string active_playback_device() const;
     std::string preferred_playback_device() const;
 
-    // Live Guide Synth Volume (-24..+6 dB), Practice Speed (0.75x / 0.85x / 1.0x) & Pre-Roll Click
-    void set_guide_gain_db(float db);
+    // Live Guide Synth Volume (-24..+12 dB), Practice Speed (0.75x / 0.85x / 1.0x) & Pre-Roll Click
+    void set_guide_gain_db(float db, bool persist_config = false);
     float guide_gain_db() const { return guide_gain_db_.load(std::memory_order_relaxed); }
     void set_practice_speed(float speed);
     float practice_speed() const { return practice_speed_.load(std::memory_order_relaxed); }
@@ -97,6 +97,9 @@ public:
     void trigger_blob_preview(int take_idx, int blob_idx);
 
     bool is_playing() const { return playing_.load(std::memory_order_relaxed); }
+    bool bw_playing() const;
+    bool is_actively_playing() const { return is_playing() || bw_playing(); }
+    void halt_all_playback_on_host_stop();
     int64_t playhead_sample() const { return playhead_.load(std::memory_order_relaxed); }
     bool loop_enabled() const { return loop_enabled_.load(std::memory_order_relaxed); }
     int64_t loop_start_sample() const { return loop_start_.load(std::memory_order_relaxed); }
@@ -204,9 +207,17 @@ private:
     std::atomic<float> meter_r_{0.0f};
     std::atomic<float> phase_corr_{1.0f};
 
-    // Guide Synth gain, practice speed & pre-roll click state
-    std::atomic<float> guide_gain_db_{-9.0f};
+    // Guide Synth gain (-24..+12 dB), practice speed & pre-roll click state
+    std::atomic<float> guide_gain_db_{0.0f};
     std::atomic<bool> guide_gain_override_{false};
+    bool prev_bw_playing_ = false;
+    bool prev_play_active_ = false;
+    int stop_fade_samples_ = 0;
+    int stop_fade_total_ = 240;
+    float stop_fade_l_ = 0.0f;
+    float stop_fade_r_ = 0.0f;
+    float last_out_l_ = 0.0f;
+    float last_out_r_ = 0.0f;
     std::atomic<float> practice_speed_{1.0f};
     std::atomic<bool> pre_roll_click_enabled_{true};
     std::atomic<bool> count_in_active_{false};

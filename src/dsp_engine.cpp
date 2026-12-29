@@ -27,6 +27,8 @@
 #include <random>
 #include <sstream>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace nova_align {
 
@@ -3848,7 +3850,7 @@ void parse_vocal_guide_json_from(const JsonVal* obj, VocalGuide& vg) {
     else if (gst == "soft_bell") vg.guide_synth_timbre = GuideSynthTimbre::SoftBell;
     else if (gst == "formant_warm") vg.guide_synth_timbre = GuideSynthTimbre::FormantWarm;
 
-    vg.guide_gain_db = static_cast<float>(obj->num("guide_gain_db", vg.guide_gain_db));
+    vg.guide_gain_db = std::clamp(static_cast<float>(obj->num("guide_gain_db", vg.guide_gain_db)), -24.0f, 12.0f);
     vg.tolerance_cents = static_cast<float>(obj->num("tolerance_cents", vg.tolerance_cents));
     vg.hear_lead_on_harmony = obj->boolean("hear_lead_on_harmony", vg.hear_lead_on_harmony);
     parse_mic_coaching_json(obj->get("default_mic_coaching"), vg.default_mic_coaching);
@@ -3930,6 +3932,7 @@ void parse_vocal_guide_json_from(const JsonVal* obj, VocalGuide& vg) {
         }
     }
     parse_phrase_audit_array_json(obj->get("active_redo_overlays"), vg.active_redo_overlays);
+    normalize_vocal_guide_syllables(vg);
 }
 
 } // namespace
@@ -5356,7 +5359,7 @@ bool deserialize_session_json_str(Session& session, const std::string& body, boo
     session.practice_speed = std::clamp(static_cast<float>(root.num("practice_speed", session.practice_speed)), 0.5f, 1.5f);
     session.preferred_output_device = root.str("preferred_output_device", session.preferred_output_device);
     if (root.get("guide_gain_db")) {
-        session.vocal_guide.guide_gain_db = std::clamp(static_cast<float>(root.num("guide_gain_db", session.vocal_guide.guide_gain_db)), -24.0f, 6.0f);
+        session.vocal_guide.guide_gain_db = std::clamp(static_cast<float>(root.num("guide_gain_db", session.vocal_guide.guide_gain_db)), -24.0f, 12.0f);
     }
     session.bpm = root.num("bpm", session.bpm > 20.0 ? session.bpm : 128.0);
     if (const JsonVal* ts = root.get("time_sig"); ts && ts->type == JsonVal::Array && ts->arr.size() >= 2) {
@@ -5752,6 +5755,585 @@ bool load_session_json(Session& session, const std::string& path, std::string* e
     ss << ifs.rdbuf();
     session.session_file = path;
     return deserialize_session_json_str(session, ss.str(), false, err);
+}
+
+// ---------------------------------------------------------------------------
+// English Syllabification, Auto-Healer & Sheet-Music Choir Teleprompter Helpers
+// ---------------------------------------------------------------------------
+namespace {
+
+std::string syl_to_lower(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) out.push_back(static_cast<char>(std::tolower(c)));
+    return out;
+}
+
+std::string strip_edge_hyphens(const std::string& s) {
+    size_t a = 0;
+    size_t b = s.size();
+    while (a < b && (s[a] == '-' || s[a] == ' ' || s[a] == '\t')) ++a;
+    while (b > a && (s[b - 1] == '-' || s[b - 1] == ' ' || s[b - 1] == '\t')) --b;
+    return s.substr(a, b - a);
+}
+
+std::string strip_alpha_core(const std::string& s) {
+    size_t a = 0;
+    size_t b = s.size();
+    while (a < b && !std::isalpha(static_cast<unsigned char>(s[a]))) ++a;
+    while (b > a && !std::isalpha(static_cast<unsigned char>(s[b - 1])) && s[b - 1] != '\'') --b;
+    return s.substr(a, b - a);
+}
+
+bool is_vowel_at(const std::string& w, size_t i) {
+    char c = w[i];
+    if (c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u') return true;
+    if (c == 'y') {
+        if (i == 0) return false;
+        if (i + 1 < w.size()) {
+            char nx = w[i + 1];
+            if (nx == 'a' || nx == 'e' || nx == 'i' || nx == 'o' || nx == 'u') return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool is_vowel_digraph(char a, char b) {
+    if (a == b) return true;
+    static const char* const DIG[] = {
+        "ai", "au", "aw", "ay", "ea", "ee", "ei", "eu", "ew", "ey",
+        "ie", "oa", "oe", "oi", "oo", "ou", "ow", "oy", "ue", "ui"
+    };
+    for (const char* d : DIG) {
+        if (a == d[0] && b == d[1]) return true;
+    }
+    return false;
+}
+
+bool is_valid_onset_2(const std::string& s) {
+    static const char* const ON2[] = {
+        "bl", "br", "ch", "cl", "cr", "dr", "fl", "fr", "gh", "gl", "gr",
+        "ph", "pl", "pr", "sc", "sh", "sk", "sl", "sm", "sn", "sp", "st",
+        "sw", "th", "tr", "tw", "wh", "wr"
+    };
+    for (const char* o : ON2) {
+        if (s == o) return true;
+    }
+    return false;
+}
+
+bool is_valid_onset_3(const std::string& s) {
+    static const char* const ON3[] = {"scr", "shr", "spl", "spr", "str", "thr"};
+    for (const char* o : ON3) {
+        if (s == o) return true;
+    }
+    return false;
+}
+
+std::vector<std::pair<size_t, size_t>> find_vowel_nuclei(const std::string& w) {
+    std::vector<std::pair<size_t, size_t>> spans;
+    const size_t n = w.size();
+    size_t i = 0;
+    while (i < n) {
+        if (!is_vowel_at(w, i)) { ++i; continue; }
+        size_t s = i++;
+        while (i < n && is_vowel_at(w, i)) {
+            if (is_vowel_digraph(w[i - 1], w[i])) {
+                ++i;
+                if (i < n && is_vowel_at(w, i)) {
+                    std::string tri = w.substr(s, i - s + 1);
+                    if (tri == "eau" || tri == "iou" || tri == "uai" || tri == "uoi" || tri == "eye") {
+                        ++i;
+                    }
+                }
+                break;
+            }
+            break;
+        }
+        spans.push_back({s, i});
+    }
+    // Suppress silent trailing -e (unless consonant + -le, e.g. lit-tle, sim-ple)
+    if (spans.size() >= 2 && w.size() >= 3 && w.back() == 'e' &&
+        spans.back().first == w.size() - 1 && spans.back().second == w.size()) {
+        bool syllabic_le = (w[w.size() - 2] == 'l' && !is_vowel_at(w, w.size() - 3) && w[w.size() - 3] != 'l');
+        if (!syllabic_le) spans.pop_back();
+    }
+    // Suppress silent trailing -es (unless sibilant -ches/-shes/-sses/-xes/-zes/-ges/-ces)
+    if (spans.size() >= 2 && w.size() >= 4 && w.compare(w.size() - 2, 2, "es") == 0 &&
+        spans.back().first == w.size() - 2 && spans.back().second == w.size() - 1) {
+        std::string tail3 = w.substr(w.size() - 3);
+        std::string tail4 = (w.size() >= 4) ? w.substr(w.size() - 4) : "";
+        bool sibilant = (tail4 == "ches" || tail4 == "shes" || tail4 == "sses" ||
+                         tail3 == "xes" || tail3 == "zes" || tail3 == "ges" || tail3 == "ces");
+        if (!sibilant) spans.pop_back();
+    }
+    // Suppress silent trailing -ed when not after t or d
+    if (spans.size() >= 2 && w.size() >= 4 && w.compare(w.size() - 2, 2, "ed") == 0 &&
+        spans.back().first == w.size() - 2 && spans.back().second == w.size() - 1 &&
+        w[w.size() - 3] != 't' && w[w.size() - 3] != 'd') {
+        spans.pop_back();
+    }
+    return spans;
+}
+
+std::vector<std::string> apply_case_slices(const std::string& orig, const std::vector<std::string>& chunks) {
+    std::vector<std::string> out;
+    size_t pos = 0;
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        size_t end = (i + 1 == chunks.size()) ? orig.size() : std::min(orig.size(), pos + chunks[i].size());
+        if (end > pos) out.push_back(orig.substr(pos, end - pos));
+        pos = end;
+    }
+    if (out.empty() && !orig.empty()) out.push_back(orig);
+    return out;
+}
+
+} // namespace
+
+bool is_single_syllable_english_word(const std::string& word) {
+    std::string core = syl_to_lower(strip_alpha_core(strip_edge_hyphens(word)));
+    if (core.empty() || core.size() <= 3) {
+        // Guard tiny 2-syllable words like "ago", "icy", "any"
+        if (core == "ago" || core == "icy" || core == "any" || core == "aha" || core == "uhh") return false;
+        return true;
+    }
+    // Strip possessive 's
+    if (core.size() > 2 && core.compare(core.size() - 2, 2, "'s") == 0) {
+        core.resize(core.size() - 2);
+    }
+    static const std::unordered_set<std::string> SINGLE_GUARD = {
+        "grey", "gray", "break", "breaks", "breathe", "breathes", "through", "though",
+        "thought", "thoughts", "straight", "light", "lights", "night", "nights", "bright",
+        "weight", "height", "heart", "hearts", "beat", "beats", "pulse", "voice", "eyes",
+        "fire", "choir", "hour", "our", "your", "their", "they", "there", "where", "here",
+        "were", "stay", "stays", "play", "plays", "day", "days", "way", "ways", "say",
+        "says", "pray", "sway", "blue", "true", "flame", "flames", "frame", "stone",
+        "bone", "tone", "shine", "line", "mine", "fine", "time", "rhyme", "climb", "dream",
+        "dreams", "scream", "screams", "stream", "clean", "green", "screen", "scene",
+        "street", "streets", "sweet", "clear", "near", "fear", "tear", "hear", "year",
+        "earth", "breath", "death", "ghost", "coast", "close", "rose", "chose", "those",
+        "whose", "lose", "move", "prove", "love", "sense", "tense", "dense", "verse",
+        "force", "course", "source", "noise", "choice", "edge", "bridge", "change",
+        "strange", "wave", "waves", "save", "brave", "grave", "chase", "space", "grace",
+        "trace", "place", "face", "haze", "gaze", "blaze", "fade", "shade", "blade",
+        "wait", "fate", "late", "gate", "hate", "state", "faith", "mouth", "south", "youth",
+        "truth", "smooth", "blood", "flood", "could", "would", "should", "might", "fight",
+        "flight", "sight", "tight", "right", "white", "write", "strike", "smile", "while",
+        "wild", "blind", "mind", "find", "sound", "ground", "round", "crowd", "cloud",
+        "loud", "proud", "shout", "doubt", "count", "bounce", "town", "down", "drown",
+        "crown", "grown", "thrown", "known", "shown", "glow", "slow", "flow", "show",
+        "know", "snow", "grow", "throw", "blow", "dawn", "drawn", "warm", "storm", "dark",
+        "spark", "sharp", "start", "guard", "scar", "star", "world", "burn", "turn",
+        "learn", "nerve", "surge", "burst", "first", "worst", "hurt", "short", "torn",
+        "born", "worn", "sworn", "shore", "score", "floor", "door", "pour", "four", "roar",
+        "can't", "don't", "won't", "ain't", "i'm", "i've", "i'll", "you're", "we're", "they're"
+    };
+    if (SINGLE_GUARD.count(core) > 0) return true;
+    auto nuclei = find_vowel_nuclei(core);
+    return nuclei.size() <= 1;
+}
+
+std::vector<std::string> split_english_word_syllables(const std::string& word, int target_count) {
+    std::string clean = strip_edge_hyphens(word);
+    if (clean.empty()) return {};
+    if (is_single_syllable_english_word(clean)) {
+        return {clean};
+    }
+
+    // Respect explicit internal hyphens (e.g. "mid-night" -> "mid", "night")
+    if (clean.find('-') != std::string::npos) {
+        std::vector<std::string> out;
+        size_t pos = 0;
+        while (pos < clean.size()) {
+            size_t dash = clean.find('-', pos);
+            std::string part = (dash == std::string::npos) ? clean.substr(pos) : clean.substr(pos, dash - pos);
+            if (!part.empty()) {
+                auto sub = split_english_word_syllables(part, 0);
+                out.insert(out.end(), sub.begin(), sub.end());
+            }
+            if (dash == std::string::npos) break;
+            pos = dash + 1;
+        }
+        if (!out.empty()) return out;
+    }
+
+    // Separate leading/trailing punctuation so we preserve exact spelling
+    size_t lead = 0;
+    while (lead < clean.size() && !std::isalpha(static_cast<unsigned char>(clean[lead]))) ++lead;
+    size_t trail = clean.size();
+    while (trail > lead && !std::isalpha(static_cast<unsigned char>(clean[trail - 1])) && clean[trail - 1] != '\'') --trail;
+    std::string pfx = clean.substr(0, lead);
+    std::string orig = clean.substr(lead, trail - lead);
+    std::string sfx = clean.substr(trail);
+    std::string low = syl_to_lower(orig);
+
+    auto attach_edges = [&](std::vector<std::string> ch) {
+        if (ch.empty()) ch.push_back(clean);
+        else {
+            ch.front() = pfx + ch.front();
+            ch.back() = ch.back() + sfx;
+        }
+        return ch;
+    };
+
+    // High-accuracy dictionary for common compound & tricky lyric words
+    static const std::unordered_map<std::string, std::vector<std::string>> OVERRIDES = {
+        {"heartbeat",   {"heart", "beat"}},
+        {"heartbeats",  {"heart", "beats"}},
+        {"heartbreak",  {"heart", "break"}},
+        {"heartache",   {"heart", "ache"}},
+        {"concrete",    {"con", "crete"}},
+        {"shaking",     {"shak", "ing"}},
+        {"midnight",    {"mid", "night"}},
+        {"skyline",     {"sky", "line"}},
+        {"sunlight",    {"sun", "light"}},
+        {"moonlight",   {"moon", "light"}},
+        {"starlight",   {"star", "light"}},
+        {"daylight",    {"day", "light"}},
+        {"headlight",   {"head", "light"}},
+        {"headlights",  {"head", "lights"}},
+        {"spotlight",   {"spot", "light"}},
+        {"streetlight", {"street", "light"}},
+        {"twilight",    {"twi", "light"}},
+        {"raindrop",    {"rain", "drop"}},
+        {"raindrops",   {"rain", "drops"}},
+        {"flashback",   {"flash", "back"}},
+        {"outside",     {"out", "side"}},
+        {"inside",      {"in", "side"}},
+        {"without",     {"with", "out"}},
+        {"tonight",     {"to", "night"}},
+        {"today",       {"to", "day"}},
+        {"forever",     {"for", "ev", "er"}},
+        {"every",       {"ev", "ery"}},
+        {"everything",  {"ev", "ery", "thing"}},
+        {"everyone",    {"ev", "ery", "one"}},
+        {"something",   {"some", "thing"}},
+        {"someone",     {"some", "one"}},
+        {"somewhere",   {"some", "where"}},
+        {"nothing",     {"no", "thing"}},
+        {"nowhere",     {"no", "where"}},
+        {"backbeat",    {"back", "beat"}},
+        {"downbeat",    {"down", "beat"}},
+        {"breakdown",   {"break", "down"}},
+        {"blackout",    {"black", "out"}},
+        {"burnout",     {"burn", "out"}},
+        {"countdown",   {"count", "down"}},
+        {"afterglow",   {"af", "ter", "glow"}},
+        {"overdrive",   {"o", "ver", "drive"}},
+        {"underground", {"un", "der", "ground"}},
+        {"undertow",    {"un", "der", "tow"}},
+        {"highway",     {"high", "way"}},
+        {"sidewalk",    {"side", "walk"}},
+        {"lifeline",    {"life", "line"}},
+        {"wildfire",    {"wild", "fire"}},
+        {"daydream",    {"day", "dream"}},
+        {"nightmare",   {"night", "mare"}},
+        {"footsteps",   {"foot", "steps"}},
+        {"neon",        {"ne", "on"}},
+        {"away",        {"a", "way"}},
+        {"pulling",     {"pull", "ing"}},
+        {"holding",     {"hold", "ing"}},
+        {"turning",     {"turn", "ing"}},
+        {"burning",     {"burn", "ing"}},
+        {"falling",     {"fall", "ing"}},
+        {"running",     {"run", "ning"}},
+        {"breathing",   {"breath", "ing"}},
+        {"breaking",    {"break", "ing"}},
+        {"morning",     {"morn", "ing"}},
+        {"static",      {"stat", "ic"}},
+        {"steady",      {"stead", "y"}},
+        {"silver",      {"sil", "ver"}},
+        {"shadow",      {"shad", "ow"}},
+        {"shadows",     {"shad", "ows"}},
+        {"heaven",      {"heav", "en"}},
+        {"people",      {"peo", "ple"}},
+        {"little",      {"lit", "tle"}},
+        {"rhythm",      {"rhy", "thm"}},
+        {"different",   {"dif", "fer", "ent"}},
+        {"evening",     {"eve", "ning"}},
+        {"gonna",       {"gon", "na"}},
+        {"wanna",       {"wan", "na"}},
+        {"gotta",       {"got", "ta"}},
+    };
+    if (auto it = OVERRIDES.find(low); it != OVERRIDES.end()) {
+        auto chunks = apply_case_slices(orig, it->second);
+        if (target_count <= 0 || static_cast<int>(chunks.size()) == target_count) {
+            return attach_edges(std::move(chunks));
+        }
+    }
+
+    // Productive suffix rules: -ing, -tion/-sion/-cion
+    if (low.size() > 4 && low.compare(low.size() - 3, 3, "ing") == 0) {
+        std::string stem_low = low.substr(0, low.size() - 3);
+        if (!find_vowel_nuclei(stem_low).empty()) {
+            // Double consonant before -ing (e.g. run-ning, sit-ting)
+            size_t cut = orig.size() - 3;
+            if (stem_low.size() >= 2 && stem_low[stem_low.size() - 1] == stem_low[stem_low.size() - 2] &&
+                !is_vowel_at(stem_low, stem_low.size() - 1) && stem_low.back() != 'l' && stem_low.back() != 's') {
+                cut = orig.size() - 4;
+            }
+            auto head = split_english_word_syllables(orig.substr(0, cut), 0);
+            head.push_back(orig.substr(cut));
+            if (target_count <= 0 || static_cast<int>(head.size()) == target_count) {
+                return attach_edges(std::move(head));
+            }
+        }
+    }
+
+    auto nuclei = find_vowel_nuclei(low);
+    if (nuclei.size() <= 1) {
+        return attach_edges({orig});
+    }
+
+    // Place cuts between vowel nuclei using English maximal valid onset rules
+    std::vector<size_t> cuts;
+    for (size_t k = 0; k + 1 < nuclei.size(); ++k) {
+        size_t left_end = nuclei[k].second;
+        size_t right_start = nuclei[k + 1].first;
+        size_t gap = (right_start > left_end) ? (right_start - left_end) : 0;
+        if (gap == 0) {
+            cuts.push_back(right_start);
+        } else if (gap == 1) {
+            // V-CV: keep single consonant with following vowel onset (unless -le or -er/-ing handled above)
+            cuts.push_back(left_end);
+        } else if (gap == 2) {
+            std::string cl = low.substr(left_end, 2);
+            if (cl == "ch" || cl == "sh" || cl == "th" || cl == "ph" || cl == "wh") {
+                cuts.push_back(left_end);
+            } else if (cl[1] == 'l' && right_start == low.size() - 1 && low.back() == 'e') {
+                cuts.push_back(left_end);
+            } else {
+                // Keep first consonant as coda on left syllable (e.g. mid-night, con-tact, un-der)
+                cuts.push_back(left_end + 1);
+            }
+        } else {
+            // 3+ intervening consonants: keep ONLY the longest valid English onset on the right
+            // while ensuring at least 1 coda consonant remains on the left!
+            // Example: "Heart-beat" (rtb -> "b"), "con-crete" (ncr -> "cr"), "in-struct" (nstr -> "str")
+            size_t onset_len = 1;
+            if (gap >= 4 && is_valid_onset_3(low.substr(right_start - 3, 3))) {
+                onset_len = 3;
+            } else if (gap >= 3 && is_valid_onset_2(low.substr(right_start - 2, 2))) {
+                onset_len = 2;
+            }
+            cuts.push_back(right_start - onset_len);
+        }
+    }
+
+    std::vector<std::string> chunks;
+    size_t prev = 0;
+    for (size_t c : cuts) {
+        if (c > prev && c < orig.size()) {
+            chunks.push_back(orig.substr(prev, c - prev));
+            prev = c;
+        }
+    }
+    if (prev < orig.size()) chunks.push_back(orig.substr(prev));
+    if (chunks.empty()) chunks.push_back(orig);
+
+    // If caller requested a specific count > 1 and we produced more, merge shortest adjacent pair
+    while (target_count > 1 && static_cast<int>(chunks.size()) > target_count) {
+        size_t best_i = 0;
+        size_t best_len = 999999;
+        for (size_t i = 0; i + 1 < chunks.size(); ++i) {
+            size_t cl = chunks[i].size() + chunks[i + 1].size();
+            if (cl < best_len) { best_len = cl; best_i = i; }
+        }
+        chunks[best_i] += chunks[best_i + 1];
+        chunks.erase(chunks.begin() + static_cast<std::ptrdiff_t>(best_i + 1));
+    }
+    return attach_edges(std::move(chunks));
+}
+
+void normalize_vocal_phrase_syllables(VocalPhrase& phrase) {
+    if (phrase.syllables.empty()) return;
+
+    // Step 1: Detect if all word_idx are 0 while lyric_display has multiple words -> recover word_idx!
+    bool all_zero_widx = (phrase.syllables.size() > 1);
+    for (const auto& s : phrase.syllables) {
+        if (s.word_idx != 0) { all_zero_widx = false; break; }
+    }
+    if (all_zero_widx && !phrase.lyric_display.empty()) {
+        std::vector<std::string> disp_words;
+        std::istringstream iss(phrase.lyric_display);
+        std::string w;
+        while (iss >> w) disp_words.push_back(syl_to_lower(strip_alpha_core(w)));
+        if (disp_words.size() > 1) {
+            size_t wi = 0;
+            std::string acc;
+            for (size_t i = 0; i < phrase.syllables.size(); ++i) {
+                std::string tok = syl_to_lower(strip_alpha_core(strip_edge_hyphens(phrase.syllables[i].text)));
+                phrase.syllables[i].word_idx = static_cast<int>(wi);
+                acc += tok;
+                if (wi < disp_words.size() && (acc == disp_words[wi] || acc.size() >= disp_words[wi].size())) {
+                    ++wi;
+                    acc.clear();
+                }
+            }
+        }
+    }
+
+    // Step 2: Group consecutive syllables belonging to the same word (matching word_idx or continuation hyphen)
+    std::vector<VocalSyllable> healed;
+    healed.reserve(phrase.syllables.size());
+    int next_word_idx = 0;
+    size_t i = 0;
+    while (i < phrase.syllables.size()) {
+        size_t j = i + 1;
+        while (j < phrase.syllables.size()) {
+            const auto& prev = phrase.syllables[j - 1];
+            const auto& cur = phrase.syllables[j];
+            bool same_w = (cur.word_idx == prev.word_idx && (prev.word_idx > 0 || !all_zero_widx));
+            bool prev_hyph = (!prev.text.empty() && prev.text.back() == '-');
+            bool cur_hyph = (!cur.text.empty() && cur.text.front() == '-');
+            if (same_w || prev_hyph || cur_hyph) {
+                ++j;
+            } else {
+                break;
+            }
+        }
+
+        const size_t group_n = j - i;
+        if (group_n == 1) {
+            VocalSyllable sy = phrase.syllables[i];
+            sy.text = strip_edge_hyphens(sy.text);
+            sy.word_idx = next_word_idx;
+            sy.syl_idx = 0;
+            healed.push_back(std::move(sy));
+            ++next_word_idx;
+            i = j;
+            continue;
+        }
+
+        std::string joined;
+        for (size_t k = i; k < j; ++k) {
+            joined += strip_edge_hyphens(phrase.syllables[k].text);
+        }
+
+        // Auto-heal accidentally split 1-syllable words (e.g. "gr"+"ey" -> "grey")!
+        if (is_single_syllable_english_word(joined)) {
+            VocalSyllable merged = phrase.syllables[i];
+            const VocalSyllable& last = phrase.syllables[j - 1];
+            double end_b = last.p_center_beat + std::max(0.08, last.duration_beats);
+            merged.text = joined;
+            merged.word_idx = next_word_idx;
+            merged.syl_idx = 0;
+            merged.duration_beats = std::max(merged.duration_beats, end_b - merged.p_center_beat);
+            merged.breath_after_beats = last.breath_after_beats;
+            double best_dur = merged.duration_beats;
+            for (size_t k = i; k < j; ++k) {
+                if (phrase.syllables[k].vibrato_target) merged.vibrato_target = true;
+                if (phrase.syllables[k].stress == 1) merged.stress = 1;
+                if (phrase.syllables[k].duration_beats > best_dur && phrase.syllables[k].midi_pitch > 12.0f) {
+                    best_dur = phrase.syllables[k].duration_beats;
+                    merged.midi_pitch = phrase.syllables[k].midi_pitch;
+                }
+                if (merged.vowel_mod_hint.empty() && !phrase.syllables[k].vowel_mod_hint.empty()) {
+                    merged.vowel_mod_hint = phrase.syllables[k].vowel_mod_hint;
+                }
+            }
+            healed.push_back(std::move(merged));
+            ++next_word_idx;
+            i = j;
+            continue;
+        }
+
+        // Auto-heal broken multi-syllable splits (e.g. "Hear"+"tbeat" -> "Heart"+"beat", "sha"+"king" -> "shak"+"ing")
+        auto clean_chunks = split_english_word_syllables(joined, static_cast<int>(group_n));
+        if (clean_chunks.size() == group_n) {
+            for (size_t k = 0; k < group_n; ++k) {
+                VocalSyllable sy = phrase.syllables[i + k];
+                sy.text = clean_chunks[k];
+                sy.word_idx = next_word_idx;
+                sy.syl_idx = static_cast<int>(k);
+                healed.push_back(std::move(sy));
+            }
+        } else {
+            for (size_t k = 0; k < group_n; ++k) {
+                VocalSyllable sy = phrase.syllables[i + k];
+                sy.text = strip_edge_hyphens(sy.text);
+                sy.word_idx = next_word_idx;
+                sy.syl_idx = static_cast<int>(k);
+                healed.push_back(std::move(sy));
+            }
+        }
+        ++next_word_idx;
+        i = j;
+    }
+
+    phrase.syllables = std::move(healed);
+
+    // Ensure lyric_display has cleanly assembled intact words when empty
+    if (phrase.lyric_display.empty() && !phrase.syllables.empty()) {
+        auto words = assemble_choir_phrase_words(phrase);
+        std::string disp;
+        for (size_t wi = 0; wi < words.size(); ++wi) {
+            if (wi > 0) disp.push_back(' ');
+            disp += words[wi].display_word;
+        }
+        phrase.lyric_display = std::move(disp);
+    }
+}
+
+void normalize_vocal_guide_syllables(VocalGuide& guide) {
+    for (auto& var : guide.variations) {
+        for (auto& layer : var.layers) {
+            for (auto& ph : layer.phrases) {
+                normalize_vocal_phrase_syllables(ph);
+            }
+        }
+    }
+}
+
+std::vector<ChoirWordSpan> assemble_choir_phrase_words(const VocalPhrase& phrase) {
+    std::vector<ChoirWordSpan> out;
+    if (phrase.syllables.empty()) return out;
+
+    size_t i = 0;
+    while (i < phrase.syllables.size()) {
+        size_t j = i + 1;
+        while (j < phrase.syllables.size()) {
+            const auto& prev = phrase.syllables[j - 1];
+            const auto& cur = phrase.syllables[j];
+            bool same_w = (cur.word_idx == prev.word_idx);
+            bool prev_hyph = (!prev.text.empty() && prev.text.back() == '-');
+            bool cur_hyph = (!cur.text.empty() && cur.text.front() == '-');
+            if (same_w || prev_hyph || cur_hyph) {
+                ++j;
+            } else {
+                break;
+            }
+        }
+        ChoirWordSpan w;
+        for (size_t k = i; k < j; ++k) {
+            std::string seg = strip_edge_hyphens(phrase.syllables[k].text);
+            size_t off = w.display_word.size();
+            w.display_word += seg;
+            w.syl_indices.push_back(static_cast<int>(k));
+            w.char_ranges.push_back({off, seg.size()});
+        }
+        out.push_back(std::move(w));
+        i = j;
+    }
+    return out;
+}
+
+std::string format_pitch_pill_syllable(const VocalPhrase& phrase, size_t syl_idx) {
+    if (syl_idx >= phrase.syllables.size()) return "";
+    const int widx = phrase.syllables[syl_idx].word_idx;
+    std::string clean = strip_edge_hyphens(phrase.syllables[syl_idx].text);
+    if (clean.empty()) return "";
+
+    size_t first = syl_idx;
+    while (first > 0 && phrase.syllables[first - 1].word_idx == widx) --first;
+    size_t last = syl_idx;
+    while (last + 1 < phrase.syllables.size() && phrase.syllables[last + 1].word_idx == widx) ++last;
+
+    if (first == last) return clean; // Single-syllable word: no hyphens!
+    if (syl_idx == first) return clean + "-";
+    if (syl_idx == last) return "-" + clean;
+    return "-" + clean + "-";
 }
 
 } // namespace nova_align

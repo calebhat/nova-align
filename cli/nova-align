@@ -25,6 +25,7 @@ _VALUE_FLAGS = {
     "--session",
     "--key",
     "--bpm",
+    "--seek-beat",
     "--width",
     "--height",
     "--loop",
@@ -645,6 +646,294 @@ def load_json_arg(arg: str) -> dict:
     return json.loads(arg)
 
 
+_SINGLE_SYL_GUARD = frozenset({
+    "grey", "gray", "break", "breaks", "breathe", "breathes", "through", "though",
+    "thought", "thoughts", "straight", "light", "lights", "night", "nights", "bright",
+    "weight", "height", "heart", "hearts", "beat", "beats", "pulse", "voice", "eyes",
+    "fire", "choir", "hour", "our", "your", "their", "they", "there", "where", "here",
+    "were", "stay", "play", "day", "way", "say", "pray", "sway", "blue", "true",
+    "flame", "flames", "frame", "stone", "bone", "tone", "shine", "line", "mine",
+    "fine", "time", "rhyme", "climb", "dream", "scream", "stream", "clean", "green",
+    "screen", "scene", "street", "sweet", "clear", "near", "fear", "tear", "hear",
+    "year", "earth", "breath", "death", "ghost", "coast", "close", "rose", "chose",
+    "those", "whose", "lose", "move", "prove", "love", "sense", "tense", "dense",
+    "verse", "force", "course", "source", "noise", "choice", "edge", "bridge",
+    "change", "strange", "wave", "save", "brave", "grave", "chase", "space", "grace",
+    "trace", "place", "face", "haze", "gaze", "blaze", "fade", "shade", "blade",
+    "wait", "fate", "late", "gate", "hate", "state", "faith", "mouth", "south",
+    "youth", "truth", "smooth", "blood", "flood", "could", "would", "should", "might",
+    "fight", "flight", "sight", "tight", "right", "white", "write", "strike", "smile",
+    "while", "wild", "blind", "mind", "find", "sound", "ground", "round", "crowd",
+    "cloud", "loud", "proud", "shout", "doubt", "count", "bounce", "town", "down",
+    "drown", "crown", "grown", "thrown", "known", "shown", "glow", "slow", "flow",
+    "show", "know", "snow", "grow", "throw", "blow", "dawn", "drawn", "warm", "storm",
+    "dark", "spark", "sharp", "start", "guard", "scar", "star", "world", "burn",
+    "turn", "learn", "nerve", "surge", "burst", "first", "worst", "hurt", "short",
+    "torn", "born", "worn", "sworn", "shore", "score", "floor", "door", "pour", "four",
+})
+
+_VOWEL_DIGRAPHS = frozenset({
+    "ai", "au", "aw", "ay", "ea", "ee", "ei", "eu", "ew", "ey",
+    "ie", "oa", "oe", "oi", "oo", "ou", "ow", "oy", "ue", "ui",
+})
+_ONSET_2 = frozenset({
+    "bl", "br", "ch", "cl", "cr", "dr", "fl", "fr", "gh", "gl", "gr",
+    "ph", "pl", "pr", "sc", "sh", "sk", "sl", "sm", "sn", "sp", "st",
+    "sw", "th", "tr", "tw", "wh", "wr",
+})
+_ONSET_3 = frozenset({"scr", "shr", "spl", "spr", "str", "thr"})
+_SYL_OVERRIDES = {
+    "heartbeat": ["heart", "beat"],
+    "heartbeats": ["heart", "beats"],
+    "heartbreak": ["heart", "break"],
+    "concrete": ["con", "crete"],
+    "shaking": ["shak", "ing"],
+    "midnight": ["mid", "night"],
+    "skyline": ["sky", "line"],
+    "sunlight": ["sun", "light"],
+    "moonlight": ["moon", "light"],
+    "starlight": ["star", "light"],
+    "daylight": ["day", "light"],
+    "headlight": ["head", "light"],
+    "outside": ["out", "side"],
+    "inside": ["in", "side"],
+    "without": ["with", "out"],
+    "tonight": ["to", "night"],
+    "today": ["to", "day"],
+    "forever": ["for", "ev", "er"],
+    "every": ["ev", "ery"],
+    "everything": ["ev", "ery", "thing"],
+    "something": ["some", "thing"],
+    "nothing": ["no", "thing"],
+    "neon": ["ne", "on"],
+    "away": ["a", "way"],
+    "pulling": ["pull", "ing"],
+    "holding": ["hold", "ing"],
+    "turning": ["turn", "ing"],
+    "burning": ["burn", "ing"],
+    "falling": ["fall", "ing"],
+    "running": ["run", "ning"],
+    "breathing": ["breath", "ing"],
+    "breaking": ["break", "ing"],
+    "morning": ["morn", "ing"],
+    "static": ["stat", "ic"],
+    "steady": ["stead", "y"],
+    "silver": ["sil", "ver"],
+    "shadow": ["shad", "ow"],
+    "heaven": ["heav", "en"],
+    "people": ["peo", "ple"],
+    "little": ["lit", "tle"],
+}
+
+
+def _py_is_vowel(w: str, i: int) -> bool:
+    ch = w[i]
+    if ch in "aeiou":
+        return True
+    if ch == "y":
+        if i == 0:
+            return False
+        if i + 1 < len(w) and w[i + 1] in "aeiou":
+            return False
+        return True
+    return False
+
+
+def _py_vowel_nuclei(w: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    i = 0
+    n = len(w)
+    while i < n:
+        if not _py_is_vowel(w, i):
+            i += 1
+            continue
+        s = i
+        i += 1
+        while i < n and _py_is_vowel(w, i):
+            pair = w[i - 1 : i + 1]
+            if w[i - 1] == w[i] or pair in _VOWEL_DIGRAPHS:
+                i += 1
+                if i < n and _py_is_vowel(w, i) and w[s : i + 1] in ("eau", "iou", "uai", "uoi", "eye"):
+                    i += 1
+                break
+            break
+        spans.append((s, i))
+    if len(spans) >= 2 and len(w) >= 3 and w.endswith("e") and spans[-1] == (len(w) - 1, len(w)):
+        if not (w[-2] == "l" and not _py_is_vowel(w, len(w) - 3) and w[-3] != "l"):
+            spans.pop()
+    if len(spans) >= 2 and len(w) >= 4 and w.endswith("es") and spans[-1] == (len(w) - 2, len(w) - 1):
+        if not w.endswith(("ches", "shes", "sses", "xes", "zes", "ges", "ces")):
+            spans.pop()
+    if len(spans) >= 2 and len(w) >= 4 and w.endswith("ed") and spans[-1] == (len(w) - 2, len(w) - 1):
+        if w[-3] not in ("t", "d"):
+            spans.pop()
+    return spans
+
+
+def is_single_syllable_word(word: str) -> bool:
+    core = word.strip(" -.,!?;:\"'()[]").lower()
+    if core.endswith("'s") and len(core) > 2:
+        core = core[:-2]
+    if not core:
+        return True
+    if len(core) <= 3:
+        return core not in ("ago", "icy", "any", "aha", "uhh")
+    if core in _SINGLE_SYL_GUARD:
+        return True
+    return len(_py_vowel_nuclei(core)) <= 1
+
+
+def split_english_syllables_clean(word: str, target_count: int = 0) -> list[str]:
+    clean = word.strip(" -")
+    if not clean:
+        return []
+    if is_single_syllable_word(clean):
+        return [clean]
+    low = clean.lower()
+    if low in _SYL_OVERRIDES:
+        ref = _SYL_OVERRIDES[low]
+        out: list[str] = []
+        pos = 0
+        for idx, ch in enumerate(ref):
+            end = len(clean) if idx + 1 == len(ref) else min(len(clean), pos + len(ch))
+            if end > pos:
+                out.append(clean[pos:end])
+            pos = end
+        if target_count <= 0 or len(out) == target_count:
+            return out or [clean]
+    if len(low) > 4 and low.endswith("ing") and _py_vowel_nuclei(low[:-3]):
+        cut = len(clean) - 3
+        stem = low[:-3]
+        if len(stem) >= 2 and stem[-1] == stem[-2] and not _py_is_vowel(stem, len(stem) - 1) and stem[-1] not in "ls":
+            cut = len(clean) - 4
+        head = split_english_syllables_clean(clean[:cut], 0)
+        head.append(clean[cut:])
+        if target_count <= 0 or len(head) == target_count:
+            return head
+    nuclei = _py_vowel_nuclei(low)
+    if len(nuclei) <= 1:
+        return [clean]
+    cuts: list[int] = []
+    for k in range(len(nuclei) - 1):
+        le = nuclei[k][1]
+        rs = nuclei[k + 1][0]
+        gap = rs - le
+        if gap <= 0:
+            cuts.append(rs)
+        elif gap == 1:
+            cuts.append(le)
+        elif gap == 2:
+            cl = low[le:rs]
+            if cl in ("ch", "sh", "th", "ph", "wh") or (cl[1] == "l" and rs == len(low) - 1 and low.endswith("e")):
+                cuts.append(le)
+            else:
+                cuts.append(le + 1)
+        else:
+            onset_len = 1
+            if gap >= 4 and low[rs - 3 : rs] in _ONSET_3:
+                onset_len = 3
+            elif gap >= 3 and low[rs - 2 : rs] in _ONSET_2:
+                onset_len = 2
+            cuts.append(rs - onset_len)
+    chunks: list[str] = []
+    prev = 0
+    for c in cuts:
+        if prev < c < len(clean):
+            chunks.append(clean[prev:c])
+            prev = c
+    if prev < len(clean):
+        chunks.append(clean[prev:])
+    while target_count > 1 and len(chunks) > target_count:
+        bi = min(range(len(chunks) - 1), key=lambda idx: len(chunks[idx]) + len(chunks[idx + 1]))
+        chunks[bi] = chunks[bi] + chunks[bi + 1]
+        chunks.pop(bi + 1)
+    return chunks or [clean]
+
+
+def normalize_phrase_dict(ph: dict) -> dict:
+    syls = ph.get("syllables")
+    if not isinstance(syls, list) or not syls:
+        return ph
+    healed: list[dict] = []
+    next_wi = 0
+    i = 0
+    while i < len(syls):
+        j = i + 1
+        while j < len(syls):
+            prev = syls[j - 1]
+            cur = syls[j]
+            pt = str(prev.get("text") or "")
+            ct = str(cur.get("text") or "")
+            same_w = cur.get("word_idx") == prev.get("word_idx")
+            if same_w or pt.endswith("-") or ct.startswith("-"):
+                j += 1
+            else:
+                break
+        grp = syls[i:j]
+        if len(grp) == 1:
+            item = dict(grp[0])
+            item["text"] = str(item.get("text") or "").strip(" -")
+            item["word_idx"] = next_wi
+            item["syl_idx"] = 0
+            healed.append(item)
+            next_wi += 1
+            i = j
+            continue
+        joined = "".join(str(g.get("text") or "").strip(" -") for g in grp)
+        if is_single_syllable_word(joined):
+            merged = dict(grp[0])
+            last = grp[-1]
+            end_b = float(last.get("p_center_beat") or 0.0) + max(0.08, float(last.get("duration_beats") or 0.5))
+            start_b = float(merged.get("p_center_beat") or 0.0)
+            merged["text"] = joined
+            merged["word_idx"] = next_wi
+            merged["syl_idx"] = 0
+            merged["duration_beats"] = max(float(merged.get("duration_beats") or 0.5), end_b - start_b)
+            merged["vibrato_target"] = any(bool(g.get("vibrato_target")) for g in grp)
+            merged["breath_after_beats"] = last.get("breath_after_beats", 0.0)
+            healed.append(merged)
+            next_wi += 1
+            i = j
+            continue
+        chunks = split_english_syllables_clean(joined, len(grp))
+        for k, g in enumerate(grp):
+            item = dict(g)
+            item["text"] = chunks[k] if len(chunks) == len(grp) else str(g.get("text") or "").strip(" -")
+            item["word_idx"] = next_wi
+            item["syl_idx"] = k
+            healed.append(item)
+        next_wi += 1
+        i = j
+    ph["syllables"] = healed
+    return ph
+
+
+def normalize_vocal_guide_dict(obj: dict) -> dict:
+    if not isinstance(obj, dict):
+        return obj
+    vg = obj.get("vocal_guide") if isinstance(obj.get("vocal_guide"), dict) else obj
+    for var in vg.get("variations") or []:
+        if not isinstance(var, dict):
+            continue
+        for layer in var.get("layers") or []:
+            if not isinstance(layer, dict):
+                continue
+            for ph in layer.get("phrases") or []:
+                if isinstance(ph, dict):
+                    normalize_phrase_dict(ph)
+    for layer in obj.get("layers") or []:
+        if isinstance(layer, dict):
+            for ph in layer.get("phrases") or []:
+                if isinstance(ph, dict):
+                    normalize_phrase_dict(ph)
+    for ph in obj.get("phrases") or []:
+        if isinstance(ph, dict):
+            normalize_phrase_dict(ph)
+    if "syllables" in obj:
+        normalize_phrase_dict(obj)
+    return obj
+
+
 def handle_guide(rest: list[str]) -> int:
     if not rest or rest[0] == "get":
         res = send_clap_or_app({"cmd": "guide.get"})
@@ -657,7 +946,7 @@ def handle_guide(rest: list[str]) -> int:
         if not sub_args:
             print(json.dumps({"ok": False, "error": "usage: nova-align guide set <file.json | inline-json>"}))
             return 2
-        data = load_json_arg(sub_args[0])
+        data = normalize_vocal_guide_dict(load_json_arg(sub_args[0]))
         payload = {"cmd": "guide.set"}
         if "vocal_guide" in data:
             payload.update(data)
@@ -708,7 +997,7 @@ def handle_guide(rest: list[str]) -> int:
                 payload["lyric_display"] = sub_args[i + 1]
                 i += 2
             elif a == "--json" and i + 1 < len(sub_args):
-                payload["phrase"] = load_json_arg(sub_args[i + 1])
+                payload["phrase"] = normalize_phrase_dict(load_json_arg(sub_args[i + 1]))
                 i += 2
             else:
                 i += 1
@@ -717,12 +1006,12 @@ def handle_guide(rest: list[str]) -> int:
         return 0 if (res and res.get("ok")) else 1
 
     if sub in ("upsert-var", "upsert-variation") and sub_args:
-        res = send_clap_or_app({"cmd": "guide.upsert_variation", "variation": load_json_arg(sub_args[0])})
+        res = send_clap_or_app({"cmd": "guide.upsert_variation", "variation": normalize_vocal_guide_dict(load_json_arg(sub_args[0]))})
         print(json.dumps(res or {"ok": False, "error": "no live NOVAAlign target"}))
         return 0 if (res and res.get("ok")) else 1
 
     if sub == "upsert-layer" and sub_args:
-        payload = {"cmd": "guide.upsert_layer", "layer": load_json_arg(sub_args[0])}
+        payload = {"cmd": "guide.upsert_layer", "layer": normalize_vocal_guide_dict(load_json_arg(sub_args[0]))}
         if len(sub_args) > 2 and sub_args[1] == "--var":
             payload["variation_id"] = sub_args[2]
         res = send_clap_or_app(payload)

@@ -70,6 +70,19 @@ bool generate_ceiling_safe_layer_in_guide(Session& sess, const std::string& targ
 // Auto-compute consonant lead-in pre_beat_offset_ms (0/35/60/95/125 ms) & optional onset_c from lyric text
 float compute_pre_beat_offset_ms_for_text(const std::string& text, std::string* out_onset_c = nullptr);
 
+// English Syllabification, Auto-Healer & Sheet-Music Choir Teleprompter Word Assembler
+struct ChoirWordSpan {
+    std::string display_word;
+    std::vector<int> syl_indices;
+    std::vector<std::pair<size_t, size_t>> char_ranges; // (offset, length) in display_word per syllable
+};
+bool is_single_syllable_english_word(const std::string& word);
+std::vector<std::string> split_english_word_syllables(const std::string& word, int target_count = 0);
+void normalize_vocal_phrase_syllables(VocalPhrase& phrase);
+void normalize_vocal_guide_syllables(VocalGuide& guide);
+std::vector<ChoirWordSpan> assemble_choir_phrase_words(const VocalPhrase& phrase);
+std::string format_pitch_pill_syllable(const VocalPhrase& phrase, size_t syl_idx);
+
 // Auto-migrate vault takes into <project_dir>/recordings/nova-align/takes/ (hardlink or copy fallback)
 #ifndef NOVA_ALIGN_MIGRATE_VAULT_DECLARED
 #define NOVA_ALIGN_MIGRATE_VAULT_DECLARED

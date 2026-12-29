@@ -277,3 +277,46 @@ def test_audit_audio_neural_yin_engine_skips_pesto(
     assert body["median_midi"] == pytest.approx(62.0, abs=0.1)
     assert yin_called is True
     assert pesto_called is False
+
+
+def test_cli_syllable_auto_healer() -> None:
+    cli = _load_cli_module()
+    assert cli.is_single_syllable_word("grey") is True
+    assert cli.is_single_syllable_word("breathe") is True
+    assert cli.is_single_syllable_word("through") is True
+    assert cli.is_single_syllable_word("Heartbeat") is False
+    assert cli.split_english_syllables_clean("Heartbeat") == ["Heart", "beat"]
+    assert cli.split_english_syllables_clean("concrete") == ["con", "crete"]
+    assert cli.split_english_syllables_clean("shaking") == ["shak", "ing"]
+    assert cli.split_english_syllables_clean("grey") == ["grey"]
+
+    guide = {
+        "variations": [
+            {
+                "id": "v1",
+                "layers": [
+                    {
+                        "id": "lead",
+                        "phrases": [
+                            {
+                                "id": "p1",
+                                "bar": 1,
+                                "bars": 2,
+                                "syllables": [
+                                    {"text": "Hear", "word_idx": 0, "syl_idx": 0, "p_center_beat": 0.0, "duration_beats": 0.5, "midi_pitch": 57},
+                                    {"text": "tbeat", "word_idx": 0, "syl_idx": 1, "p_center_beat": 0.6, "duration_beats": 0.5, "midi_pitch": 60},
+                                    {"text": "gr", "word_idx": 1, "syl_idx": 0, "p_center_beat": 1.2, "duration_beats": 0.3, "midi_pitch": 60},
+                                    {"text": "ey", "word_idx": 1, "syl_idx": 1, "p_center_beat": 1.5, "duration_beats": 0.6, "midi_pitch": 62},
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+    cli.normalize_vocal_guide_dict(guide)
+    syls = guide["variations"][0]["layers"][0]["phrases"][0]["syllables"]
+    assert [s["text"] for s in syls] == ["Heart", "beat", "grey"]
+    assert [s["word_idx"] for s in syls] == [0, 0, 1]
+    assert syls[2]["duration_beats"] == pytest.approx(0.9, abs=0.05)

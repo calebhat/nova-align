@@ -725,6 +725,63 @@ bool is_bitwig_agent_reachable() {
     return bitwig_rpc("tracks.list", "{}", resp, 1200) && !resp.empty();
 }
 
+SpacebarAction resolve_spacebar_action(bool text_edit_active, bool bitwig_connected) {
+    if (text_edit_active) return SpacebarAction::Ignore;
+    return bitwig_connected ? SpacebarAction::ToggleBitwig : SpacebarAction::ToggleLocal;
+}
+
+bool query_bitwig_transport_playing(bool& out_playing, int timeout_ms) {
+    std::string resp;
+    if (!bitwig_rpc("transport.get", "{}", resp, timeout_ms) || resp.empty()) {
+        return false;
+    }
+    if (resp.find("\"error\"") != std::string::npos) {
+        return false;
+    }
+    size_t p = resp.find("\"playing\"");
+    if (p == std::string::npos) return false;
+    p = resp.find(':', p + 9);
+    if (p == std::string::npos) return false;
+    ++p;
+    while (p < resp.size() && (resp[p] == ' ' || resp[p] == '\t')) ++p;
+    if (resp.compare(p, 4, "true") == 0) {
+        out_playing = true;
+        return true;
+    }
+    if (resp.compare(p, 5, "false") == 0) {
+        out_playing = false;
+        return true;
+    }
+    return false;
+}
+
+bool set_bitwig_transport_playing(bool playing, int timeout_ms) {
+    std::string resp;
+    const std::string params = playing ? "{\"playing\":true}" : "{\"playing\":false}";
+    if (bitwig_rpc("transport.set", params, resp, timeout_ms) && !resp.empty() &&
+        resp.find("\"error\"") == std::string::npos) {
+        return true;
+    }
+    std::string udp_resp;
+    const std::string udp_params = playing ? "{\"playback\":\"play\"}" : "{\"playback\":\"stop\"}";
+    return bitwig_udp_rpc("transport", udp_params, udp_resp, timeout_ms);
+}
+
+bool toggle_bitwig_transport(int known_playing_hint, bool* out_new_playing, int timeout_ms) {
+    bool cur_playing = false;
+    if (known_playing_hint == 0 || known_playing_hint == 1) {
+        cur_playing = (known_playing_hint == 1);
+    } else if (!query_bitwig_transport_playing(cur_playing, timeout_ms)) {
+        return false;
+    }
+    const bool next_playing = !cur_playing;
+    if (!set_bitwig_transport_playing(next_playing, timeout_ms)) {
+        return false;
+    }
+    if (out_new_playing) *out_new_playing = next_playing;
+    return true;
+}
+
 std::string query_bitwig_project_dir() {
     std::string resp;
     // Try direct project metadata methods first

@@ -173,6 +173,7 @@ struct VocalGuide {
     GuideSynthMode guide_synth_mode = GuideSynthMode::AutoDuck;
     GuideSynthTimbre guide_synth_timbre = GuideSynthTimbre::FormantWarm;
     float guide_gain_db = 0.0f;
+    float zoom_bars = 4.0f;            // Persisted SingGuide phrase zoom window (1.5..12.0 bars)
     float tolerance_cents = 35.0f;
     bool hear_lead_on_harmony = true;
     MicCoaching default_mic_coaching;

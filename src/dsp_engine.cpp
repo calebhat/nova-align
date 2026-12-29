@@ -3757,6 +3757,7 @@ void write_vocal_guide_json_into(std::ostringstream& os, const VocalGuide& vg) {
        << "\",\"guide_synth_mode\":\"" << guide_synth_mode_name(vg.guide_synth_mode)
        << "\",\"guide_synth_timbre\":\"" << guide_synth_timbre_name(vg.guide_synth_timbre)
        << "\",\"guide_gain_db\":" << vg.guide_gain_db
+       << ",\"zoom_bars\":" << vg.zoom_bars
        << ",\"tolerance_cents\":" << vg.tolerance_cents
        << ",\"hear_lead_on_harmony\":" << (vg.hear_lead_on_harmony ? "true" : "false")
        << ",\"default_mic_coaching\":";
@@ -3851,6 +3852,7 @@ void parse_vocal_guide_json_from(const JsonVal* obj, VocalGuide& vg) {
     else if (gst == "formant_warm") vg.guide_synth_timbre = GuideSynthTimbre::FormantWarm;
 
     vg.guide_gain_db = std::clamp(static_cast<float>(obj->num("guide_gain_db", vg.guide_gain_db)), -24.0f, 12.0f);
+    vg.zoom_bars = std::clamp(static_cast<float>(obj->num("zoom_bars", vg.zoom_bars)), 1.5f, 12.0f);
     vg.tolerance_cents = static_cast<float>(obj->num("tolerance_cents", vg.tolerance_cents));
     vg.hear_lead_on_harmony = obj->boolean("hear_lead_on_harmony", vg.hear_lead_on_harmony);
     parse_mic_coaching_json(obj->get("default_mic_coaching"), vg.default_mic_coaching);
@@ -5081,6 +5083,7 @@ std::string serialize_session_v3_json(const Session& session, bool sparse_for_cl
     ofs << "  \"bw_project_dir\": \"" << json_escape(session.bw_project_dir.empty() ? session.project_dir : session.bw_project_dir) << "\",\n";
     ofs << "  \"practice_speed\": " << session.practice_speed << ",\n";
     ofs << "  \"guide_gain_db\": " << session.vocal_guide.guide_gain_db << ",\n";
+    ofs << "  \"zoom_bars\": " << session.vocal_guide.zoom_bars << ",\n";
     ofs << "  \"preferred_output_device\": \"" << json_escape(session.preferred_output_device) << "\",\n";
     ofs << "  \"bpm\": " << session.bpm << ",\n";
     ofs << "  \"time_sig\": [" << session.time_sig_num << ", " << session.time_sig_denom << "],\n";
@@ -5360,6 +5363,9 @@ bool deserialize_session_json_str(Session& session, const std::string& body, boo
     session.preferred_output_device = root.str("preferred_output_device", session.preferred_output_device);
     if (root.get("guide_gain_db")) {
         session.vocal_guide.guide_gain_db = std::clamp(static_cast<float>(root.num("guide_gain_db", session.vocal_guide.guide_gain_db)), -24.0f, 12.0f);
+    }
+    if (root.get("zoom_bars")) {
+        session.vocal_guide.zoom_bars = std::clamp(static_cast<float>(root.num("zoom_bars", session.vocal_guide.zoom_bars)), 1.5f, 12.0f);
     }
     session.bpm = root.num("bpm", session.bpm > 20.0 ? session.bpm : 128.0);
     if (const JsonVal* ts = root.get("time_sig"); ts && ts->type == JsonVal::Array && ts->arr.size() >= 2) {
@@ -6334,6 +6340,231 @@ std::string format_pitch_pill_syllable(const VocalPhrase& phrase, size_t syl_idx
     if (syl_idx == first) return clean + "-";
     if (syl_idx == last) return "-" + clean;
     return "-" + clean + "-";
+}
+
+ChoirPhraseSelection select_choir_teleprompter_phrases(const VocalLayer& layer, double now_beat) {
+    ChoirPhraseSelection sel;
+    if (layer.phrases.empty()) return sel;
+
+    struct PhraseSpan {
+        int idx;
+        double start_beat;
+        double end_beat;
+    };
+    std::vector<PhraseSpan> spans;
+    spans.reserve(layer.phrases.size());
+    for (size_t i = 0; i < layer.phrases.size(); ++i) {
+        const auto& ph = layer.phrases[i];
+        double sb = static_cast<double>((ph.bar - 1) * 4);
+        double eb = sb + static_cast<double>(std::max(1, ph.bars) * 4);
+        if (!ph.syllables.empty()) {
+            double s_min = ph.syllables.front().p_center_beat;
+            double e_max = s_min + std::max(0.08, ph.syllables.front().duration_beats);
+            for (const auto& sy : ph.syllables) {
+                s_min = std::min(s_min, sy.p_center_beat);
+                e_max = std::max(e_max, sy.p_center_beat + std::max(0.08, sy.duration_beats));
+            }
+            sb = s_min;
+            eb = e_max;
+        }
+        spans.push_back({static_cast<int>(i), sb, eb});
+    }
+    std::stable_sort(spans.begin(), spans.end(), [](const PhraseSpan& a, const PhraseSpan& b) {
+        return a.start_beat < b.start_beat;
+    });
+
+    // Immediate Early Phrase Promotion: pick the FIRST phrase whose final syllable has not yet ended.
+    // The exact instant playhead passes phrase[i].end_beat, phrase[i+1] jumps into the main line
+    // and phrase[i+2] moves into NEXT with zero delay!
+    size_t chosen = spans.size() - 1;
+    bool found = false;
+    for (size_t k = 0; k < spans.size(); ++k) {
+        if (now_beat < spans[k].end_beat) {
+            chosen = k;
+            found = true;
+            break;
+        }
+    }
+
+    const auto& cur = spans[chosen];
+    sel.current_idx = cur.idx;
+    sel.current_start_beat = cur.start_beat;
+    sel.current_end_beat = cur.end_beat;
+    if (chosen + 1 < spans.size()) {
+        sel.next_idx = spans[chosen + 1].idx;
+    }
+
+    if (found && now_beat < cur.start_beat) {
+        sel.in_breath_leadin = true;
+        sel.beats_until_start = cur.start_beat - now_beat;
+        if (chosen > 0) {
+            sel.leadin_window_beats = std::max(0.25, cur.start_beat - spans[chosen - 1].end_beat);
+        } else {
+            sel.leadin_window_beats = std::max(1.0, cur.start_beat);
+        }
+    }
+    return sel;
+}
+
+std::vector<SheetLyricLabelPlacement> layout_sheet_music_lyric_labels(
+    const std::vector<SheetLyricLabelInput>& inputs,
+    float canvas_x0,
+    float canvas_x1,
+    float canvas_y0,
+    float canvas_y1,
+    float tier_step_y,
+    float h_pad,
+    float min_gap_x)
+{
+    std::vector<SheetLyricLabelPlacement> placed;
+    if (inputs.empty()) return placed;
+    placed.reserve(inputs.size());
+
+    std::vector<size_t> order(inputs.size());
+    for (size_t i = 0; i < inputs.size(); ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        if (std::fabs(inputs[a].note_x0 - inputs[b].note_x0) > 0.5f) {
+            return inputs[a].note_x0 < inputs[b].note_x0;
+        }
+        return inputs[a].note_bottom_y < inputs[b].note_bottom_y;
+    });
+
+    const float pad_h = std::max(2.0f, h_pad);
+    const float gap_x = std::max(1.0f, min_gap_x);
+    const float top_safe = canvas_y0 + 22.0f; // Keep clear of top bar labels & ceiling legend
+    const float bot_safe = canvas_y1 - 2.0f;
+
+    auto overlaps_placed = [&](float x0, float y0, float x1, float y1) -> bool {
+        for (const auto& p : placed) {
+            if (x0 < p.pill_x + p.pill_w + gap_x && x1 + gap_x > p.pill_x &&
+                y0 < p.pill_y + p.pill_h + 0.5f  && y1 + 0.5f > p.pill_y) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto overlaps_other_note = [&](size_t self_idx, float x0, float y0, float x1, float y1) -> bool {
+        for (size_t j = 0; j < inputs.size(); ++j) {
+            if (j == self_idx) continue;
+            const auto& o = inputs[j];
+            if (x0 < o.note_x1 + 1.0f && x1 > o.note_x0 - 1.0f &&
+                y0 < o.note_bottom_y + 1.0f && y1 > o.note_top_y - 1.0f) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    for (size_t idx : order) {
+        const auto& in = inputs[idx];
+        if (in.text.empty()) continue;
+
+        const float note_w = std::max(1.0f, in.note_x1 - in.note_x0);
+        const float note_cx = 0.5f * (in.note_x0 + in.note_x1);
+        const float pill_w = std::max(14.0f, in.text_w + pad_h * 2.0f);
+        const float pill_h = std::max(15.0f, in.text_h + 2.0f);
+        const float eff_step = std::max(tier_step_y, pill_h + 1.0f);
+
+        float pill_x = (note_w >= pill_w) ? (in.note_x0 + 2.0f) : (note_cx - pill_w * 0.5f);
+        if (note_cx >= canvas_x0 && note_cx <= canvas_x1 && (canvas_x1 - canvas_x0) > pill_w + 4.0f) {
+            pill_x = std::clamp(pill_x, canvas_x0 + 2.0f, canvas_x1 - pill_w - 2.0f);
+        }
+
+        const float base_y = in.note_bottom_y + 3.0f;
+        float best_y = base_y;
+        int best_tier = 0;
+        bool best_above = false;
+        bool picked = false;
+
+        // Pass 1: Preferred below-note tiers (0..3) avoiding BOTH placed labels AND other note capsules
+        for (int t = 0; t <= 3; ++t) {
+            float cy = base_y + static_cast<float>(t) * eff_step;
+            if (cy + pill_h > bot_safe) break;
+            if (cy < top_safe) continue;
+            if (!overlaps_placed(pill_x, cy, pill_x + pill_w, cy + pill_h) &&
+                !overlaps_other_note(idx, pill_x, cy, pill_x + pill_w, cy + pill_h)) {
+                best_y = cy;
+                best_tier = t;
+                best_above = false;
+                picked = true;
+                break;
+            }
+        }
+
+        // Pass 2: Below-note tiers (0..12) guaranteeing ZERO label-label overlap
+        if (!picked) {
+            for (int t = 0; t <= 12; ++t) {
+                float cy = base_y + static_cast<float>(t) * eff_step;
+                if (cy + pill_h > bot_safe) break;
+                if (cy < top_safe) continue;
+                if (!overlaps_placed(pill_x, cy, pill_x + pill_w, cy + pill_h)) {
+                    best_y = cy;
+                    best_tier = t;
+                    best_above = false;
+                    picked = true;
+                    break;
+                }
+            }
+        }
+
+        // Pass 3: Fallback above-note tiers when note sits near canvas bottom edge
+        if (!picked) {
+            for (int k = 0; k <= 8; ++k) {
+                float cy = in.note_top_y - 3.0f - pill_h - static_cast<float>(k) * eff_step;
+                if (cy < top_safe) break;
+                if (cy + pill_h > bot_safe) continue;
+                if (!overlaps_placed(pill_x, cy, pill_x + pill_w, cy + pill_h)) {
+                    best_y = cy;
+                    best_tier = k + 1;
+                    best_above = true;
+                    picked = true;
+                    break;
+                }
+            }
+        }
+
+        // Pass 4: Last-resort non-overlapping scan across entire canvas height
+        if (!picked) {
+            for (float cy = top_safe; cy + pill_h <= bot_safe; cy += eff_step) {
+                if (!overlaps_placed(pill_x, cy, pill_x + pill_w, cy + pill_h)) {
+                    best_y = cy;
+                    best_tier = std::max(1, static_cast<int>(std::round(std::fabs(cy - base_y) / eff_step)));
+                    best_above = (cy + pill_h <= in.note_top_y);
+                    picked = true;
+                    break;
+                }
+            }
+        }
+
+        if (!picked) {
+            best_y = std::clamp(base_y, top_safe, std::max(top_safe, bot_safe - pill_h));
+        }
+
+        SheetLyricLabelPlacement p;
+        p.phrase_idx = in.phrase_idx;
+        p.syl_idx = in.syl_idx;
+        p.text = in.text; // Guaranteed 100% untruncated!
+        p.pill_x = pill_x;
+        p.pill_y = best_y;
+        p.pill_w = pill_w;
+        p.pill_h = pill_h;
+        p.text_x = pill_x + pad_h;
+        p.text_y = best_y + std::max(0.0f, (pill_h - in.text_h) * 0.5f - 0.5f);
+        p.anchor_x = std::clamp(note_cx, p.pill_x + 4.0f, p.pill_x + p.pill_w - 4.0f);
+        p.anchor_y = in.note_bottom_y;
+        p.note_top_y = in.note_top_y;
+        p.tier = best_tier;
+        p.placed_above = best_above;
+        p.needs_leader = (best_tier > 0) ||
+                         (!best_above && (best_y - in.note_bottom_y) > 5.0f) ||
+                         (best_above && (in.note_top_y - (best_y + pill_h)) > 5.0f);
+        p.stressed = in.stressed;
+        p.active = in.active;
+        placed.push_back(std::move(p));
+    }
+
+    return placed;
 }
 
 } // namespace nova_align

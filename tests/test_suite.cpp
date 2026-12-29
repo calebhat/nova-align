@@ -3262,6 +3262,184 @@ int main() {
             check_assert(std::fabs(win_beats - 16.0) < 1e-6 && lookahead_beats >= 12.79,
                          "SingGuide 4-bar default phrase zoom displays 16 beats with >= 3.2 full bars lookahead");
         }
+
+        // -------------------------------------------------------------------
+        // GROUP 17: Early Phrase Promotion, 8-Bar Un-Truncated Sheet-Music Lyrics & Zoom Persistence
+        // -------------------------------------------------------------------
+        std::cout << "\n[Group 17] Immediate Early Phrase Promotion, 8-Bar Below-Note Lyrics & Zoom Persistence\n";
+
+        // 17.1 Immediate Early Phrase Promotion during Inter-Phrase Breath/Rest Gaps
+        {
+            VocalLayer layer;
+            layer.id = "lead";
+            layer.role = "lead";
+
+            auto make_phrase = [](const char* id, int bar, int bars, double s0, double dur_each, int count) {
+                VocalPhrase ph;
+                ph.id = id;
+                ph.bar = bar;
+                ph.bars = bars;
+                for (int k = 0; k < count; ++k) {
+                    VocalSyllable sy;
+                    sy.text = "la";
+                    sy.word_idx = k;
+                    sy.p_center_beat = s0 + k * dur_each;
+                    sy.duration_beats = dur_each * 0.85;
+                    sy.midi_pitch = 60.0f;
+                    ph.syllables.push_back(sy);
+                }
+                return ph;
+            };
+            // Phrase 0: beats 0.0 .. 6.275 (breath rest 6.275 .. 8.0)
+            layer.phrases.push_back(make_phrase("p0", 1, 2, 0.0, 0.9, 7));
+            // Phrase 1: beats 8.0 .. 14.275 (breath rest 14.275 .. 16.0)
+            layer.phrases.push_back(make_phrase("p1", 3, 2, 8.0, 0.9, 7));
+            // Phrase 2: beats 16.0 .. 22.275
+            layer.phrases.push_back(make_phrase("p2", 5, 2, 16.0, 0.9, 7));
+
+            const double p0_end = layer.phrases[0].syllables.back().p_center_beat +
+                                  layer.phrases[0].syllables.back().duration_beats;
+            const double p1_start = layer.phrases[1].syllables.front().p_center_beat;
+            const double p1_end = layer.phrases[1].syllables.back().p_center_beat +
+                                  layer.phrases[1].syllables.back().duration_beats;
+
+            auto s_mid0 = select_choir_teleprompter_phrases(layer, 2.5);
+            auto s_just_before_end0 = select_choir_teleprompter_phrases(layer, p0_end - 0.01);
+            auto s_just_after_end0  = select_choir_teleprompter_phrases(layer, p0_end + 0.01);
+            auto s_mid_breath       = select_choir_teleprompter_phrases(layer, 0.5 * (p0_end + p1_start));
+            auto s_at_p1_start      = select_choir_teleprompter_phrases(layer, p1_start);
+            auto s_just_after_end1  = select_choir_teleprompter_phrases(layer, p1_end + 0.01);
+
+            bool ok = (s_mid0.current_idx == 0 && s_mid0.next_idx == 1 && !s_mid0.in_breath_leadin) &&
+                      (s_just_before_end0.current_idx == 0 && s_just_before_end0.next_idx == 1 && !s_just_before_end0.in_breath_leadin) &&
+                      (s_just_after_end0.current_idx == 1 && s_just_after_end0.next_idx == 2 &&
+                       s_just_after_end0.in_breath_leadin &&
+                       std::fabs(s_just_after_end0.beats_until_start - (p1_start - (p0_end + 0.01))) < 1e-4) &&
+                      (s_mid_breath.current_idx == 1 && s_mid_breath.next_idx == 2 && s_mid_breath.in_breath_leadin) &&
+                      (s_at_p1_start.current_idx == 1 && s_at_p1_start.next_idx == 2 && !s_at_p1_start.in_breath_leadin) &&
+                      (s_just_after_end1.current_idx == 2 && s_just_after_end1.next_idx == -1 && s_just_after_end1.in_breath_leadin);
+
+            std::ostringstream det;
+            det << "p0_end=" << std::fixed << std::setprecision(2) << p0_end
+                << " at+0.01: cur=" << s_just_after_end0.current_idx
+                << " next=" << s_just_after_end0.next_idx
+                << " leadin=" << s_just_after_end0.in_breath_leadin
+                << " in=" << s_just_after_end0.beats_until_start << "b";
+            check_assert(ok, "Immediate early phrase promotion flips Phrase i+1 into main line at phrase[i].end_beat + 0.01", det.str());
+        }
+
+        // 17.2 Sheet-Music Below-Note Lyric Layout @ Full 8-Bar Zoom-Out (ZERO overlaps & ZERO truncations)
+        {
+            const float grid_x0 = 56.0f;
+            const float grid_x1 = 1440.0f;
+            const float grid_y0 = 290.0f;
+            const float grid_y1 = 828.0f;
+            const float grid_w = grid_x1 - grid_x0;
+            const double win_beats = 32.0; // Full 8-Bar Zoom-Out!
+            auto b2x = [&](double b) { return grid_x0 + static_cast<float>(b / win_beats) * grid_w; };
+
+            static const char* SYLS[22] = {
+                "Heart-", "-beat", "hits", "the", "con-", "-crete", "shak-", "-ing", "off", "the", "grey",
+                "Ev-", "-ery", "qui-", "-et", "frac-", "-ture", "turn-", "-ing", "in-", "-to", "day"
+            };
+            static const float PITCHES[22] = {
+                60, 62, 64, 62, 60, 62, 64, 65, 64, 62, 60,
+                60, 62, 64, 64, 65, 64, 62, 60, 62, 64, 65
+            };
+            std::vector<SheetLyricLabelInput> ins;
+            double beat = 1.0;
+            for (int i = 0; i < 22; ++i) {
+                // Dense 8th/16th-note run (0.35-0.45 beats wide -> only 15-19px wide at 8-Bar zoom!)
+                double dur = (i % 3 == 0) ? 0.35 : 0.45;
+                SheetLyricLabelInput li;
+                li.phrase_idx = (i < 11) ? 0 : 1;
+                li.syl_idx = (i < 11) ? i : (i - 11);
+                li.text = SYLS[i];
+                li.note_x0 = b2x(beat);
+                li.note_x1 = b2x(beat + dur);
+                float cy = grid_y0 + 180.0f + (65.0f - PITCHES[i]) * 20.0f;
+                li.note_top_y = cy - 10.0f;
+                li.note_bottom_y = cy + 10.0f;
+                li.text_w = static_cast<float>(li.text.size()) * 7.2f; // Realistic 12pt proportional width
+                li.text_h = 15.0f;
+                li.stressed = (i == 0 || i == 4 || i == 11);
+                ins.push_back(li);
+                beat += dur + 0.05;
+                if (i == 10) beat += 1.4; // Inter-phrase breath gap
+            }
+
+            auto placed = layout_sheet_music_lyric_labels(ins, grid_x0, grid_x1, grid_y0, grid_y1, 16.0f, 4.5f, 3.0f);
+            bool count_ok = (placed.size() == ins.size());
+            int trunc_cnt = 0;
+            int overlap_cnt = 0;
+            int stagger_cnt = 0;
+            int leader_bad = 0;
+            int bounds_bad = 0;
+
+            for (size_t i = 0; i < placed.size(); ++i) {
+                const auto& p = placed[i];
+                if (p.text != ins[i].text || p.text.find("..") != std::string::npos || p.pill_w < ins[i].text_w + 8.9f) {
+                    ++trunc_cnt;
+                }
+                if (p.tier > 0) {
+                    ++stagger_cnt;
+                    if (!p.needs_leader) ++leader_bad;
+                }
+                if (p.pill_y < grid_y0 || p.pill_y + p.pill_h > grid_y1) {
+                    ++bounds_bad;
+                }
+                for (size_t j = i + 1; j < placed.size(); ++j) {
+                    const auto& q = placed[j];
+                    bool ov = (p.pill_x < q.pill_x + q.pill_w) && (p.pill_x + p.pill_w > q.pill_x) &&
+                              (p.pill_y < q.pill_y + q.pill_h) && (p.pill_y + p.pill_h > q.pill_y);
+                    if (ov) ++overlap_cnt;
+                }
+            }
+
+            std::ostringstream det;
+            det << "labels=" << placed.size() << " truncs=" << trunc_cnt
+                << " overlaps=" << overlap_cnt << " staggered=" << stagger_cnt
+                << " bounds_bad=" << bounds_bad;
+            check_assert(count_ok && trunc_cnt == 0 && overlap_cnt == 0 &&
+                         stagger_cnt >= 4 && leader_bad == 0 && bounds_bad == 0,
+                         "Below-note sheet-music lyric layout @ 8-Bar zoom produces ZERO truncations & ZERO overlaps", det.str());
+        }
+
+        // 17.3 SingGuide zoom_bars Persistence (audio.json + Session JSON v3 round-trip)
+        {
+            std::string tmp_cfg = "/tmp/nova-align-qa/test_audio_zoom_" + std::to_string(getpid()) + ".json";
+            AudioPreviewEngine ae_save;
+            ae_save.set_guide_gain_db(3.5f, false);
+            ae_save.set_sing_zoom_bars(8.0f, false);
+            bool saved = ae_save.save_audio_calibration_to(tmp_cfg);
+
+            AudioPreviewEngine ae_load;
+            bool loaded = ae_load.load_audio_calibration_from(tmp_cfg);
+            bool audio_json_ok = saved && loaded &&
+                                 ae_load.has_sing_zoom_override() &&
+                                 std::fabs(ae_load.sing_zoom_bars() - 8.0f) < 1e-3f &&
+                                 std::fabs(ae_load.guide_gain_db() - 3.5f) < 1e-3f;
+            std::error_code ec;
+            std::filesystem::remove(tmp_cfg, ec);
+
+            Session s_out;
+            s_out.vocal_guide.zoom_bars = 8.0f;
+            s_out.vocal_guide.guide_gain_db = 2.0f;
+            VocalVariation v_zoom;
+            v_zoom.id = "var_zoom";
+            v_zoom.name = "Zoom Check";
+            s_out.vocal_guide.variations.push_back(v_zoom);
+            std::string json_s = serialize_session_v3_json(s_out, false);
+            Session s_in;
+            s_in.vocal_guide.zoom_bars = 4.0f;
+            bool sess_ok = deserialize_session_json_str(s_in, json_s, true) &&
+                           std::fabs(s_in.vocal_guide.zoom_bars - 8.0f) < 1e-3f;
+
+            std::ostringstream det;
+            det << "audio.json=" << ae_load.sing_zoom_bars() << " session.json=" << s_in.vocal_guide.zoom_bars;
+            check_assert(audio_json_ok && sess_ok,
+                         "SingGuide zoom_bars (8 Bars) persists cleanly in both audio.json and Session JSON v3", det.str());
+        }
     }
 
     std::cout << "\n=================================================================\n";

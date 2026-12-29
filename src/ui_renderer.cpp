@@ -275,6 +275,11 @@ void WorkbenchUI::attach(Session* session, std::mutex* sess_mutex, AudioPreviewE
     session_ = session;
     sess_mutex_ = sess_mutex;
     audio_ = audio;
+    if (audio_ && audio_->has_sing_zoom_override()) {
+        sg_zoom_bars_ = std::clamp(audio_->sing_zoom_bars(), 1.5f, 12.0f);
+    } else if (session_) {
+        sg_zoom_bars_ = std::clamp(session_->vocal_guide.zoom_bars, 1.5f, 12.0f);
+    }
     int64_t total = total_timeline_samples();
     if (total > 0) {
         view_start_samp_ = 0.0;
@@ -388,6 +393,9 @@ bool WorkbenchUI::reload_session() {
     }
     if (ok) {
         sync_shm_session_path(path);
+        if (session_) {
+            sg_zoom_bars_ = std::clamp(session_->vocal_guide.zoom_bars, 1.5f, 12.0f);
+        }
         view_start_samp_ = 0.0;
         view_end_samp_ = static_cast<double>(std::max<int64_t>(SAMPLE_RATE * 4, total_timeline_samples()));
         selected_blob_idx_ = -1;
@@ -1532,6 +1540,12 @@ bool WorkbenchUI::process_event(const SDL_Event& ev) {
                 if (sg_highway_rect_.contains(mouse_x_, mouse_y_)) {
                     float factor = (ev.wheel.y > 0.0f) ? 0.85f : 1.18f;
                     sg_zoom_bars_ = std::clamp(sg_zoom_bars_ * factor, 1.5f, 12.0f);
+                    if (session_ && sess_mutex_) {
+                        std::lock_guard<std::mutex> lk(*sess_mutex_);
+                        session_->vocal_guide.zoom_bars = sg_zoom_bars_;
+                    }
+                    if (audio_) audio_->set_sing_zoom_bars(sg_zoom_bars_, true);
+                    sg_chart_dirty_ = true;
                     break;
                 }
             }
@@ -3947,7 +3961,10 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                     [this](int idx) {
                         int zi = std::clamp(idx, 0, 3);
                         sg_zoom_bars_ = ZOOM_BARS[zi];
-                        set_status("SingGuide phrase zoom -> " + ZOOM_OPTS[zi].label + " (" + ZOOM_OPTS[zi].sublabel + ")");
+                        if (session_) session_->vocal_guide.zoom_bars = sg_zoom_bars_;
+                        if (audio_) audio_->set_sing_zoom_bars(sg_zoom_bars_, true);
+                        sg_chart_dirty_ = true;
+                        set_status("SingGuide phrase zoom -> " + ZOOM_OPTS[zi].label + " (" + ZOOM_OPTS[zi].sublabel + ", saved)");
                     }, COL_CYAN, 178.0f);
         r3x += 132.0f;
     }
@@ -3997,31 +4014,18 @@ void WorkbenchUI::render_sing_guide(RectF area) {
     }
 
     // Top-Right AKG P120 Mic Coach Pill + Click-to-Reset Traffic-Light Headroom Bar
+    // Immediate Early Phrase Promotion: promotes Phrase i+1 into main line the instant Phrase i ends!
     VocalLayer* active_layer = vg.active_layer();
+    ChoirPhraseSelection phrase_sel;
     const VocalPhrase* cur_phrase = nullptr;
     const VocalPhrase* next_phrase = nullptr;
-    if (active_layer) {
-        for (size_t pi = 0; pi < active_layer->phrases.size(); ++pi) {
-            const auto& ph = active_layer->phrases[pi];
-            double b0 = static_cast<double>((ph.bar - 1) * 4);
-            double b1 = b0 + static_cast<double>(std::max(1, ph.bars) * 4);
-            if (!ph.syllables.empty()) {
-                b0 = std::min(b0, ph.syllables.front().p_center_beat - 0.5);
-                b1 = std::max(b1, ph.syllables.back().p_center_beat + ph.syllables.back().duration_beats + 0.5);
-            }
-            if (now_beat >= b0 && now_beat <= b1) {
-                cur_phrase = &ph;
-                if (pi + 1 < active_layer->phrases.size()) next_phrase = &active_layer->phrases[pi + 1];
-                break;
-            }
-            if (!cur_phrase && b0 > now_beat) {
-                next_phrase = &ph;
-                break;
-            }
+    if (active_layer && !active_layer->phrases.empty()) {
+        phrase_sel = select_choir_teleprompter_phrases(*active_layer, now_beat);
+        if (phrase_sel.current_idx >= 0 && phrase_sel.current_idx < static_cast<int>(active_layer->phrases.size())) {
+            cur_phrase = &active_layer->phrases[static_cast<size_t>(phrase_sel.current_idx)];
         }
-        if (!cur_phrase && !active_layer->phrases.empty()) {
-            cur_phrase = &active_layer->phrases[0];
-            if (active_layer->phrases.size() > 1) next_phrase = &active_layer->phrases[1];
+        if (phrase_sel.next_idx >= 0 && phrase_sel.next_idx < static_cast<int>(active_layer->phrases.size())) {
+            next_phrase = &active_layer->phrases[static_cast<size_t>(phrase_sel.next_idx)];
         }
     }
 
@@ -4120,6 +4124,22 @@ void WorkbenchUI::render_sing_guide(RectF area) {
             stroke_rounded_rect(card.x + 14.0f, card.y + 8.0f, sec_w, 20.0f, 5.0f, {COL_CYAN.r, COL_CYAN.g, COL_CYAN.b, 0.55f}, 1.0f);
             draw_text(sec_b, card.x + 23.0f, card.y + 10.5f, COL_CYAN, true, true);
 
+            // Immediate Breath/Ready Lead-In badge right next to Section badge during inter-phrase rests
+            if (phrase_sel.in_breath_leadin) {
+                char br_b[64];
+                std::snprintf(br_b, sizeof(br_b), "BREATHE · IN %.1f BEATS", std::max(0.1, phrase_sel.beats_until_start));
+                float br_x = card.x + 14.0f + sec_w + 8.0f;
+                float br_w = std::max(146.0f, measure_text_w(br_b, true, true) + 22.0f);
+                bool imminent = (phrase_sel.beats_until_start <= 1.0);
+                Color4 bc = imminent ? COL_EMERALD : COL_AMBER;
+                fill_rounded_rect(br_x, card.y + 8.0f, br_w, 20.0f, 5.0f,
+                                  {bc.r * 0.16f, bc.g * 0.16f, bc.b * 0.16f, 0.96f});
+                stroke_rounded_rect(br_x, card.y + 8.0f, br_w, 20.0f, 5.0f,
+                                    {bc.r, bc.g, bc.b, 0.78f}, 1.2f);
+                fill_circle(br_x + 9.0f, card.y + 18.0f, 3.0f, bc, 10);
+                draw_text(br_b, br_x + 16.0f, card.y + 10.5f, bc, true, true);
+            }
+
             // Unclipped Vocal Cue / Vowel Mod Hint pill (top-right, moved OFF colliding pitch pills!)
             std::string active_cue;
             for (const auto& sy : cur_phrase->syllables) {
@@ -4209,12 +4229,18 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                         double s1 = sy.p_center_beat + std::max(0.10, sy.duration_beats);
                         bool active = (now_beat >= s0 && now_beat <= s1);
                         bool sung = (now_beat > s1);
+                        bool ready_first = (phrase_sel.in_breath_leadin && wi == 0 && si == 0);
 
                         if (active) {
                             fill_rounded_rect(sx0 - 3.0f, phrase_y - 1.0f, std::max(10.0f, sx1 - sx0 + 6.0f), phrase_h,
                                               7.0f, {0.10f, 0.88f, 0.76f, 0.18f});
                             stroke_rounded_rect(sx0 - 3.0f, phrase_y - 1.0f, std::max(10.0f, sx1 - sx0 + 6.0f), phrase_h,
                                                 7.0f, {0.16f, 0.96f, 0.84f, 0.42f}, 1.0f);
+                        } else if (ready_first) {
+                            fill_rounded_rect(sx0 - 3.0f, phrase_y - 1.0f, std::max(10.0f, sx1 - sx0 + 6.0f), phrase_h,
+                                              7.0f, {0.14f, 0.89f, 0.64f, 0.10f});
+                            stroke_rounded_rect(sx0 - 3.0f, phrase_y - 1.0f, std::max(10.0f, sx1 - sx0 + 6.0f), phrase_h,
+                                                7.0f, {0.14f, 0.89f, 0.64f, 0.36f}, 1.0f);
                         }
                         Color4 tc = active ? Color4{0.18f, 0.99f, 0.86f, 1.0f}
                                            : (sung ? Color4{0.46f, 0.56f, 0.68f, 0.86f}
@@ -4240,11 +4266,14 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                 float pulse_scale = 1.0f;
 
                 if (now_beat < anchors.front().beat) {
-                    // Lead-in arc arriving dead-on syllable 0 onset
+                    // Smooth breath lead-in arc arriving dead-on syllable 1 the exact millisecond phrase starts!
+                    double arc_win = std::clamp(phrase_sel.leadin_window_beats > 0.05 ? phrase_sel.leadin_window_beats : 2.0,
+                                                0.5, 4.0);
                     double lead = anchors.front().beat - now_beat;
-                    float u = static_cast<float>(std::clamp(1.0 - lead / 1.5, 0.0, 1.0));
-                    bx = anchors.front().cx - (1.0f - u) * 34.0f;
-                    by = ball_base_y - 4.0f * u * (1.0f - u) * 14.0f;
+                    float u = static_cast<float>(std::clamp(1.0 - lead / arc_win, 0.0, 1.0));
+                    bx = anchors.front().cx - (1.0f - u) * 46.0f;
+                    by = ball_base_y - 4.0f * u * (1.0f - u) * 16.0f;
+                    pulse_scale = 0.85f + 0.30f * u;
                 } else {
                     int idx_a = 0;
                     for (int ai = 0; ai < static_cast<int>(anchors.size()); ++ai) {
@@ -4356,7 +4385,7 @@ void WorkbenchUI::render_sing_guide(RectF area) {
             }
         }
         if (mx >= mn) {
-            target_lo = std::clamp(mn - 3.5f, 36.0f, 60.0f);
+            target_lo = std::clamp(mn - 4.0f, 36.0f, 60.0f);
             target_hi = std::clamp(std::max(mx + 3.5f, static_cast<float>(session_->vocal_profile.hard_ceiling_midi) + 1.5f),
                                    target_lo + 14.0f, 84.0f);
         }
@@ -4515,6 +4544,11 @@ void WorkbenchUI::render_sing_guide(RectF area) {
         const float floor_m = static_cast<float>(session_->vocal_profile.floor_midi);
         const float hard_cap = static_cast<float>(session_->vocal_profile.hard_ceiling_midi);
 
+        std::vector<SheetLyricLabelInput> below_label_inputs;
+        std::vector<Color4> below_label_accents;
+        below_label_inputs.reserve(48);
+        below_label_accents.reserve(48);
+
         for (int pi = 0; pi < static_cast<int>(active_layer->phrases.size()); ++pi) {
             auto& ph = active_layer->phrases[static_cast<size_t>(pi)];
             for (int si = 0; si < static_cast<int>(ph.syllables.size()); ++si) {
@@ -4531,10 +4565,10 @@ void WorkbenchUI::render_sing_guide(RectF area) {
 
                 float x0 = beat_to_x(s0);
                 float x1 = beat_to_x(s1);
-                float cap_w = std::max(14.0f, x1 - x0);
+                float cap_w = std::max(10.0f, x1 - x0);
                 float midi_draw = (sy.midi_pitch > 12.0f) ? sy.midi_pitch : 57.0f;
                 float cy = sg_midi_to_y(midi_draw);
-                float cap_h = is_cloud ? 28.0f : (is_whisper ? 16.0f : 22.0f);
+                float cap_h = is_cloud ? 26.0f : (is_whisper ? 15.0f : 20.0f);
                 RectF cap_rect{x0, cy - cap_h * 0.5f, cap_w, cap_h};
 
                 bool is_dragging_this = (sg_drag_phrase_idx_ == pi && sg_drag_syl_idx_ == si);
@@ -4588,7 +4622,7 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                               : (sy.midi_pitch >= 64.5f) ? COL_AMBER
                               : is_cloud ? COL_VIOLET
                               : is_whisper ? COL_SLATE : COL_CYAN;
-                float alpha = (is_now || is_dragging_this) ? 0.90f : (is_cloud ? 0.36f : 0.62f);
+                float alpha = (is_now || is_dragging_this) ? 0.90f : (is_cloud ? 0.36f : 0.66f);
 
                 if (is_sweep) {
                     glLineWidth(4.0f);
@@ -4606,25 +4640,26 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                         fill_rounded_rect(cap_rect.x - 4.0f, cap_rect.y - 4.0f, cap_rect.w + 8.0f, cap_rect.h + 8.0f,
                                           9.0f, {hc.r, hc.g, hc.b, 0.28f});
                     }
-                    fill_rounded_rect(cap_rect.x, cap_rect.y, cap_rect.w, cap_rect.h, is_cloud ? 11.0f : 7.0f,
-                                      {base_c.r * 0.40f, base_c.g * 0.40f, base_c.b * 0.40f, alpha});
+                    fill_rounded_rect(cap_rect.x, cap_rect.y, cap_rect.w, cap_rect.h, is_cloud ? 10.0f : 6.5f,
+                                      {base_c.r * 0.42f, base_c.g * 0.42f, base_c.b * 0.42f, alpha});
                     stroke_rect(cap_rect.x, cap_rect.y, cap_rect.w, cap_rect.h,
                                 (is_now || is_dragging_this) ? COL_TEXT : base_c,
-                                (is_now || is_dragging_this) ? 2.2f : 1.3f);
+                                (is_now || is_dragging_this) ? 2.2f : 1.35f);
 
-                    if (sy.vibrato_target && cap_w > 24.0f) {
+                    if (sy.vibrato_target && cap_w > 18.0f) {
                         glLineWidth(1.5f);
-                        glColor4f(COL_TEXT.r, COL_TEXT.g, COL_TEXT.b, 0.45f);
+                        glColor4f(COL_TEXT.r, COL_TEXT.g, COL_TEXT.b, 0.55f);
                         glBegin(GL_LINE_STRIP);
-                        int steps = std::min(40, static_cast<int>(cap_w / 4.0f));
+                        int steps = std::min(40, static_cast<int>(cap_w / 3.5f));
                         for (int k = 0; k <= steps; ++k) {
                             float u = static_cast<float>(k) / static_cast<float>(std::max(1, steps));
-                            glVertex2f(x0 + 4.0f + u * (cap_w - 8.0f), cy + std::sin(u * 18.0f) * 3.5f);
+                            glVertex2f(x0 + 3.0f + u * (cap_w - 6.0f), cy + std::sin(u * 18.0f) * 3.5f);
                         }
                         glEnd();
                     }
                 }
 
+                // Queue FULL UNTRUNCATED sheet-music lyric label BELOW the note bar (NO cramped text inside!)
                 if (is_editing_this) {
                     sg_edit_rect_ = {cap_rect.x, cap_rect.y - 2.0f, std::max(cap_rect.w, 114.0f), cap_rect.h + 4.0f};
                     fill_rounded_rect(sg_edit_rect_.x, sg_edit_rect_.y, sg_edit_rect_.w, sg_edit_rect_.h, 5.0f, {0.05f, 0.09f, 0.14f, 0.98f});
@@ -4633,12 +4668,24 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                     std::string disp = sg_edit_buf_ + (blink ? "|" : "");
                     draw_text(truncate_to_width(disp, sg_edit_rect_.w - 10.0f, true, true),
                               sg_edit_rect_.x + 6.0f, sg_edit_rect_.y + 6.0f, COL_TEXT, true, true);
-                } else if (!sy.text.empty()) {
-                    // Sheet-music continuation hyphens (e.g. "Heart-" / "-beat", "con-" / "-crete", "grey")
+                } else if (!sy.text.empty() && (cap_rect.x + cap_rect.w) > grid.x + 2.0f && cap_rect.x < (grid.x + grid.w - 2.0f)) {
                     std::string pill_lbl = format_pitch_pill_syllable(ph, static_cast<size_t>(si));
-                    if (cap_w >= 24.0f) {
-                        draw_text(truncate_to_width(pill_lbl, cap_w - 8.0f, true, sy.stress == 1 || is_now),
-                                  x0 + 5.0f, cy - 7.0f, COL_TEXT, true, sy.stress == 1 || is_now);
+                    if (!pill_lbl.empty()) {
+                        bool is_bold_lbl = (sy.stress == 1 || is_now);
+                        SheetLyricLabelInput li;
+                        li.phrase_idx = pi;
+                        li.syl_idx = si;
+                        li.text = std::move(pill_lbl);
+                        li.note_x0 = cap_rect.x;
+                        li.note_x1 = cap_rect.x + cap_rect.w;
+                        li.note_top_y = cap_rect.y;
+                        li.note_bottom_y = cap_rect.y + cap_rect.h;
+                        li.text_w = measure_text_w(li.text, true, is_bold_lbl);
+                        li.text_h = 15.0f;
+                        li.stressed = (sy.stress == 1);
+                        li.active = is_now;
+                        below_label_inputs.push_back(std::move(li));
+                        below_label_accents.push_back(base_c);
                     }
                 }
 
@@ -4664,6 +4711,71 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                     glVertex2f(bx, by + 6.0f);
                     glVertex2f(bx - 6.0f, by);
                     glEnd();
+                }
+            }
+        }
+
+        // Pass 2: Render Sheet-Music Below-Note Lyric Labels (ZERO ".." truncation + Smart Anti-Overlap Stagger!)
+        if (!below_label_inputs.empty()) {
+            auto placements = layout_sheet_music_lyric_labels(
+                below_label_inputs, grid.x, grid.x + grid.w, grid.y, grid.y + grid.h,
+                18.0f, 4.5f, 3.0f);
+
+            // Lookup accent color by (phrase_idx, syl_idx)
+            auto accent_for = [&](int pi, int si) -> Color4 {
+                for (size_t k = 0; k < below_label_inputs.size(); ++k) {
+                    if (below_label_inputs[k].phrase_idx == pi && below_label_inputs[k].syl_idx == si) {
+                        return below_label_accents[k];
+                    }
+                }
+                return COL_CYAN;
+            };
+
+            // 2a. Crisp 1px vertical leader ticks FIRST (so leaders never paint over adjacent lyric text)
+            for (const auto& p : placements) {
+                if (!p.needs_leader) continue;
+                Color4 ac = p.active ? COL_EMERALD : accent_for(p.phrase_idx, p.syl_idx);
+                Color4 lc = {ac.r, ac.g, ac.b, p.active ? 0.80f : 0.46f};
+                if (!p.placed_above) {
+                    draw_line(p.anchor_x, p.anchor_y + 1.0f, p.anchor_x, p.pill_y - 1.0f, lc, 1.0f);
+                    fill_circle(p.anchor_x, p.anchor_y + 1.0f, 1.6f, lc, 8);
+                } else {
+                    draw_line(p.anchor_x, p.note_top_y - 1.0f, p.anchor_x, p.pill_y + p.pill_h + 1.0f, lc, 1.0f);
+                    fill_circle(p.anchor_x, p.note_top_y - 1.0f, 1.6f, lc, 8);
+                }
+            }
+
+            // 2b. Subtle dark backing pills + FULL UNTRUNCATED syllable text
+            for (const auto& p : placements) {
+                Color4 ac = accent_for(p.phrase_idx, p.syl_idx);
+                Color4 bg = p.active ? Color4{0.05f, 0.19f, 0.21f, 0.95f}
+                                     : Color4{0.045f, 0.056f, 0.082f, 0.90f};
+                Color4 bd = p.active ? Color4{0.18f, 0.96f, 0.84f, 0.86f}
+                                     : Color4{ac.r * 0.52f + 0.14f, ac.g * 0.52f + 0.16f, ac.b * 0.52f + 0.22f, 0.52f};
+                Color4 tc = p.active ? Color4{0.20f, 0.99f, 0.88f, 1.0f}
+                                     : (p.stressed ? COL_TEXT : COL_TEXT_SUB);
+
+                fill_rounded_rect(p.pill_x, p.pill_y, p.pill_w, p.pill_h, 4.0f, bg);
+                stroke_rounded_rect(p.pill_x, p.pill_y, p.pill_w, p.pill_h, 4.0f, bd, p.active ? 1.25f : 0.9f);
+                draw_text(p.text, p.text_x, p.text_y, tc, true, p.stressed || p.active);
+
+                // Double-clicking the below-note lyric pill also triggers inline lyric edit!
+                RectF lbl_r{p.pill_x, p.pill_y, p.pill_w, p.pill_h};
+                if (!is_select_open() && !sg_edit_lyric_active_ && mouse_double_clicked_ && lbl_r.contains(mouse_x_, mouse_y_)) {
+                    if (p.phrase_idx >= 0 && p.phrase_idx < static_cast<int>(active_layer->phrases.size())) {
+                        const auto& eph = active_layer->phrases[static_cast<size_t>(p.phrase_idx)];
+                        if (p.syl_idx >= 0 && p.syl_idx < static_cast<int>(eph.syllables.size())) {
+                            sg_drag_phrase_idx_ = -1;
+                            sg_drag_syl_idx_ = -1;
+                            sg_edit_lyric_active_ = true;
+                            sg_edit_phrase_idx_ = p.phrase_idx;
+                            sg_edit_syl_idx_ = p.syl_idx;
+                            sg_edit_buf_ = eph.syllables[static_cast<size_t>(p.syl_idx)].text;
+                            sg_edit_rect_ = {p.pill_x, p.pill_y - 2.0f, std::max(p.pill_w, 108.0f), p.pill_h + 6.0f};
+                            if (window_) SDL_StartTextInput(window_);
+                            clicked_edit_box = true;
+                        }
+                    }
                 }
             }
         }

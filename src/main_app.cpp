@@ -790,6 +790,7 @@ int main(int argc, char** argv) {
     double loop_start_sec = -1.0;
     double loop_end_sec = -1.0;
     double seek_beat_override = -1.0;
+    float sing_zoom_override = -1.0f;
     int select_blobs_n = 0;
 
     for (int i = 1; i < argc; ++i) {
@@ -819,6 +820,8 @@ int main(int argc, char** argv) {
             try { bpm_override = std::stod(argv[++i]); } catch (...) {}
         } else if (arg == "--seek-beat" && i + 1 < argc) {
             try { seek_beat_override = std::stod(argv[++i]); } catch (...) {}
+        } else if (arg == "--sing-zoom-bars" && i + 1 < argc) {
+            try { sing_zoom_override = std::clamp(std::stof(argv[++i]), 1.5f, 12.0f); } catch (...) {}
         } else if (arg == "--width" && i + 1 < argc) {
             try { win_w = std::clamp(std::stoi(argv[++i]), 960, 3840); } catch (...) {}
         } else if (arg == "--height" && i + 1 < argc) {
@@ -965,6 +968,9 @@ int main(int argc, char** argv) {
     audio.init(!screenshot_mode, shm_name);
     audio.attach_session(&session, &sess_mutex);
     ui.attach(&session, &sess_mutex, &audio);
+    if (sing_zoom_override > 0.0f) {
+        ui.set_sing_zoom_bars(sing_zoom_override);
+    }
     ui.set_on_cue_bitwig_loop([](double b0, double b1) {
         std::thread([b0, b1]() { cue_bitwig_transport_loop(b0, b1); }).detach();
     });

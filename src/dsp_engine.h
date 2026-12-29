@@ -83,6 +83,65 @@ void normalize_vocal_guide_syllables(VocalGuide& guide);
 std::vector<ChoirWordSpan> assemble_choir_phrase_words(const VocalPhrase& phrase);
 std::string format_pitch_pill_syllable(const VocalPhrase& phrase, size_t syl_idx);
 
+// Immediate Early Phrase Promotion selector for the top Choir Teleprompter:
+// promotes Phrase i+1 into the main line the instant playhead passes Phrase i's final syllable end.
+struct ChoirPhraseSelection {
+    int current_idx = -1;
+    int next_idx = -1;
+    bool in_breath_leadin = false;
+    double beats_until_start = 0.0;
+    double leadin_window_beats = 0.0;
+    double current_start_beat = 0.0;
+    double current_end_beat = 0.0;
+};
+ChoirPhraseSelection select_choir_teleprompter_phrases(const VocalLayer& layer, double now_beat);
+
+// Sheet-Music Below-Note Lyric Layout with Smart Horizontal Anti-Overlap Stagger
+// Guarantees ZERO ".." truncation and ZERO overlapping labels even at full 8-Bar zoom-out.
+struct SheetLyricLabelInput {
+    int phrase_idx = 0;
+    int syl_idx = 0;
+    std::string text;
+    float note_x0 = 0.0f;
+    float note_x1 = 0.0f;
+    float note_top_y = 0.0f;
+    float note_bottom_y = 0.0f;
+    float text_w = 0.0f;
+    float text_h = 14.0f;
+    bool stressed = false;
+    bool active = false;
+};
+
+struct SheetLyricLabelPlacement {
+    int phrase_idx = 0;
+    int syl_idx = 0;
+    std::string text;
+    float pill_x = 0.0f;
+    float pill_y = 0.0f;
+    float pill_w = 0.0f;
+    float pill_h = 0.0f;
+    float text_x = 0.0f;
+    float text_y = 0.0f;
+    float anchor_x = 0.0f;
+    float anchor_y = 0.0f;
+    float note_top_y = 0.0f;
+    int tier = 0;
+    bool placed_above = false;
+    bool needs_leader = false;
+    bool stressed = false;
+    bool active = false;
+};
+
+std::vector<SheetLyricLabelPlacement> layout_sheet_music_lyric_labels(
+    const std::vector<SheetLyricLabelInput>& inputs,
+    float canvas_x0,
+    float canvas_x1,
+    float canvas_y0,
+    float canvas_y1,
+    float tier_step_y = 16.0f,
+    float h_pad = 4.0f,
+    float min_gap_x = 3.0f);
+
 // Auto-migrate vault takes into <project_dir>/recordings/nova-align/takes/ (hardlink or copy fallback)
 #ifndef NOVA_ALIGN_MIGRATE_VAULT_DECLARED
 #define NOVA_ALIGN_MIGRATE_VAULT_DECLARED

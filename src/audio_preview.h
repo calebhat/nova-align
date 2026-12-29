@@ -62,9 +62,12 @@ public:
     std::string active_playback_device() const;
     std::string preferred_playback_device() const;
 
-    // Live Guide Synth Volume (-24..+12 dB), Practice Speed (0.75x / 0.85x / 1.0x) & Pre-Roll Click
+    // Live Guide Synth Volume (-24..+12 dB), SingGuide Zoom (1.5..12 bars), Practice Speed & Pre-Roll Click
     void set_guide_gain_db(float db, bool persist_config = false);
     float guide_gain_db() const { return guide_gain_db_.load(std::memory_order_relaxed); }
+    void set_sing_zoom_bars(float bars, bool persist_config = false);
+    float sing_zoom_bars() const { return sing_zoom_bars_.load(std::memory_order_relaxed); }
+    bool has_sing_zoom_override() const { return sing_zoom_override_.load(std::memory_order_acquire); }
     void set_practice_speed(float speed);
     float practice_speed() const { return practice_speed_.load(std::memory_order_relaxed); }
     void set_pre_roll_click_enabled(bool enabled);
@@ -144,6 +147,8 @@ public:
     void set_manual_latency_nudge_ms(float ms);
     bool load_audio_calibration();
     bool save_audio_calibration() const;
+    bool load_audio_calibration_from(const std::string& path);
+    bool save_audio_calibration_to(const std::string& path) const;
     void start_latency_calibration();
     CalibrationState calibration_state() const { return static_cast<CalibrationState>(calib_state_.load(std::memory_order_relaxed)); }
     float last_calibration_ms() const { return last_calib_ms_.load(std::memory_order_relaxed); }
@@ -209,9 +214,11 @@ private:
     std::atomic<float> meter_r_{0.0f};
     std::atomic<float> phase_corr_{1.0f};
 
-    // Guide Synth gain (-24..+12 dB), practice speed & pre-roll click state
+    // Guide Synth gain (-24..+12 dB), SingGuide zoom bars, practice speed & pre-roll click state
     std::atomic<float> guide_gain_db_{0.0f};
     std::atomic<bool> guide_gain_override_{false};
+    std::atomic<float> sing_zoom_bars_{4.0f};
+    std::atomic<bool> sing_zoom_override_{false};
     std::atomic<bool> host_stop_requested_{false};
     bool prev_bw_playing_ = false;
     bool prev_play_active_ = false;

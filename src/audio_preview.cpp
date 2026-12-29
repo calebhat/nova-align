@@ -466,6 +466,11 @@ void AudioPreviewEngine::attach_session(Session* sess, std::mutex* sess_mutex) {
         } else {
             sess->vocal_guide.guide_gain_db = guide_gain_db_.load(std::memory_order_relaxed);
         }
+        if (!sing_zoom_override_.load(std::memory_order_relaxed)) {
+            sing_zoom_bars_.store(std::clamp(sess->vocal_guide.zoom_bars, 1.5f, 12.0f), std::memory_order_relaxed);
+        } else {
+            sess->vocal_guide.zoom_bars = sing_zoom_bars_.load(std::memory_order_relaxed);
+        }
         if (sess->practice_speed >= 0.5f && sess->practice_speed <= 1.5f) {
             practice_speed_.store(sess->practice_speed, std::memory_order_relaxed);
         }
@@ -479,6 +484,19 @@ void AudioPreviewEngine::set_guide_gain_db(float db, bool persist_config) {
     if (session_ && sess_mutex_) {
         std::unique_lock<std::mutex> lk(*sess_mutex_, std::try_to_lock);
         if (lk.owns_lock()) session_->vocal_guide.guide_gain_db = c;
+    }
+    if (persist_config) {
+        save_audio_calibration();
+    }
+}
+
+void AudioPreviewEngine::set_sing_zoom_bars(float bars, bool persist_config) {
+    float c = std::clamp(bars, 1.5f, 12.0f);
+    sing_zoom_bars_.store(c, std::memory_order_relaxed);
+    sing_zoom_override_.store(true, std::memory_order_release);
+    if (session_ && sess_mutex_) {
+        std::unique_lock<std::mutex> lk(*sess_mutex_, std::try_to_lock);
+        if (lk.owns_lock()) session_->vocal_guide.zoom_bars = c;
     }
     if (persist_config) {
         save_audio_calibration();
@@ -729,7 +747,10 @@ void AudioPreviewEngine::set_manual_latency_nudge_ms(float ms) {
 }
 
 bool AudioPreviewEngine::load_audio_calibration() {
-    auto path = audio_calib_config_path();
+    return load_audio_calibration_from(audio_calib_config_path().string());
+}
+
+bool AudioPreviewEngine::load_audio_calibration_from(const std::string& path) {
     std::ifstream ifs(path);
     if (!ifs) return false;
     std::stringstream ss;
@@ -770,6 +791,11 @@ bool AudioPreviewEngine::load_audio_calibration() {
         guide_gain_db_.store(gg, std::memory_order_relaxed);
         guide_gain_override_.store(true, std::memory_order_release);
     }
+    if (body.find("\"zoom_bars\"") != std::string::npos) {
+        float zb = std::clamp(static_cast<float>(read_num("zoom_bars", 4.0)), 1.5f, 12.0f);
+        sing_zoom_bars_.store(zb, std::memory_order_relaxed);
+        sing_zoom_override_.store(true, std::memory_order_release);
+    }
     set_input_latency_samples(lat);
     set_manual_latency_nudge_ms(nudge);
     last_calib_ms_.store(static_cast<float>(lat) * 1000.0f / static_cast<float>(SAMPLE_RATE), std::memory_order_relaxed);
@@ -781,9 +807,15 @@ bool AudioPreviewEngine::load_audio_calibration() {
 }
 
 bool AudioPreviewEngine::save_audio_calibration() const {
-    auto path = audio_calib_config_path();
+    return save_audio_calibration_to(audio_calib_config_path().string());
+}
+
+bool AudioPreviewEngine::save_audio_calibration_to(const std::string& path_str) const {
+    std::filesystem::path path(path_str);
     std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
+    if (path.has_parent_path()) {
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
     std::ofstream ofs(path);
     if (!ofs) return false;
     int lat = input_latency_samples_.load(std::memory_order_relaxed);
@@ -799,6 +831,7 @@ bool AudioPreviewEngine::save_audio_calibration() const {
         << "  \"input_latency_ms\": " << (static_cast<float>(lat) * 1000.0f / static_cast<float>(SAMPLE_RATE)) << ",\n"
         << "  \"manual_offset_ms\": " << nudge << ",\n"
         << "  \"guide_gain_db\": " << guide_gain_db_.load(std::memory_order_relaxed) << ",\n"
+        << "  \"zoom_bars\": " << sing_zoom_bars_.load(std::memory_order_relaxed) << ",\n"
         << "  \"preferred_output_device\": \"" << json_escape_cfg(pref_dev) << "\"\n"
         << "}\n";
     return ofs.good();

@@ -850,6 +850,23 @@ def split_english_syllables_clean(word: str, target_count: int = 0) -> list[str]
     return chunks or [clean]
 
 
+def _is_stutter_syllable_pair(prev: dict, cur: dict) -> bool:
+    if bool(prev.get("is_stutter_hit")) or bool(cur.get("is_stutter_hit")):
+        return True
+    pt = str(prev.get("text") or "").strip()
+    ct = str(cur.get("text") or "").strip()
+    pt_core = pt.rstrip("-").lower()
+    ct_core = ct.rstrip("-").lower()
+    if not pt_core or not ct_core:
+        return False
+    # Repeated stutter hits: ["st", "st", "stay"] or ["b-", "b-", "burn"]
+    if pt_core == ct_core and len(pt_core) <= 3:
+        return True
+    if pt.endswith("-") and len(pt_core) <= 2 and ct_core.startswith(pt_core) and len(ct_core) > len(pt_core):
+        return True
+    return False
+
+
 def normalize_phrase_dict(ph: dict) -> dict:
     syls = ph.get("syllables")
     if not isinstance(syls, list) or not syls:
@@ -865,17 +882,50 @@ def normalize_phrase_dict(ph: dict) -> dict:
             pt = str(prev.get("text") or "")
             ct = str(cur.get("text") or "")
             same_w = cur.get("word_idx") == prev.get("word_idx")
-            if same_w or pt.endswith("-") or ct.startswith("-"):
+            cur_melisma = (ct == "-") or bool(cur.get("is_melisma"))
+            stutter_pair = _is_stutter_syllable_pair(prev, cur)
+            prev_hyph = (len(pt) > 1 and pt.endswith("-"))
+            cur_hyph = (len(ct) > 1 and ct.startswith("-"))
+            if stutter_pair:
+                j += 1
+            elif same_w or prev_hyph or cur_hyph or cur_melisma:
                 j += 1
             else:
                 break
         grp = syls[i:j]
         if len(grp) == 1:
             item = dict(grp[0])
-            item["text"] = str(item.get("text") or "").strip(" -")
+            raw_t = str(item.get("text") or "")
+            if raw_t != "-" and not bool(item.get("is_stutter_hit")):
+                item["text"] = raw_t.strip(" -")
             item["word_idx"] = next_wi
             item["syl_idx"] = 0
             healed.append(item)
+            next_wi += 1
+            i = j
+            continue
+        has_melisma = any(
+            str(g.get("text") or "") == "-" or bool(g.get("is_melisma"))
+            for g in grp
+        )
+        has_stutter = any(
+            bool(g.get("is_stutter_hit")) or bool(g.get("phonetic_slice"))
+            for g in grp
+        )
+        if not has_stutter:
+            for k in range(len(grp) - 1):
+                if _is_stutter_syllable_pair(grp[k], grp[k + 1]):
+                    has_stutter = True
+                    break
+        if has_melisma or has_stutter:
+            for k, g in enumerate(grp):
+                item = dict(g)
+                raw_t = str(item.get("text") or "")
+                if raw_t != "-" and not has_stutter:
+                    item["text"] = raw_t.strip(" -")
+                item["word_idx"] = next_wi
+                item["syl_idx"] = k
+                healed.append(item)
             next_wi += 1
             i = j
             continue
@@ -934,6 +984,614 @@ def normalize_vocal_guide_dict(obj: dict) -> dict:
     return obj
 
 
+def _a2m_parse_key(key_str: str) -> tuple[int, bool, set[int]]:
+    pc_map = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+    raw = str(key_str or "C").strip()
+    if not raw:
+        return 0, False, {0, 2, 4, 5, 7, 9, 11}
+    root = pc_map.get(raw[0].upper(), 0)
+    idx = 1
+    if idx < len(raw) and raw[idx] in ("#", "b"):
+        root = (root + (1 if raw[idx] == "#" else 11)) % 12
+        idx += 1
+    tail = raw[idx:].strip().lower()
+    is_minor = (tail.startswith("m") and not tail.startswith("maj")) or "minor" in tail or tail.startswith("-")
+    intervals = (0, 2, 3, 5, 7, 8, 10) if is_minor else (0, 2, 4, 5, 7, 9, 11)
+    return root, is_minor, {(root + iv) % 12 for iv in intervals}
+
+
+def _a2m_parse_chord_pcs(chord_sym: str) -> tuple[int, set[int]]:
+    pc_map = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+    s = str(chord_sym or "").strip().split("/")[0]
+    if not s or s[0].upper() not in pc_map:
+        return 0, {0, 4, 7}
+    root = pc_map[s[0].upper()]
+    idx = 1
+    if idx < len(s) and s[idx] in ("#", "b"):
+        root = (root + (1 if s[idx] == "#" else 11)) % 12
+        idx += 1
+    q = s[idx:]
+    q_norm = q.replace("(", " ").replace(")", " ")
+    ql = q_norm.lower()
+    if "dim" in ql:
+        ivs = {0, 3, 6}
+    elif "aug" in ql:
+        ivs = {0, 4, 8}
+    elif "sus2" in ql:
+        ivs = {0, 2, 7}
+    elif "sus4" in ql or "sus" in ql:
+        ivs = {0, 5, 7}
+    elif (q.startswith("m") and not q.startswith("maj")) or q.startswith("-") or "min" in ql:
+        ivs = {0, 3, 7}
+    else:
+        ivs = {0, 4, 7}
+    is_maj_ext = ("maj" in ql) or q.startswith(("M7", "M9", "M11", "M13")) or ("Δ" in q)
+    has_ext_num = any(tok in ql for tok in ("7", "9", "11", "13"))
+    has_add_only = ("add" in ql) and not any(tok in ql for tok in ("maj7", "maj9", "maj11", "maj13", "m7", "m9", "m11", "m13", "7"))
+    if (is_maj_ext and has_ext_num) or ("maj7" in ql) or ("maj9" in ql) or ("maj11" in ql) or ("maj13" in ql):
+        ivs.add(11)
+    elif has_ext_num and not has_add_only:
+        ivs.add(10)
+    if "9" in ql:
+        ivs.add(2)
+    # Keep 4th (5) on sus4 chords (no 3rd); avoid adding 4th on major add4 chords where 3rd+4th form an m2 rub
+    if ("11" in ql) and (4 not in ivs):
+        ivs.add(5)
+    if "add2" in ql:
+        ivs.add(2)
+    if "6" in ql or "13" in ql:
+        ivs.add(9)
+    return root, {(root + iv) % 12 for iv in ivs}
+
+
+def _a2m_load_chords_json(arg: str | None) -> tuple[list[dict], list[str]]:
+    if not arg:
+        return [], []
+    raw_txt = str(arg).strip()
+    if not raw_txt:
+        return [], []
+    p = Path(raw_txt).expanduser()
+    if p.is_file():
+        data = json.loads(p.read_text(encoding="utf-8"))
+    else:
+        data = json.loads(raw_txt)
+    by_bar: dict[int, str] = {}
+    if isinstance(data, dict):
+        src = data.get("chords_by_bar") or data.get("bar_chords") or data
+        if isinstance(src, dict):
+            for k, v in src.items():
+                try:
+                    bn = int(str(k).strip().lstrip("bB"))
+                except Exception:
+                    continue
+                if isinstance(v, dict):
+                    sym = str(v.get("chord") or v.get("symbol") or v.get("name") or "").strip()
+                else:
+                    sym = str(v or "").strip()
+                if bn >= 1 and sym:
+                    by_bar[bn] = sym
+        elif isinstance(src, list):
+            for idx, item in enumerate(src):
+                if isinstance(item, dict):
+                    bn = int(item.get("bar", idx + 1))
+                    sym = str(item.get("chord") or item.get("symbol") or item.get("name") or "").strip()
+                else:
+                    bn = idx + 1
+                    sym = str(item or "").strip()
+                if bn >= 1 and sym:
+                    by_bar[bn] = sym
+    elif isinstance(data, list):
+        for idx, item in enumerate(data):
+            if isinstance(item, dict):
+                bn = int(item.get("bar", idx + 1))
+                sym = str(item.get("chord") or item.get("symbol") or item.get("name") or "").strip()
+            else:
+                bn = idx + 1
+                sym = str(item or "").strip()
+            if bn >= 1 and sym:
+                by_bar[bn] = sym
+    entries = [{"bar": b, "chord": by_bar[b]} for b in sorted(by_bar)]
+    chords_list = [e["chord"] for e in entries]
+    return entries, chords_list
+
+
+def _a2m_chord_for_bar(bar_num: int, chords_by_bar: list[dict]) -> str:
+    if not chords_by_bar:
+        return ""
+    best = ""
+    for e in chords_by_bar:
+        b = int(e["bar"])
+        if b == bar_num:
+            return str(e["chord"])
+        if b < bar_num:
+            best = str(e["chord"])
+    return best or str(chords_by_bar[bar_num % len(chords_by_bar) - 1]["chord"]) if chords_by_bar else ""
+
+
+def _a2m_is_clash(note_pc: int, root_pc: int, chord_pcs: set[int]) -> bool:
+    if note_pc in chord_pcs:
+        return False
+    # Tritone against chord root or semitone (m2/b9) against any chord tone
+    if (note_pc - root_pc) % 12 == 6:
+        return True
+    for cp in chord_pcs:
+        d = (note_pc - cp) % 12
+        if d == 1 or d == 11:
+            return True
+    return False
+
+
+def _a2m_snap_to_chord(midi: int, root_pc: int, chord_pcs: set[int], scale_pcs: set[int]) -> tuple[int, bool]:
+    if not _a2m_is_clash(midi % 12, root_pc, chord_pcs):
+        return midi, False
+    best_m = midi
+    best_cost = 999
+    for delta in range(-4, 5):
+        cand = midi + delta
+        cpc = cand % 12
+        if cpc in chord_pcs:
+            cost = abs(delta)
+            if cost < best_cost:
+                best_cost = cost
+                best_m = cand
+    if best_cost == 999:
+        for delta in range(-3, 4):
+            cand = midi + delta
+            if (cand % 12) in scale_pcs and not _a2m_is_clash(cand % 12, root_pc, chord_pcs):
+                return cand, True
+    return best_m, (best_m != midi)
+
+
+def _a2m_fold_midi_for_role(midi: int, role: str) -> int:
+    r = str(role or "lead").strip().lower()
+    if r in ("harm_lo3", "low_harm", "bass"):
+        lo, hi = 43, 62  # G2..D4
+    elif r in ("harm_oct", "falsetto", "oct_harm"):
+        lo, hi = 57, 72  # A3..C5
+    elif r in ("ooh_ah_pad", "oohs", "velvet_bloom"):
+        lo, hi = 55, 69  # G3..A4
+    elif r in ("adlib_bounce", "formant_echo", "stutter_throw", "fakeout_hook", "reverse_swell"):
+        lo, hi = 48, 65  # C3..F4
+    else:
+        lo, hi = 48, 62  # house_friendly_moderate C3..D4
+    m = int(midi)
+    while m < lo:
+        m += 12
+    while m > hi:
+        m -= 12
+    if m < lo:
+        m = lo
+    if m > hi:
+        m = hi
+    return m
+
+
+def _a2m_read_vlq(buf: bytes, pos: int) -> tuple[int, int]:
+    val = 0
+    while pos < len(buf):
+        b = buf[pos]
+        pos += 1
+        val = (val << 7) | (b & 0x7F)
+        if not (b & 0x80):
+            break
+    return val, pos
+
+
+def _a2m_write_vlq(val: int) -> bytes:
+    v = max(0, int(val))
+    out = [v & 0x7F]
+    v >>= 7
+    while v > 0:
+        out.append((v & 0x7F) | 0x80)
+        v >>= 7
+    out.reverse()
+    return bytes(out)
+
+
+def _a2m_read_smf_notes(mid_path: Path, default_bpm: float) -> tuple[list[dict], float]:
+    import struct
+    data = mid_path.read_bytes()
+    if len(data) < 14 or data[:4] != b"MThd":
+        return [], default_bpm
+    hdr_len = struct.unpack(">I", data[4:8])[0]
+    _fmt, n_trks, tpq = struct.unpack(">HHH", data[8:14])
+    tpq = max(1, tpq)
+    pos = 8 + hdr_len
+    bpm = default_bpm
+    notes: list[dict] = []
+    for _ in range(n_trks):
+        if pos + 8 > len(data) or data[pos:pos + 4] != b"MTrk":
+            break
+        tlen = struct.unpack(">I", data[pos + 4:pos + 8])[0]
+        tpos = pos + 8
+        tend = min(len(data), tpos + tlen)
+        tick = 0
+        running = 0
+        active: dict[tuple[int, int], list[tuple[int, int]]] = {}
+        while tpos < tend:
+            delta, tpos = _a2m_read_vlq(data, tpos)
+            tick += delta
+            if tpos >= tend:
+                break
+            st = data[tpos]
+            if st < 0x80:
+                st = running
+            else:
+                tpos += 1
+                if st < 0xF0:
+                    running = st
+            if st == 0xFF:
+                if tpos >= tend:
+                    break
+                mtype = data[tpos]
+                tpos += 1
+                mlen, tpos = _a2m_read_vlq(data, tpos)
+                mdata = data[tpos:tpos + mlen]
+                tpos += mlen
+                if mtype == 0x51 and len(mdata) == 3:
+                    us = (mdata[0] << 16) | (mdata[1] << 8) | mdata[2]
+                    if us > 0:
+                        bpm = round(60_000_000.0 / us, 3)
+            elif st in (0xF0, 0xF7):
+                slen, tpos = _a2m_read_vlq(data, tpos)
+                tpos += slen
+            else:
+                ev = st & 0xF0
+                ch = st & 0x0F
+                if ev in (0xC0, 0xD0):
+                    tpos += 1
+                else:
+                    if tpos + 2 > tend:
+                        break
+                    p1, p2 = data[tpos], data[tpos + 1]
+                    tpos += 2
+                    if ev == 0x90 and p2 > 0:
+                        active.setdefault((ch, p1), []).append((tick, p2))
+                    elif ev == 0x80 or (ev == 0x90 and p2 == 0):
+                        stk = active.get((ch, p1))
+                        if stk:
+                            s_tick, vel = stk.pop(0)
+                            notes.append({
+                                "start_beat": s_tick / float(tpq),
+                                "duration_beats": max(0.02, (tick - s_tick) / float(tpq)),
+                                "midi_pitch": int(p1),
+                                "velocity": int(vel),
+                            })
+        pos = tend
+    notes.sort(key=lambda n: (n["start_beat"], n["midi_pitch"]))
+    return notes, bpm
+
+
+def _a2m_write_smf_notes(out_path: Path, notes: list[dict], bpm: float, track_name: str = "NOVA Align Guide") -> None:
+    import struct
+    tpq = 480
+    us_per_beat = max(100_000, min(2_000_000, int(round(60_000_000.0 / max(40.0, min(260.0, float(bpm)))))))
+    events: list[tuple[int, int, bytes]] = [
+        (0, 0, b"\xFF\x03" + _a2m_write_vlq(len(track_name.encode("utf-8"))) + track_name.encode("utf-8")),
+        (0, 1, b"\xFF\x51\x03" + struct.pack(">I", us_per_beat)[1:]),
+    ]
+    for n in notes:
+        sb = max(0.0, float(n.get("start_beat", n.get("p_center_beat", 0.0))))
+        dur = max(0.06, float(n.get("duration_beats", 0.25)))
+        pitch = max(0, min(127, int(round(float(n.get("midi_pitch", 60))))))
+        vel = max(1, min(127, int(n.get("velocity", 96))))
+        t0 = int(round(sb * tpq))
+        t1 = max(t0 + 24, int(round((sb + dur) * tpq)))
+        events.append((t0, 3, bytes([0x90, pitch, vel])))
+        events.append((t1, 2, bytes([0x80, pitch, 0])))
+    events.sort(key=lambda e: (e[0], e[1]))
+    trk = bytearray()
+    prev = 0
+    for tick, _ord, payload in events:
+        trk += _a2m_write_vlq(tick - prev) + payload
+        prev = tick
+    trk += b"\x00\xFF\x2F\x00"
+    hdr = b"MThd" + struct.pack(">IHHH", 6, 0, 1, tpq)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(hdr + b"MTrk" + struct.pack(">I", len(trk)) + bytes(trk))
+
+
+def _a2m_extract_raw_notes_offline(wav_path: Path, bpm: float, key_str: str) -> tuple[list[dict], str]:
+    import shutil
+    import tempfile
+    app_bin = str(Path(__file__).resolve().parent.parent / "build" / "nova-align-app")
+    if Path(app_bin).is_file() and os.access(app_bin, os.X_OK):
+        with tempfile.TemporaryDirectory(prefix="nova-a2m-") as td:
+            td_p = Path(td)
+            staged = td_p / wav_path.name
+            try:
+                os.link(wav_path, staged)
+            except OSError:
+                shutil.copy2(wav_path, staged)
+            env = dict(os.environ)
+            # Isolate headless export_midi from live Bitwig :61172 completely
+            env["BITWIG_AGENT_PORT"] = "61199"
+            subprocess.run(
+                [app_bin, "--headless", str(staged), "--bpm", str(float(bpm)), "--key", str(key_str or "C"), "--export-midi"],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+                check=False,
+            )
+            mids = sorted((td_p / "nova-align").glob("*.mid"))
+            if mids:
+                notes, _ = _a2m_read_smf_notes(mids[-1], bpm)
+                if notes:
+                    return notes, "nova_align_cpp_headless"
+
+    # Pure-Python autocorrelation fallback if compiled app_bin is unavailable
+    samples, sr, _dur = _read_wav_mono_basic(wav_path)
+    if len(samples) < 2048:
+        return [], "python_fallback"
+    hop = max(128, int(sr * 0.015))
+    win = max(512, int(sr * 0.040))
+    peak = max((abs(s) for s in samples), default=0.0)
+    if peak < 1e-4:
+        return [], "python_fallback"
+    rms_thr = peak * 0.06
+    lag_min = max(16, int(sr / 880.0))
+    lag_max = min(win - 2, int(sr / 75.0))
+    raw_frames: list[tuple[float, float]] = []
+    pos = 0
+    while pos + win <= len(samples):
+        seg = samples[pos:pos + win]
+        rms = (sum(x * x for x in seg) / win) ** 0.5
+        t_sec = (pos + win * 0.5) / sr
+        if rms >= rms_thr:
+            best_lag = 0
+            best_r = 0.0
+            e0 = sum(x * x for x in seg)
+            for lag in range(lag_min, lag_max):
+                num = 0.0
+                for k in range(0, win - lag, 2):
+                    num += seg[k] * seg[k + lag]
+                if num > best_r:
+                    best_r = num
+                    best_lag = lag
+            if best_lag > 0 and e0 > 1e-9 and (best_r * 2.0 / e0) >= 0.45:
+                hz = sr / float(best_lag)
+                raw_frames.append((t_sec, _hz_to_midi(hz)))
+            else:
+                raw_frames.append((t_sec, 0.0))
+        else:
+            raw_frames.append((t_sec, 0.0))
+        pos += hop
+    notes = []
+    cur: list[tuple[float, float]] = []
+    for t_sec, m in raw_frames:
+        if m <= 24.0:
+            if cur:
+                t0, t1 = cur[0][0], cur[-1][0] + 0.015
+                vals = sorted(x[1] for x in cur)
+                med = vals[len(vals) // 2]
+                notes.append({
+                    "start_beat": t0 * bpm / 60.0,
+                    "duration_beats": max(0.02, (t1 - t0) * bpm / 60.0),
+                    "midi_pitch": int(round(med)),
+                    "velocity": 96,
+                })
+                cur = []
+        else:
+            if cur and abs(m - cur[-1][1]) >= 0.9:
+                t0, t1 = cur[0][0], t_sec
+                vals = sorted(x[1] for x in cur)
+                med = vals[len(vals) // 2]
+                notes.append({
+                    "start_beat": t0 * bpm / 60.0,
+                    "duration_beats": max(0.02, (t1 - t0) * bpm / 60.0),
+                    "midi_pitch": int(round(med)),
+                    "velocity": 96,
+                })
+                cur = [(t_sec, m)]
+            else:
+                cur.append((t_sec, m))
+    if cur:
+        t0, t1 = cur[0][0], cur[-1][0] + 0.015
+        vals = sorted(x[1] for x in cur)
+        notes.append({
+            "start_beat": t0 * bpm / 60.0,
+            "duration_beats": max(0.02, (t1 - t0) * bpm / 60.0),
+            "midi_pitch": int(round(vals[len(vals) // 2])),
+            "velocity": 96,
+        })
+    return notes, "python_fallback"
+
+
+def _run_offline_guide_from_audio(
+    wav_path: Path,
+    *,
+    bpm: float = 128.0,
+    key_str: str = "C",
+    start_beat: float = 0.0,
+    chords_json: str | None = None,
+    role: str = "lead",
+    snap_to_scale: bool = False,
+    out_json: str | None = None,
+    export_midi: str | None = None,
+    variation_id: str = "var_a",
+    min_note_ms: float = 80.0,
+) -> dict:
+    root_pc, is_minor, scale_pcs = _a2m_parse_key(key_str)
+    chords_by_bar, chords_list = _a2m_load_chords_json(chords_json)
+    raw_notes, engine_name = _a2m_extract_raw_notes_offline(wav_path, bpm, key_str)
+    spb = 60.0 / max(40.0, float(bpm))
+    min_beats = (float(min_note_ms) / 1000.0) / spb
+    max_vib_tail_beats = 0.110 / spb
+    max_vib_gap_beats = 0.040 / spb
+    min_sustain_beats = 0.180 / spb
+
+    # 1. Filter micro-jitter (< 80 ms) & merge vibrato-tail blips cleanly
+    jitter_filtered = 0
+    vibrato_merged = 0
+    clean_notes: list[dict] = []
+    for n in raw_notes:
+        dur = float(n.get("duration_beats", 0.0))
+        sb = float(n.get("start_beat", 0.0)) + float(start_beat)
+        mp = int(round(float(n.get("midi_pitch", 60))))
+        if dur < min_beats:
+            if (
+                clean_notes
+                and clean_notes[-1]["duration_beats"] >= min_sustain_beats
+                and (sb - (clean_notes[-1]["start_beat"] + clean_notes[-1]["duration_beats"])) <= max_vib_gap_beats
+                and abs(mp - clean_notes[-1]["midi_pitch"]) <= 1
+            ):
+                clean_notes[-1]["duration_beats"] = max(
+                    clean_notes[-1]["duration_beats"],
+                    (sb + dur) - clean_notes[-1]["start_beat"],
+                )
+                vibrato_merged += 1
+            else:
+                jitter_filtered += 1
+            continue
+        if (
+            clean_notes
+            and clean_notes[-1]["duration_beats"] >= min_sustain_beats
+            and dur < max_vib_tail_beats
+            and (sb - (clean_notes[-1]["start_beat"] + clean_notes[-1]["duration_beats"])) <= max_vib_gap_beats
+            and abs(mp - clean_notes[-1]["midi_pitch"]) <= 1
+        ):
+            clean_notes[-1]["duration_beats"] = (sb + dur) - clean_notes[-1]["start_beat"]
+            vibrato_merged += 1
+            continue
+        clean_notes.append({
+            "start_beat": sb,
+            "duration_beats": dur,
+            "midi_pitch": mp,
+            "velocity": int(n.get("velocity", 96)),
+        })
+
+    # 2. Optional scale / bar-chord clash snapping + role register folding (C3-D4 default)
+    clashes_snapped = 0
+    note_names = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
+    for n in clean_notes:
+        mp = int(n["midi_pitch"])
+        if snap_to_scale and (mp % 12) not in scale_pcs:
+            for d in (1, -1, 2, -2):
+                if ((mp + d) % 12) in scale_pcs:
+                    mp += d
+                    break
+        if chords_by_bar:
+            bar_num = int(n["start_beat"] // 4.0) + 1
+            chord_sym = _a2m_chord_for_bar(bar_num, chords_by_bar)
+            if chord_sym:
+                c_root, c_pcs = _a2m_parse_chord_pcs(chord_sym)
+                snapped, changed = _a2m_snap_to_chord(mp, c_root, c_pcs, scale_pcs)
+                if changed:
+                    mp = snapped
+                    clashes_snapped += 1
+        n["midi_pitch"] = _a2m_fold_midi_for_role(mp, role)
+
+    # 3. Group into SingGuide phrases (split on >= 1.5b breath gap)
+    phrases: list[dict] = []
+    cur_syls: list[dict] = []
+    for idx, n in enumerate(clean_notes):
+        if cur_syls:
+            prev_end = cur_syls[-1]["p_center_beat"] + cur_syls[-1]["duration_beats"]
+            if (n["start_beat"] - prev_end) >= 1.5:
+                bar0 = int(cur_syls[0]["p_center_beat"] // 4.0) + 1
+                span_b = (cur_syls[-1]["p_center_beat"] + cur_syls[-1]["duration_beats"]) - cur_syls[0]["p_center_beat"]
+                phrases.append({
+                    "id": f"ph_{len(phrases) + 1}",
+                    "section": "verse",
+                    "bar": bar0,
+                    "bars": round(max(0.25, span_b / 4.0), 3),
+                    "syllables": cur_syls,
+                })
+                cur_syls = []
+        mp = int(n["midi_pitch"])
+        lbl = f"{note_names[mp % 12]}{(mp // 12) - 1}"
+        cur_syls.append({
+            "text": lbl,
+            "display_text": lbl,
+            "word_idx": len(cur_syls),
+            "syl_idx": 0,
+            "p_center_beat": round(float(n["start_beat"]), 4),
+            "duration_beats": round(float(n["duration_beats"]), 4),
+            "midi_pitch": float(mp),
+            "stress": 1 if (not cur_syls or n["duration_beats"] >= 0.75) else 0,
+            "vowel": "AH",
+            "layer_role": role,
+        })
+    if cur_syls:
+        bar0 = int(cur_syls[0]["p_center_beat"] // 4.0) + 1
+        span_b = (cur_syls[-1]["p_center_beat"] + cur_syls[-1]["duration_beats"]) - cur_syls[0]["p_center_beat"]
+        phrases.append({
+            "id": f"ph_{len(phrases) + 1}",
+            "section": "verse",
+            "bar": bar0,
+            "bars": round(max(0.25, span_b / 4.0), 3),
+            "syllables": cur_syls,
+        })
+
+    doc = {
+        "schema": "nova.align.session.v3",
+        "schema_rev": "3.1",
+        "bpm": float(bpm),
+        "key": str(key_str or "C"),
+        "key_root_pc": root_pc,
+        "scale_kind": 1 if is_minor else 0,
+        "chords_by_bar": chords_by_bar,
+        "chords": chords_list,
+        "vocal_profile": {
+            "id": "house_friendly_moderate",
+            "measured": True,
+            "volume_preference": "house_friendly_moderate",
+            "floor_midi": 43,
+            "verse_ceiling_midi": 56,
+            "moderate_ceiling_midi": 62,
+            "sweet_ceiling_midi": 62,
+            "passaggio_midi": 63,
+            "belt_ceiling_midi": 65,
+            "hard_ceiling_midi": 65,
+            "falsetto_range_midi": [57, 72],
+        },
+        "vocal_guide": {
+            "active_variation_id": variation_id,
+            "active_layer_id": role,
+            "guide_synth_timbre": "warm_hybrid",
+            "variations": [{
+                "id": variation_id,
+                "name": "From Audio",
+                "source": f"audio:{engine_name}",
+                "layers": [{
+                    "id": role,
+                    "role": role,
+                    "name": role.replace("_", " ").title(),
+                    "phrases": phrases,
+                }],
+            }],
+        },
+    }
+    midi_out = ""
+    if export_midi:
+        mp_out = Path(export_midi).expanduser().resolve()
+        _a2m_write_smf_notes(mp_out, clean_notes, bpm, track_name=f"NOVA Align {role}")
+        midi_out = str(mp_out)
+    if out_json:
+        jp = Path(out_json).expanduser().resolve()
+        jp.parent.mkdir(parents=True, exist_ok=True)
+        jp.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+
+    return {
+        "ok": bool(clean_notes),
+        "mode": "offline",
+        "align_engine": engine_name,
+        "role": role,
+        "bpm": float(bpm),
+        "key": str(key_str or "C"),
+        "notes": len(clean_notes),
+        "phrases": len(phrases),
+        "jitter_filtered": jitter_filtered,
+        "vibrato_merged": vibrato_merged,
+        "clashes_snapped": clashes_snapped,
+        "schema_rev": "3.1",
+        "out_json": str(Path(out_json).expanduser().resolve()) if out_json else "",
+        "export_midi": midi_out,
+        "session": doc,
+    }
+
+
 def handle_guide(rest: list[str]) -> int:
     if not rest or rest[0] == "get":
         res = send_clap_or_app({"cmd": "guide.get"})
@@ -973,6 +1631,22 @@ def handle_guide(rest: list[str]) -> int:
             elif a == "--synth" and i + 1 < len(sub_args):
                 payload["guide_synth_mode"] = sub_args[i + 1]
                 i += 2
+            elif a == "--timbre" and i + 1 < len(sub_args):
+                payload["guide_synth_timbre"] = sub_args[i + 1]
+                i += 2
+            elif a == "--harmony-mode" and i + 1 < len(sub_args):
+                payload["harmony_preview_mode"] = sub_args[i + 1]
+                i += 2
+            elif a == "--cue-tone" and i + 1 < len(sub_args):
+                payload["cue_tone_mode"] = sub_args[i + 1]
+                payload["cue_tone_enabled"] = (sub_args[i + 1] != "off")
+                i += 2
+            elif a == "--lead-ref-gain" and i + 1 < len(sub_args):
+                payload["lead_ref_gain_db"] = float(sub_args[i + 1])
+                i += 2
+            elif a == "--ghost-visual" and i + 1 < len(sub_args):
+                payload["show_ghost_lead_visual"] = sub_args[i + 1].lower() in ("1", "true", "on", "yes")
+                i += 2
             else:
                 i += 1
         res = send_clap_or_app(payload)
@@ -1007,6 +1681,13 @@ def handle_guide(rest: list[str]) -> int:
 
     if sub == "from-audio":
         payload = {"cmd": "guide.from_audio", "keep_lyrics": True, "snap_to_scale": False, "align_lyrics": "auto"}
+        key_str = "C"
+        chords_json = None
+        role = "lead"
+        out_json = None
+        export_midi = None
+        force_offline = False
+        force_live = False
         i = 0
         while i < len(sub_args):
             a = sub_args[i]
@@ -1016,6 +1697,28 @@ def handle_guide(rest: list[str]) -> int:
             elif a == "--bpm" and i + 1 < len(sub_args):
                 payload["bpm"] = float(sub_args[i + 1])
                 i += 2
+            elif a == "--key" and i + 1 < len(sub_args):
+                key_str = sub_args[i + 1]
+                payload["key"] = key_str
+                i += 2
+            elif a == "--chords-json" and i + 1 < len(sub_args):
+                chords_json = sub_args[i + 1]
+                i += 2
+            elif a == "--role" and i + 1 < len(sub_args):
+                role = sub_args[i + 1]
+                i += 2
+            elif a == "--out-json" and i + 1 < len(sub_args):
+                out_json = sub_args[i + 1]
+                i += 2
+            elif a == "--export-midi" and i + 1 < len(sub_args):
+                export_midi = sub_args[i + 1]
+                i += 2
+            elif a == "--offline":
+                force_offline = True
+                i += 1
+            elif a == "--live":
+                force_live = True
+                i += 1
             elif a == "--keep-lyrics":
                 payload["keep_lyrics"] = True
                 i += 1
@@ -1039,9 +1742,40 @@ def handle_guide(rest: list[str]) -> int:
                 i += 1
             else:
                 i += 1
-        res = send_app_ipc(payload)
-        print(json.dumps(res or {"ok": False, "error": "nova-align-app not running"}))
-        return 0 if (res and res.get("ok")) else 1
+
+        use_offline = (not force_live) and (
+            force_offline or bool(chords_json) or bool(out_json) or bool(export_midi) or role != "lead"
+        )
+        if not use_offline and force_live:
+            res = send_app_ipc(payload)
+            print(json.dumps(res or {"ok": False, "error": "nova-align-app not running"}))
+            return 0 if (res and res.get("ok")) else 1
+        if not use_offline:
+            res = send_app_ipc(payload)
+            if res and res.get("ok"):
+                print(json.dumps(res))
+                return 0
+            # Fall back safely to offline headless A2M when no live app is running
+            use_offline = True
+        if use_offline:
+            wav_arg = payload.get("wav_path")
+            if not wav_arg or not Path(wav_arg).is_file():
+                print(json.dumps({"ok": False, "error": f"wav not found: {wav_arg}"}))
+                return 1
+            res = _run_offline_guide_from_audio(
+                Path(wav_arg),
+                bpm=float(payload.get("bpm", 128.0)),
+                key_str=key_str,
+                start_beat=float(payload.get("start_beat", 0.0)),
+                chords_json=chords_json,
+                role=role,
+                snap_to_scale=bool(payload.get("snap_to_scale", False)),
+                out_json=out_json,
+                export_midi=export_midi,
+                variation_id=str(payload.get("target_variation_id") or "var_a"),
+            )
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
 
     if sub in ("upsert-var", "upsert-variation") and sub_args:
         res = send_clap_or_app({"cmd": "guide.upsert_variation", "variation": normalize_vocal_guide_dict(load_json_arg(sub_args[0]))})
@@ -1284,6 +2018,54 @@ def main(argv: list[str] | None = None) -> int:
         res = send_app_ipc(payload)
         print(json.dumps(res or {"ok": False, "error": "nova-align-app not running"}))
         return 0 if (res and res.get("ok")) else 1
+    if cmd == "backing":
+        if not rest or rest[0] == "status":
+            res = send_app_ipc({"cmd": "status"})
+            print(json.dumps(res or {"ok": False, "error": "nova-align-app not running"}))
+            return 0 if (res and res.get("ok")) else 1
+        sub = rest[0]
+        sargs = rest[1:]
+        if sub == "load":
+            payload: dict = {"cmd": "backing.load", "start_beat": 0.0, "gain_db": -6.0}
+            i = 0
+            while i < len(sargs):
+                a = sargs[i]
+                if a == "--start-beat" and i + 1 < len(sargs):
+                    payload["start_beat"] = float(sargs[i + 1]); i += 2
+                elif a == "--gain-db" and i + 1 < len(sargs):
+                    payload["gain_db"] = float(sargs[i + 1]); i += 2
+                elif not a.startswith("-") and "path" not in payload:
+                    payload["path"] = str(Path(a).expanduser().resolve()); i += 1
+                else:
+                    i += 1
+            if "path" not in payload:
+                print(json.dumps({"ok": False, "error": "usage: nova-align backing load <wav> [--start-beat N] [--gain-db N]"}))
+                return 2
+            res = send_app_ipc(payload)
+            print(json.dumps(res or {"ok": False, "error": "nova-align-app not running"}))
+            return 0 if (res and res.get("ok")) else 1
+        if sub == "mix":
+            payload = {"cmd": "backing.set_mix"}
+            i = 0
+            while i < len(sargs):
+                a = sargs[i]
+                if a == "--on":
+                    payload["enabled"] = True; i += 1
+                elif a == "--off":
+                    payload["enabled"] = False; i += 1
+                elif a == "--enabled" and i + 1 < len(sargs):
+                    payload["enabled"] = sargs[i + 1].lower() in ("1", "true", "on", "yes"); i += 2
+                elif a == "--gain-db" and i + 1 < len(sargs):
+                    payload["gain_db"] = float(sargs[i + 1]); i += 2
+                elif a == "--start-beat" and i + 1 < len(sargs):
+                    payload["start_beat"] = float(sargs[i + 1]); i += 2
+                else:
+                    i += 1
+            res = send_app_ipc(payload)
+            print(json.dumps(res or {"ok": False, "error": "nova-align-app not running"}))
+            return 0 if (res and res.get("ok")) else 1
+        print(json.dumps({"ok": False, "error": f"unknown backing subcommand: {sub}"}))
+        return 2
     if cmd == "export-layers":
         payload: dict = {"cmd": "export.to_bitwig", "apply_mix_map": True}
         i = 0
@@ -1295,6 +2077,8 @@ def main(argv: list[str] | None = None) -> int:
                 i += 2
             elif a == "--no-mix-map":
                 payload["apply_mix_map"] = False; i += 1
+            elif a == "--reuse-fresh-lanes":
+                payload["reuse_fresh_lanes"] = True; i += 1
             else:
                 i += 1
         res = send_app_ipc(payload)
@@ -1324,6 +2108,53 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res or {"ok": False, "error": "nova-align-app not running"}))
         return 0 if (res and res.get("ok")) else 1
     if cmd == "export-midi":
+        if "--from-guide" in rest:
+            guide_path = None
+            out_mid = None
+            bpm_arg = None
+            layer_id = None
+            i = 0
+            while i < len(rest):
+                a = rest[i]
+                if a == "--from-guide" and i + 1 < len(rest):
+                    guide_path = rest[i + 1]
+                    i += 2
+                elif a in ("--out", "-o") and i + 1 < len(rest):
+                    out_mid = rest[i + 1]
+                    i += 2
+                elif a == "--bpm" and i + 1 < len(rest):
+                    bpm_arg = float(rest[i + 1])
+                    i += 2
+                elif a == "--layer" and i + 1 < len(rest):
+                    layer_id = rest[i + 1]
+                    i += 2
+                else:
+                    i += 1
+            if not guide_path or not out_mid:
+                print(json.dumps({"ok": False, "error": "usage: nova-align export-midi --from-guide <guide.json> --out <out.mid> [--bpm BPM] [--layer ID]"}))
+                return 2
+            doc = json.loads(Path(guide_path).expanduser().read_text(encoding="utf-8"))
+            vg = doc.get("vocal_guide") if isinstance(doc.get("vocal_guide"), dict) else doc
+            eff_bpm = float(bpm_arg if bpm_arg is not None else (doc.get("bpm") or vg.get("bpm") or 128.0))
+            variations = vg.get("variations") or []
+            act_vid = str(vg.get("active_variation_id") or "")
+            var = next((v for v in variations if str(v.get("id") or "") == act_vid), variations[0] if variations else {})
+            layers = var.get("layers") or []
+            want_lid = str(layer_id or vg.get("active_layer_id") or "lead")
+            layer = next((l for l in layers if str(l.get("id") or "") == want_lid or str(l.get("role") or "") == want_lid), layers[0] if layers else {})
+            notes = []
+            for ph in layer.get("phrases") or []:
+                for sy in ph.get("syllables") or []:
+                    notes.append({
+                        "start_beat": float(sy.get("p_center_beat", 0.0)),
+                        "duration_beats": max(0.06, float(sy.get("duration_beats", 0.25))),
+                        "midi_pitch": int(round(float(sy.get("midi_pitch", 60)))),
+                        "velocity": 108 if int(sy.get("stress", 0)) else 88,
+                    })
+            out_p = Path(out_mid).expanduser().resolve()
+            _a2m_write_smf_notes(out_p, notes, eff_bpm, track_name=f"NOVA Align {want_lid}")
+            print(json.dumps({"ok": True, "path": str(out_p), "notes": len(notes), "bpm": eff_bpm, "layer": want_lid}))
+            return 0
         payload = {"cmd": "export_midi"}
         if rest and rest[0].lstrip("-").isdigit():
             payload["take"] = int(rest[0])

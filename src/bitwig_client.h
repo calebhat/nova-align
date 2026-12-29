@@ -19,10 +19,11 @@ struct LayerMixDefaults {
     float gain_db = 0.0f;   // dB relative to 0 dB lead
 };
 
-// Default Chorus Mix Map pan/gain lookup (Lead 0/0dB, Doubles ±0.85/-8dB, Harmonies ±0.45/-8dB, Oohs ±0.90/-13dB)
+// Default Chorus Mix Map pan/gain lookup (frozen Section 3.2 canonical vocabulary)
 LayerMixDefaults default_mix_map_for_layer(const std::string& layer_id_or_name);
 
-// Read active session key & BPM from ~/.local/state/nova/session-context.json
+// Read active session key & BPM (prefers live Bitwig :61172 tempo over stale session-context.json)
+bool query_bitwig_tempo(double& out_bpm, int timeout_ms = 350);
 void sync_session_context_from_nova(Session& session);
 
 // Query Bitwig's native agent (127.0.0.1:61172) for audio tracks/clips,
@@ -42,7 +43,8 @@ BitwigResult render_back_to_bitwig(Session& session);
 // NOVAAlign.clap, disarms duplicates, restores Live Vocals arm, and applies default Chorus Mix Map!
 BitwigResult export_layers_to_bitwig(Session& session,
                                      const std::vector<std::string>& layer_ids = {},
-                                     bool apply_mix_map = true);
+                                     bool apply_mix_map = true,
+                                     bool reuse_fresh_lanes = false);
 
 // Export a take's vocal melody or guitar chords as a Standard MIDI File (.mid)
 // into <project_dir>/recordings/nova-align/ (or /tmp/nova-align-export/), and

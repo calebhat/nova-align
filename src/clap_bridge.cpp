@@ -510,8 +510,15 @@ JVal make_default_v3_state(const std::string& uuid) {
     vg.set("active_variation_id", JVal::make_str(""));
     vg.set("active_layer_id", JVal::make_str("lead"));
     vg.set("guide_synth_mode", JVal::make_str("auto_duck"));
-    vg.set("guide_synth_timbre", JVal::make_str("formant_warm"));
-    vg.set("guide_gain_db", JVal::make_num(-9.0));
+    vg.set("guide_synth_timbre", JVal::make_str("warm_hybrid"));
+    vg.set("guide_gain_db", JVal::make_num(-6.0));
+    vg.set("cue_tone_enabled", JVal::make_bool(true));
+    vg.set("cue_tone_mode", JVal::make_str("start_note"));
+    vg.set("cue_tone_gain_db", JVal::make_num(-9.0));
+    vg.set("guide_duck_floor_db", JVal::make_num(-10.0));
+    vg.set("harmony_preview_mode", JVal::make_str("target_plus_ghost_lead"));
+    vg.set("lead_ref_gain_db", JVal::make_num(-6.0));
+    vg.set("show_ghost_lead_visual", JVal::make_bool(true));
     vg.set("tolerance_cents", JVal::make_num(35.0));
     vg.set("variations", JVal::make_arr());
     root.set("vocal_guide", std::move(vg));
@@ -555,6 +562,7 @@ struct NovaAlignClap {
 
     std::mutex state_mutex;
     char saved_session_path[512]{};
+    std::string track_name;
     std::string session_uuid;
     std::string inline_state_json;
     uint32_t last_seen_gen = 0;
@@ -1045,17 +1053,55 @@ std::string handle_ipc_request(NovaAlignClap* p, const std::string& raw_req) {
         return "{\"ok\":true,\"plugin\":\"NOVAAlign.clap\"}\n";
     }
 
+    if (cmd == "set_track_meta") {
+        std::string tn = arg.str("track_name");
+        if (tn.empty()) tn = arg.str("track");
+        std::lock_guard<std::mutex> slk(p->state_mutex);
+        p->track_name = tn;
+        if (p->shm) copy_cstr(p->shm->track_name, sizeof(p->shm->track_name), tn.c_str(), tn.size());
+        if (p->legacy_shm) copy_cstr(p->legacy_shm->track_name, sizeof(p->legacy_shm->track_name), tn.c_str(), tn.size());
+        JVal out = JVal::make_obj();
+        out.set("ok", JVal::make_bool(true));
+        out.set("track_name", JVal::make_str(p->track_name));
+        return j_stringify(out) + "\n";
+    }
+
     if (cmd == "get_info") {
         std::lock_guard<std::mutex> slk(p->state_mutex);
         pull_state_from_shm_locked(p);
+        JVal root = ensure_state_dom_locked(p);
+        std::string tn = p->track_name;
+        if (tn.empty() && p->shm && p->shm->track_name[0] != '\0') {
+            char tb[128]{};
+            copy_cstr(tb, sizeof(tb), p->shm->track_name, sizeof(p->shm->track_name));
+            tn = tb;
+        }
+        std::string active_vid, active_lid, gsm, gst;
+        if (const JVal* vg = root.get("vocal_guide"); vg && vg->type == JVal::Object) {
+            active_vid = vg->str("active_variation_id");
+            active_lid = vg->str("active_layer_id");
+            gsm = vg->str("guide_synth_mode");
+            gst = vg->str("guide_synth_timbre");
+        }
+        std::string vm = root.str("active_view");
+        std::string bp = root.str("backing_path");
+        bool bg_loaded = !bp.empty() || root.boolean("backing_loaded", false);
         JVal out = JVal::make_obj();
         out.set("ok", JVal::make_bool(true));
         out.set("pid", JVal::make_num(static_cast<double>(p->pid)));
         out.set("instance_idx", JVal::make_num(static_cast<double>(p->instance_idx)));
         out.set("sock_path", JVal::make_str(p->ipc_sock_path));
         out.set("shm_name", JVal::make_str(p->shm_name));
+        out.set("track_name", JVal::make_str(tn));
         out.set("session_uuid", JVal::make_str(p->session_uuid));
         out.set("session_path", JVal::make_str(p->saved_session_path));
+        out.set("active_variation_id", JVal::make_str(active_vid));
+        out.set("active_layer_id", JVal::make_str(active_lid));
+        out.set("view_mode", JVal::make_str(vm));
+        out.set("guide_synth_mode", JVal::make_str(gsm));
+        out.set("guide_synth_timbre", JVal::make_str(gst));
+        out.set("backing_loaded", JVal::make_bool(bg_loaded));
+        out.set("backing_path", JVal::make_str(bp));
         out.set("dormant", JVal::make_bool(p->dormant_passthrough.load(std::memory_order_acquire)));
         if (p->shm) {
             out.set("playing", JVal::make_bool(p->shm->bw_playing.load(std::memory_order_acquire) != 0u));
@@ -1114,8 +1160,21 @@ std::string handle_ipc_request(NovaAlignClap* p, const std::string& raw_req) {
     }
 
     if (cmd == "guide.set") {
+        const JVal* wrapper = nullptr;
         const JVal* vg = arg.get("vocal_guide");
-        if (!vg) vg = arg.get("guide");
+        if (!vg) {
+            if (const JVal* g = arg.get("guide"); g && g->type == JVal::Object) {
+                if (const JVal* inner = g->get("vocal_guide"); inner && inner->type == JVal::Object) {
+                    wrapper = g;
+                    vg = inner;
+                } else {
+                    vg = g;
+                }
+            }
+        } else if (const JVal* inner = vg->get("vocal_guide"); inner && inner->type == JVal::Object) {
+            wrapper = vg;
+            vg = inner;
+        }
         if (!vg && arg.get("variations")) vg = &arg;
         if (!vg || vg->type != JVal::Object) {
             return "{\"ok\":false,\"error\":\"missing_vocal_guide\"}\n";
@@ -1124,17 +1183,28 @@ std::string handle_ipc_request(NovaAlignClap* p, const std::string& raw_req) {
         JVal root = ensure_state_dom_locked(p);
         root.set("schema", JVal::make_str("nova.align.session.v3"));
         root.set("vocal_guide", *vg);
-        if (const JVal* bpm_v = arg.get("bpm"); bpm_v && bpm_v->type == JVal::Number && bpm_v->nval > 20.0) {
-            root.set("bpm", *bpm_v);
-        }
-        if (const JVal* kr = arg.get("key_root_pc"); kr && kr->type == JVal::Number) {
-            root.set("key_root_pc", *kr);
-        }
-        if (const JVal* sk = arg.get("scale_kind"); sk && sk->type == JVal::Number) {
-            root.set("scale_kind", *sk);
-        }
-        if (const JVal* vp = arg.get("vocal_profile"); vp && vp->type == JVal::Object) {
-            root.set("vocal_profile", *vp);
+        // Inherit metadata from wrapper first, then let explicit top-level arg fields override
+        auto inherit_meta = [&](const JVal* src) {
+            if (!src || src->type != JVal::Object) return;
+            if (const JVal* bpm_v = src->get("bpm"); bpm_v && bpm_v->type == JVal::Number && bpm_v->nval > 20.0) {
+                root.set("bpm", *bpm_v);
+            }
+            if (const JVal* kv = src->get("key"); kv && kv->type == JVal::String && !kv->sval.empty()) {
+                root.set("key", *kv);
+            }
+            for (const char* k : {"key_root_pc", "scale_kind", "vocal_profile", "chords_by_bar", "chords",
+                                  "backing_path", "backing_start_beat", "backing_gain_db"}) {
+                if (const JVal* fv = src->get(k)) {
+                    root.set(k, *fv);
+                }
+            }
+        };
+        if (wrapper) inherit_meta(wrapper);
+        inherit_meta(&arg);
+        if (const JVal* tn_v = arg.get("track_name"); tn_v && tn_v->type == JVal::String && !tn_v->sval.empty()) {
+            p->track_name = tn_v->sval;
+            if (p->shm) copy_cstr(p->shm->track_name, sizeof(p->shm->track_name), p->track_name.c_str(), p->track_name.size());
+            if (p->legacy_shm) copy_cstr(p->legacy_shm->track_name, sizeof(p->legacy_shm->track_name), p->track_name.c_str(), p->track_name.size());
         }
         p->inline_state_json = j_stringify(root);
         push_state_to_shm_locked(p, true);
@@ -1250,7 +1320,8 @@ std::string handle_ipc_request(NovaAlignClap* p, const std::string& raw_req) {
                     if (ph.type == JVal::Object && ph.str("id") == pid) {
                         static const char* FIELDS[] = {
                             "section", "bar", "bars", "entry_class", "contour",
-                            "lyric_display", "mic_coaching", "syllables"
+                            "lyric_display", "mic_coaching", "syllables",
+                            "bounce_kind", "parent_phrase_id", "role_badge", "adlib_kind"
                         };
                         for (const char* f : FIELDS) {
                             if (const JVal* fv = src.get(f)) ph.set(f, *fv);
@@ -1347,6 +1418,21 @@ std::string handle_ipc_request(NovaAlignClap* p, const std::string& raw_req) {
             }
         }
         if (!gst.empty()) vg->set("guide_synth_timbre", JVal::make_str(gst));
+        if (const JVal* hpm = arg.get("harmony_preview_mode"); hpm && hpm->type == JVal::String && !hpm->sval.empty()) {
+            vg->set("harmony_preview_mode", *hpm);
+        }
+        if (const JVal* cte = arg.get("cue_tone_enabled"); cte && cte->type == JVal::Bool) {
+            vg->set("cue_tone_enabled", *cte);
+        }
+        if (const JVal* ctm = arg.get("cue_tone_mode"); ctm && ctm->type == JVal::String && !ctm->sval.empty()) {
+            vg->set("cue_tone_mode", *ctm);
+        }
+        if (const JVal* lrg = arg.get("lead_ref_gain_db"); lrg && lrg->type == JVal::Number) {
+            vg->set("lead_ref_gain_db", *lrg);
+        }
+        if (const JVal* glv = arg.get("show_ghost_lead_visual"); glv && glv->type == JVal::Bool) {
+            vg->set("show_ghost_lead_visual", *glv);
+        }
         if (!vm.empty()) {
             root.set("active_view", JVal::make_str(vm));
             uint32_t sga_v = (vm == "sing_guide") ? 1u : 0u;

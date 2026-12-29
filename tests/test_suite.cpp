@@ -2027,16 +2027,28 @@ int main() {
                          "v3 sparse JSON + zlib + PhraseAuditOverlay round-trip (<8 KB)",
                          "zlib=" + std::to_string(comp_z.size()) + "B");
 
-            // Chorus Mix Map defaults
+            // Chorus Mix Map defaults (frozen Cycle-2 Section 3.2 contract)
             auto mm_lead = default_mix_map_for_layer("lead");
             auto mm_dbl = default_mix_map_for_layer("double_l");
+            auto mm_hlo = default_mix_map_for_layer("harm_lo3");
             auto mm_harm = default_mix_map_for_layer("harm_hi3");
             auto mm_ooh = default_mix_map_for_layer("oohs");
+            auto mm_ad = default_mix_map_for_layer("adlib_bounce");
+            auto mm_st = default_mix_map_for_layer("stutter_throw");
+            auto mm_ec = default_mix_map_for_layer("formant_echo");
+            auto mm_fk = default_mix_map_for_layer("fakeout_hook");
+            auto mm_sw = default_mix_map_for_layer("reverse_swell");
             check_assert(std::fabs(mm_lead.pan) < 0.01f && std::fabs(mm_lead.gain_db) < 0.1f &&
                          std::fabs(mm_dbl.pan + 0.85f) < 0.01f && std::fabs(mm_dbl.gain_db + 8.0f) < 0.1f &&
-                         std::fabs(mm_harm.pan - 0.45f) < 0.01f && std::fabs(mm_harm.gain_db + 8.0f) < 0.1f &&
-                         std::fabs(mm_ooh.pan + 0.90f) < 0.01f && std::fabs(mm_ooh.gain_db + 13.0f) < 0.1f,
-                         "Chorus Mix Map pan/gain defaults verified (Lead/Doubles/Harmonies/Oohs)");
+                         std::fabs(mm_hlo.pan + 0.50f) < 0.01f && std::fabs(mm_hlo.gain_db + 6.5f) < 0.1f &&
+                         std::fabs(mm_harm.pan - 0.50f) < 0.01f && std::fabs(mm_harm.gain_db + 5.5f) < 0.1f &&
+                         std::fabs(mm_ooh.pan - 0.65f) < 0.01f && std::fabs(mm_ooh.gain_db + 9.5f) < 0.1f &&
+                         std::fabs(mm_ad.pan - 0.45f) < 0.01f && std::fabs(mm_ad.gain_db + 6.5f) < 0.1f &&
+                         std::fabs(mm_st.pan) < 0.01f && std::fabs(mm_st.gain_db + 3.0f) < 0.1f &&
+                         std::fabs(mm_ec.pan + 0.70f) < 0.01f && std::fabs(mm_ec.gain_db + 8.5f) < 0.1f &&
+                         std::fabs(mm_fk.pan) < 0.01f && std::fabs(mm_fk.gain_db + 2.0f) < 0.1f &&
+                         std::fabs(mm_sw.pan) < 0.01f && std::fabs(mm_sw.gain_db + 10.0f) < 0.1f,
+                         "Chorus Mix Map pan/gain defaults verified (Cycle-2 Sec 3.2 canonical roles)");
         }
 
         // 10D: CLAP v2 Pre-FX Input Ring, SingGuide/Recording Dry-Only Guard, AF_UNIX IPC, NAV3 & Dormant Clone Guard
@@ -2373,22 +2385,22 @@ int main() {
                 for (const auto* lr : {l_hlo, l_ooh}) {
                     for (const auto& ph : lr->phrases) {
                         for (const auto& sy : ph.syllables) {
-                            if (sy.midi_pitch > 65.05f || sy.midi_pitch < 44.95f) ceil_ok = false;
+                            if (sy.midi_pitch > 62.05f || sy.midi_pitch < 42.95f) ceil_ok = false;
                         }
                     }
                 }
                 ceil_ok = ceil_ok &&
                           (std::fabs(l_dl->default_pan - (-0.85f)) < 1e-3f) &&
                           (std::fabs(l_dr->default_pan - 0.85f) < 1e-3f) &&
-                          (std::fabs(l_hlo->default_pan - (-0.45f)) < 1e-3f) &&
-                          (std::fabs(l_ooh->default_gain_db - (-13.0f)) < 1e-3f);
+                          (std::fabs(l_hlo->default_pan - (-0.50f)) < 1e-3f) &&
+                          (std::fabs(l_ooh->default_gain_db - (-9.5f)) < 1e-3f);
             }
-            // Also verify requesting harm_hi3 on an E4/F4 lead auto-routes safely <= F4 (65)!
+            // Also verify requesting harm_hi3 on an E4/F4 lead auto-routes safely <= D4 (62) in moderate mode!
             bool g_hhi = generate_ceiling_safe_layer_in_guide(gs, "harm_hi3");
             const VocalLayer* l_safe = gs.vocal_guide.find_layer("v1", "harm_lo3");
             ceil_ok = ceil_ok && g_hhi && l_safe && !l_safe->phrases.empty() &&
-                      l_safe->phrases[0].syllables[0].midi_pitch <= 65.05f;
-            check_assert(ceil_ok, "generate_ceiling_safe_layer_in_guide() builds harm_lo3/double_l/double_r/oohs <= F4/G4");
+                      l_safe->phrases[0].syllables[0].midi_pitch <= 62.05f;
+            check_assert(ceil_ok, "generate_ceiling_safe_layer_in_guide() builds harm_lo3/double_l/double_r/oohs <= D4 moderate");
         }
 
         // 11.4 compute_pre_beat_offset_ms_for_text() across 0 / 35 / 60 / 95 / 125 ms
@@ -4341,6 +4353,347 @@ int main() {
                          "Melisma '-' non-fusion, \\u2014 UTF-8 decode, aligned double CLAP stream, CTC root-line & zero MIDI-leak DP pass",
                          det.str());
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Test: Campaign 11 Cycle 2 — P0-1/3/4/6, Profile D4, Double Bars,
+    //       WarmHybrid, CueTone, Hysteresis Auto-Duck, Stereo Backing & 1024 Stamps
+    // -----------------------------------------------------------------------
+    {
+        // 1) P0-1 nested guide.vocal_guide unwrap + P1-3 double bars + P0-3 stutter/melisma + P1-5 D4 profile + chords_by_bar
+        Session c2;
+        const std::string nested_json = R"({
+          "schema": "nova.align.session.v3",
+          "schema_rev": "3.1",
+          "bpm": 134.0,
+          "key": "F",
+          "chords_by_bar": [{"bar": 9, "chord": "Bbmaj9"}, {"bar": 10, "chord": "Cadd9"}],
+          "chords": ["Bbmaj9", "Cadd9"],
+          "backing_path": "/tmp/c2_keep_me.wav",
+          "backing_start_beat": 32.0,
+          "vocal_profile": {
+            "name": "house_friendly_moderate",
+            "volume_preference": "house_friendly_moderate",
+            "measured": true,
+            "floor_midi": 43,
+            "verse_ceiling_midi": 56,
+            "moderate_ceiling_midi": 62,
+            "sweet_ceiling_midi": 62,
+            "passaggio_midi": 63,
+            "belt_ceiling_midi": 65,
+            "hard_ceiling_midi": 65,
+            "falsetto_range_midi": [57, 72]
+          },
+          "vocal_guide": {
+            "active_variation_id": "var_c2",
+            "active_layer_id": "stutter_throw",
+            "guide_synth_mode": "auto_duck",
+            "guide_synth_timbre": "warm_hybrid",
+            "cue_tone_enabled": true,
+            "cue_tone_mode": "root_plus_start",
+            "harmony_preview_mode": "target_plus_ghost_lead",
+            "lead_ref_gain_db": -6.0,
+            "show_ghost_lead_visual": true,
+            "variations": [{
+              "id": "var_c2",
+              "name": "C2",
+              "layers": [{
+                "id": "lead",
+                "role": "lead",
+                "phrases": [{
+                  "id": "p_lead",
+                  "section": "chorus",
+                  "bar": 9,
+                  "bars": 2.0,
+                  "syllables": [
+                    {"text":"glow","word_idx":0,"p_center_beat":32.0,"duration_beats":1.0,"midi_pitch":62,"vowel":"OW"},
+                    {"text":"-","word_idx":0,"p_center_beat":33.0,"duration_beats":1.0,"midi_pitch":60,"is_melisma":true}
+                  ]
+                }]
+              },{
+                "id": "stutter_throw",
+                "role": "stutter_throw",
+                "source_mode": "dsp_chop",
+                "fx_cue": "freeze_1_8_1_16_1_32_dry",
+                "dry_cut_ms": 0,
+                "phrases": [{
+                  "id": "p_st",
+                  "section": "drop",
+                  "bar": 10,
+                  "bars": 0.5,
+                  "bounce_kind": "stutter_throw",
+                  "parent_phrase_id": "p_lead",
+                  "role_badge": "STUTTER",
+                  "syllables": [
+                    {"text":"b-","word_idx":0,"p_center_beat":36.0,"duration_beats":0.125,"midi_pitch":60,"is_stutter_hit":true,"rhyme_key":"ER1 N"},
+                    {"text":"b-","word_idx":1,"p_center_beat":36.125,"duration_beats":0.125,"midi_pitch":60,"is_stutter_hit":true},
+                    {"text":"burn","word_idx":2,"p_center_beat":36.25,"duration_beats":0.5,"midi_pitch":62,"is_bounce_answer":true}
+                  ]
+                }]
+              }]
+            }]
+          }
+        })";
+        bool c2_deser = deserialize_session_json_str(c2, nested_json, true);
+        // Preload fake stereo backing, then push lazy_audio=true with SAME backing_path -> MUST survive (P0-4)!
+        c2.backing_l.assign(4800, 0.25f);
+        c2.backing_r.assign(4800, -0.25f);
+        c2.backing_audio.assign(4800, 0.0f);
+        bool c2_keep = deserialize_session_json_str(c2, nested_json, true);
+        const VocalLayer* st_ly = c2.vocal_guide.find_layer("var_c2", "stutter_throw");
+        const VocalLayer* ld_ly = c2.vocal_guide.find_layer("var_c2", "lead");
+        bool schema_ok = c2_deser && c2_keep &&
+            c2.vocal_profile.floor_midi == 43 &&
+            c2.vocal_profile.moderate_ceiling_midi == 62 &&
+            c2.vocal_profile.sweet_ceiling_midi == 62 &&
+            c2.vocal_profile.passaggio_midi == 63 &&
+            c2.vocal_profile.belt_ceiling_midi == 65 &&
+            c2.vocal_profile.volume_preference == "house_friendly_moderate" &&
+            c2.chords_by_bar.size() == 2 && c2.chords_by_bar[0].first == 9 && c2.chords_by_bar[0].second == "Bbmaj9" &&
+            c2.backing_l.size() == 4800 && c2.backing_r.size() == 4800 &&
+            c2.vocal_guide.guide_synth_timbre == GuideSynthTimbre::WarmHybrid &&
+            c2.vocal_guide.cue_tone_enabled && c2.vocal_guide.cue_tone_mode == "root_plus_start" &&
+            c2.vocal_guide.show_ghost_lead_visual &&
+            ld_ly && !ld_ly->phrases.empty() && ld_ly->phrases[0].syllables.size() == 2 &&
+            ld_ly->phrases[0].syllables[1].text == "-" && ld_ly->phrases[0].syllables[1].is_melisma &&
+            st_ly && !st_ly->phrases.empty() && std::fabs(st_ly->phrases[0].bars - 0.5) < 1e-4 &&
+            st_ly->phrases[0].bounce_kind == "stutter_throw" &&
+            st_ly->phrases[0].role_badge == "STUTTER" &&
+            st_ly->phrases[0].syllables.size() == 3 &&
+            st_ly->phrases[0].syllables[0].text == "b-" &&
+            st_ly->phrases[0].syllables[1].text == "b-" &&
+            st_ly->phrases[0].syllables[2].text == "burn";
+        // Verify house_friendly_moderate ceiling-safe harmony routes +3rd on D4 (62) -> harm_lo3!
+        bool mod_harm_ok = generate_ceiling_safe_layer_in_guide(c2, "harm_hi3");
+        bool routed_down = false;
+        if (const VocalVariation* v = c2.vocal_guide.active_variation()) {
+            for (const auto& ly : v->layers) {
+                if (ly.id == "harm_lo3") {
+                    routed_down = true;
+                    for (const auto& ph : ly.phrases) {
+                        for (const auto& sy : ph.syllables) {
+                            if (sy.midi_pitch > 62.05f) routed_down = false;
+                        }
+                    }
+                }
+            }
+        }
+        check_assert(schema_ok && mod_harm_ok && routed_down,
+                     "Cycle 2 schema v3.1 round-trip: D4 profile, double bars, stutter/melisma, backing survival & moderate harm_hi3->harm_lo3");
+
+        // 2) AudioPreviewEngine: WarmHybrid + CueTone + Hysteresis Duck + Stereo Backing auto-mute when slaved to Bitwig
+        Session ap_s;
+        ap_s.bpm = 120.0;
+        ap_s.view_mode = ViewMode::SingGuide;
+        ap_s.backing_muted = false;
+        ap_s.backing_gain_db = 0.0f;
+        ap_s.backing_start_beat = 0.0;
+        ap_s.backing_l.assign(48000 * 4, 0.30f);
+        ap_s.backing_r.assign(48000 * 4, -0.30f);
+        ap_s.backing_audio.assign(48000 * 4, 0.0f);
+        VocalVariation vv; vv.id = "v1"; vv.name = "V1";
+        VocalLayer ll; ll.id = "lead"; ll.role = "lead";
+        VocalPhrase ph1; ph1.id = "p1"; ph1.bar = 1; ph1.bars = 1.0;
+        VocalSyllable sy1; sy1.text = "stay"; sy1.p_center_beat = 0.0; sy1.duration_beats = 2.0; sy1.midi_pitch = 55.0f; sy1.vowel = "EY";
+        ph1.syllables.push_back(sy1);
+        ll.phrases.push_back(ph1);
+        vv.layers.push_back(ll);
+        ap_s.vocal_guide.variations.push_back(vv);
+        ap_s.vocal_guide.active_variation_id = "v1";
+        ap_s.vocal_guide.active_layer_id = "lead";
+        ap_s.vocal_guide.guide_synth_mode = GuideSynthMode::AutoDuck;
+        ap_s.vocal_guide.guide_synth_timbre = GuideSynthTimbre::WarmHybrid;
+        ap_s.vocal_guide.guide_gain_db = 0.0f;
+        ap_s.vocal_guide.cue_tone_enabled = true;
+        ap_s.vocal_guide.cue_tone_mode = "start_note";
+        std::mutex ap_m;
+        AudioPreviewEngine ap;
+        ap.init(false, "/nova-align-sync-c2-qa-unit");
+        ap.attach_session(&ap_s, &ap_m);
+        ap.play();
+        float st_buf[512 * 2]{};
+        ap.render_stereo_block(st_buf, 512);
+        // Standalone stereo backing must have L != R!
+        float max_lr_diff = 0.0f;
+        for (int i = 0; i < 512; ++i) max_lr_diff = std::max(max_lr_diff, std::fabs(st_buf[i * 2] - st_buf[i * 2 + 1]));
+        // Hysteresis duck test: feed -23 dBFS (0.0707 RMS) -> engages; drop to -36 dBFS (0.0158) -> MUST stay engaged!
+        std::vector<float> hot_mic(1024, 0.0707f);
+        ap.pitch_tracker().push_samples(hot_mic.data(), 1024, 0.0, 0.0);
+        ap.render_stereo_block(st_buf, 512);
+        bool engaged_hot = ap.is_duck_engaged();
+        std::vector<float> mid_mic(1024, 0.0158f); // -36 dBFS inside -34/-39 hysteresis band!
+        ap.pitch_tracker().push_samples(mid_mic.data(), 1024, 0.0, 0.0);
+        ap.render_stereo_block(st_buf, 512);
+        bool held_hyst = ap.is_duck_engaged();
+        // Verify standalone cue tone triggers on Beat 3 of 4-beat count-in
+        ap.stop();
+        ap.set_pre_roll_click_enabled(false);
+        ap.trigger_standalone_count_in(4);
+        ap.play();
+        float ci_peak_beat3 = 0.0f;
+        for (int blk = 0; blk < 200; ++blk) { // ~2.1s @ 120 BPM (covers Beat 0..4!)
+            ap.render_stereo_block(st_buf, 512);
+            double t_s = (blk * 512.0) / 48000.0;
+            if (t_s >= 1.55 && t_s <= 1.80) {
+                for (int i = 0; i < 512; ++i) ci_peak_beat3 = std::max(ci_peak_beat3, std::fabs(st_buf[i * 2]));
+            }
+        }
+        // Verify stereo backing auto-mutes when slaved_to_bw == true
+        ap.stop();
+        bool bw_bed_muted = true;
+        if (AlignSharedSync* shm = ap.shared_sync()) {
+            auto ns_now = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+            shm->clap_connected.store(1u, std::memory_order_release);
+            shm->bw_heartbeat_ns.store(ns_now, std::memory_order_release);
+            shm->bw_playing.store(1u, std::memory_order_release);
+            shm->bw_bpm.store(120.0, std::memory_order_relaxed);
+            shm->bw_song_pos_beats.store(20.0, std::memory_order_relaxed); // silence in guide!
+            ap_s.backing_l.assign(48000 * 16, 0.40f);
+            ap_s.backing_r.assign(48000 * 16, -0.40f);
+            ap.render_stereo_block(st_buf, 512);
+            float bw_lr = 0.0f;
+            for (int i = 0; i < 512; ++i) bw_lr = std::max(bw_lr, std::fabs(st_buf[i * 2] - st_buf[i * 2 + 1]));
+            bw_bed_muted = (bw_lr < 1e-4f);
+            shm->bw_playing.store(0u, std::memory_order_release);
+            shm->clap_connected.store(0u, std::memory_order_release);
+        }
+        ap.shutdown();
+        check_assert(max_lr_diff > 0.1f && engaged_hot && held_hyst && ci_peak_beat3 > 0.02f && bw_bed_muted,
+                     "Cycle 2 AudioPreviewEngine: stereo bed, -34/-39 dBFS hysteresis duck, Beat-3 cue tone & BW auto-mute");
+
+        // 3) Cycle 3: display_text / phonetic_slice / source_word / adlib_kind round-trip & clean pill display
+        Session c3;
+        const std::string c3_json = R"({
+          "schema": "nova.align.session.v3",
+          "schema_rev": "3.1",
+          "bpm": 134.0,
+          "vocal_guide": {
+            "active_variation_id": "v3c",
+            "active_layer_id": "stutter_throw",
+            "variations": [{
+              "id": "v3c",
+              "name": "C3",
+              "layers": [{
+                "id": "stutter_throw",
+                "role": "stutter_throw",
+                "phrases": [{
+                  "id": "p_q",
+                  "section": "drop",
+                  "bar": 10,
+                  "bars": 0.5,
+                  "bounce_kind": "stutter_throw",
+                  "role_badge": "STUTTER",
+                  "adlib_kind": "hook_echo",
+                  "syllables": [
+                    {"text":"q-","display_text":"q-","phonetic_slice":"K Y UW1","source_word":"queue","word_idx":0,"p_center_beat":36.0,"duration_beats":0.125,"midi_pitch":60,"is_stutter_hit":true},
+                    {"text":"q-","display_text":"q-","phonetic_slice":"K Y UW1","source_word":"queue","word_idx":0,"p_center_beat":36.125,"duration_beats":0.125,"midi_pitch":60,"is_stutter_hit":true},
+                    {"text":"queue","display_text":"queue","phonetic_slice":"K Y UW1","source_word":"queue","word_idx":0,"p_center_beat":36.25,"duration_beats":0.25,"midi_pitch":62,"is_stutter_hit":true}
+                  ]
+                }]
+              }]
+            }]
+          }
+        })";
+        bool c3_ok = deserialize_session_json_str(c3, c3_json, true);
+        std::string c3_ser = serialize_session_v3_json(c3, false);
+        Session c3_rt;
+        bool c3_rt_ok = deserialize_session_json_str(c3_rt, c3_ser, true);
+        const VocalLayer* c3_ly = c3_rt.vocal_guide.find_layer("v3c", "stutter_throw");
+        bool pill_clean = false;
+        if (c3_ly && !c3_ly->phrases.empty() && c3_ly->phrases[0].syllables.size() == 3) {
+            const auto& ph = c3_ly->phrases[0];
+            std::string p0 = format_pitch_pill_syllable(ph, 0);
+            std::string p2 = format_pitch_pill_syllable(ph, 2);
+            pill_clean = (ph.adlib_kind == "hook_echo") &&
+                         (std::fabs(ph.bars - 0.5) < 1e-4) &&
+                         (p0 == "q-") && (p2 == "queue") &&
+                         (ph.syllables[0].phonetic_slice == "K Y UW1") &&
+                         (ph.syllables[0].source_word == "queue") &&
+                         (p0.find("UW") == std::string::npos);
+        }
+        check_assert(c3_ok && c3_rt_ok && pill_clean,
+                     "Cycle 3 pass-through: display_text/phonetic_slice/source_word/adlib_kind round-trip & clean pill display");
+
+        // 4) Cycle 4: ooh_ah_pad velvet tail (-9.5 dB, FormantWarm) & 2-3w formant_echo clean preview
+        auto render_layer_peak = [](const std::string& lid, const std::string& role,
+                                    const std::vector<VocalSyllable>& syls) -> std::pair<float, float> {
+            Session s;
+            s.bpm = 132.0;
+            s.view_mode = ViewMode::SingGuide;
+            s.backing_muted = true;
+            s.vocal_guide.active_variation_id = "v4";
+            s.vocal_guide.active_layer_id = lid;
+            s.vocal_guide.guide_synth_mode = GuideSynthMode::AlwaysOn;
+            s.vocal_guide.guide_synth_timbre = GuideSynthTimbre::WarmHybrid;
+            s.vocal_guide.guide_gain_db = 0.0f;
+            s.vocal_guide.cue_tone_enabled = false;
+            s.vocal_guide.harmony_preview_mode = HarmonyPreviewMode::TargetOnly;
+            VocalVariation vv;
+            vv.id = "v4";
+            VocalLayer vl;
+            vl.id = lid;
+            vl.role = role;
+            VocalPhrase ph;
+            ph.id = "p0";
+            ph.bar = 1;
+            ph.bars = 2.0;
+            ph.syllables = syls;
+            vl.phrases.push_back(ph);
+            vv.layers.push_back(vl);
+            s.vocal_guide.variations.push_back(vv);
+
+            std::mutex mtx;
+            AudioPreviewEngine eng;
+            eng.init(false, "/nova-align-sync-c4-qa-unit");
+            eng.attach_session(&s, &mtx);
+            eng.sync_guide_state_from_session(s.vocal_guide);
+            eng.play();
+            const int blk = 512, blocks = 96; // ~1.02s @ 48 kHz
+            std::vector<float> buf(static_cast<size_t>(blk * 2), 0.0f);
+            float pk = 0.0f, max_step = 0.0f, prev = 0.0f;
+            for (int b = 0; b < blocks; ++b) {
+                eng.render_stereo_block(buf.data(), blk);
+                for (int i = 0; i < blk; ++i) {
+                    float m = 0.5f * (buf[i * 2] + buf[i * 2 + 1]);
+                    pk = std::max(pk, std::fabs(m));
+                    max_step = std::max(max_step, std::fabs(m - prev));
+                    prev = m;
+                }
+            }
+            eng.stop();
+            eng.shutdown();
+            return {pk, max_step};
+        };
+        VocalSyllable s_lead; s_lead.text = "stay"; s_lead.p_center_beat = 0.0; s_lead.duration_beats = 2.0; s_lead.midi_pitch = 62.0f; s_lead.vowel = "AH";
+        VocalSyllable e1; e1.text = "just"; e1.p_center_beat = 0.0; e1.duration_beats = 0.5; e1.midi_pitch = 58.0f; e1.vowel = "AH";
+        VocalSyllable e2; e2.text = "one";  e2.p_center_beat = 0.5; e2.duration_beats = 0.5; e2.midi_pitch = 60.0f; e2.vowel = "AH";
+        VocalSyllable e3; e3.text = "stop"; e3.p_center_beat = 1.0; e3.duration_beats = 0.75; e3.midi_pitch = 62.0f; e3.vowel = "AH";
+        auto pk_lead = render_layer_peak("lead", "lead", {s_lead});
+        auto pk_ooh  = render_layer_peak("ooh_ah_pad", "ooh_ah_pad", {s_lead});
+        auto pk_echo = render_layer_peak("formant_echo", "formant_echo", {e1, e2, e3});
+        float ooh_ratio = pk_ooh.first / std::max(1e-5f, pk_lead.first);
+        std::ostringstream c4_ss;
+        c4_ss << std::fixed << std::setprecision(3)
+              << "lead_pk=" << pk_lead.first << " ooh_pk=" << pk_ooh.first << " ratio=" << ooh_ratio
+              << " echo_pk=" << pk_echo.first << " echo_step=" << pk_echo.second;
+        check_assert(pk_lead.first > 0.15f && pk_ooh.first > 0.03f &&
+                     ooh_ratio >= 0.15f && ooh_ratio <= 0.55f &&
+                     pk_echo.first > 0.10f && pk_echo.second < 0.20f,
+                     "Cycle 4 preview: ooh_ah_pad velvet tail attenuated (-9.5 dB) & 2-3w formant_echo click-free",
+                     c4_ss.str());
+
+        // 5) Cycle 5: BITWIG_AGENT_PORT reachability check on unreachable isolated port (never hits live :61172!)
+        const char* prev_port = std::getenv("BITWIG_AGENT_PORT");
+        std::string saved_port = prev_port ? prev_port : "";
+        setenv("BITWIG_AGENT_PORT", "61199", 1);
+        double unused_bpm = 0.0;
+        bool isolated_unreachable = !is_bitwig_agent_reachable() && !query_bitwig_tempo(unused_bpm, 200);
+        if (prev_port) setenv("BITWIG_AGENT_PORT", saved_port.c_str(), 1);
+        else unsetenv("BITWIG_AGENT_PORT");
+        check_assert(isolated_unreachable,
+                     "Cycle 5 BITWIG_AGENT_PORT override isolates TCP probe off live :61172");
     }
 
     std::cout << "\n=================================================================\n";

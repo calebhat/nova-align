@@ -75,15 +75,32 @@ enum class GuideSynthTimbre : int32_t {
     FormantWarm = 0,
     FormantBright = 1,
     SoftBell = 2,
+    WarmHybrid = 3,
+};
+
+enum class HarmonyPreviewMode : int32_t {
+    TargetOnly = 0,
+    TargetPlusGhostLead = 1,
+    LeadOnly = 2,
+    IntervalCue = 3,
 };
 
 // ---------------------------------------------------------------------------
-// SingGuide Vocal Chart, Mic Coaching & Diagnostics Types (v3)
+// SingGuide Vocal Chart, Mic Coaching & Diagnostics Types (v3 / rev 3.1)
 // ---------------------------------------------------------------------------
 struct VocalProfile {
-    int floor_midi = 45;          // A2
-    int sweet_ceiling_midi = 65;  // F4 (default vocal chorus power ceiling)
-    int hard_ceiling_midi = 67;   // G4 (brief climax accent hard cap)
+    std::string name = "house_friendly_moderate";
+    std::string volume_preference = "house_friendly_moderate";
+    bool measured = true;
+    int floor_midi = 43;             // G2 (measured chest floor)
+    int verse_ceiling_midi = 56;     // Ab3
+    int moderate_ceiling_midi = 62;  // D4 (house_friendly_moderate default chorus cap!)
+    int sweet_ceiling_midi = 62;     // D4 in moderate mode (F4=65 when loud_belt unlocked)
+    int passaggio_midi = 63;         // Eb4
+    int belt_ceiling_midi = 65;      // F4 (loud-belt max)
+    int hard_ceiling_midi = 65;      // F4 in moderate mode (G4=67 when loud_belt unlocked)
+    int falsetto_min_midi = 57;      // A3
+    int falsetto_max_midi = 72;      // C5
 };
 
 struct MicCoaching {
@@ -114,27 +131,45 @@ struct VocalSyllable {
     bool vibrato_target = false;
     float breath_after_beats = 0.0f;
     std::string vowel_mod_hint;        // e.g. "hold EH core 90%, snap Y glide late"
+    std::string rhyme_key;
+    std::string arpabet;
+    std::string layer_role;            // canonical role: lead | double_l | adlib_bounce | stutter_throw | formant_echo ...
+    bool is_stutter_hit = false;       // Exempts repeated fragments ("b-","b-","burn") from merger!
+    bool is_melisma = false;           // Exempts melisma ("-") continuations from collapse!
+    bool is_content_word = true;
+    bool is_bounce_answer = false;
+    std::string display_text;          // Clean orthographic pill label (never raw ARPAbet!)
+    std::string phonetic_slice;        // ARPAbet onset/slice for stutter bursts (e.g. "K Y UW1", "S T")
+    std::string source_word;           // Full intact English source word (e.g. "queue", "dial")
 };
 
 struct VocalPhrase {
     std::string id;
     std::string section = "verse";     // verse | pre_chorus | chorus | bridge | drop | outro
     int bar = 1;
-    int bars = 2;
+    double bars = 2.0;                 // Supports 0.5-bar stutter throws, 1.5-bar pickups & fractional bounce answers!
     std::string entry_class = "on_beat_1"; // on_beat_1 | after_beat_1 | pickup
     std::string contour = "arch";
     std::string lyric_display;
+    std::string bounce_kind;           // "" | "lead_call" | "double" | "velvet_bloom" | "vocal_answer" | "stutter_throw" | "formant_echo" | "fakeout_hook" | "reverse_swell"
+    std::string parent_phrase_id;
+    std::string role_badge;            // e.g. "ADLIB" | "STUTTER" | "ECHO" | "FAKEOUT" | "SWELL"
+    std::string adlib_kind;            // "" | "interjection" | "hook_echo" | "imperative"
     MicCoaching mic_coaching;
     std::vector<VocalSyllable> syllables;
 };
 
 struct VocalLayer {
-    std::string id = "lead";           // lead | double_l | double_r | harm_lo3 | harm_hi3 | oohs | counter | sweeps
+    std::string id = "lead";           // lead | double_l | double_r | harm_lo3 | harm_hi3 | harm_oct | ooh_ah_pad | adlib_bounce | stutter_throw | formant_echo | fakeout_hook | reverse_swell
     std::string role = "lead";
     std::string name = "Main Lead";
     float default_pan = 0.0f;
     float default_gain_db = 0.0f;
     std::string delivery = "sung_chest_mix"; // sung_chest_mix | whisper | falsetto | ooh_ah_pad | sweep | gang_shout
+    std::string source_mode;           // live_take | nova_align_gen | dsp_chop
+    std::string fx_cue;
+    int dry_cut_ms = -1;
+    int trigger_pocket_bar = 0;
     bool muted = false;
     bool solo = false;
     bool ghost_overlay = false;
@@ -172,8 +207,15 @@ struct VocalGuide {
     std::string active_layer_id = "lead";
     GuideSynthMode guide_synth_mode = GuideSynthMode::AutoDuck;
     GuideSynthMode last_active_guide_mode = GuideSynthMode::AutoDuck;
-    GuideSynthTimbre guide_synth_timbre = GuideSynthTimbre::FormantWarm;
-    float guide_gain_db = 0.0f;
+    GuideSynthTimbre guide_synth_timbre = GuideSynthTimbre::WarmHybrid;
+    float guide_gain_db = -6.0f;
+    bool cue_tone_enabled = true;
+    std::string cue_tone_mode = "start_note"; // "start_note" | "root_plus_start" | "off"
+    float cue_tone_gain_db = -9.0f;
+    float guide_duck_floor_db = -10.0f;
+    HarmonyPreviewMode harmony_preview_mode = HarmonyPreviewMode::TargetPlusGhostLead;
+    float lead_ref_gain_db = -6.0f;
+    bool show_ghost_lead_visual = true; // Decoupled from audio Guide Pitch ON/OFF!
     float zoom_bars = 4.0f;            // Persisted SingGuide phrase zoom window (1.5..12.0 bars)
     float tolerance_cents = 35.0f;
     bool hear_lead_on_harmony = true;
@@ -585,11 +627,20 @@ struct Session {
     std::vector<float> master_comp_audio;
     std::string master_comp_wav_path;
 
-    // Backing Instrumental Reference Track (previewed for standalone context, NEVER exported!)
+    // Backing Instrumental Reference Track (stereo planar previewed for standalone context, NEVER exported!)
+    // `backing_audio` stores mono sum in sync for legacy waveform drawing & backwards compatibility.
     std::string backing_path;
     std::vector<float> backing_audio;
+    std::vector<float> backing_l;
+    std::vector<float> backing_r;
+    double backing_start_beat = 0.0;
+    std::string backing_hash_16;
     float backing_gain_db = -6.0f;
     bool backing_muted = false;
+
+    // Song chord progression (bar 1-based -> chord symbol)
+    std::vector<std::pair<int, std::string>> chords_by_bar;
+    std::vector<std::string> chords;
 };
 
 inline const char* track_mode_name(TrackMode tm) {
@@ -658,9 +709,19 @@ inline const char* guide_synth_mode_name(GuideSynthMode m) {
 
 inline const char* guide_synth_timbre_name(GuideSynthTimbre t) {
     switch (t) {
+        case GuideSynthTimbre::WarmHybrid: return "warm_hybrid";
         case GuideSynthTimbre::FormantBright: return "formant_bright";
         case GuideSynthTimbre::SoftBell: return "soft_bell";
         default: return "formant_warm";
+    }
+}
+
+inline const char* harmony_preview_mode_name(HarmonyPreviewMode m) {
+    switch (m) {
+        case HarmonyPreviewMode::TargetOnly: return "target_only";
+        case HarmonyPreviewMode::LeadOnly: return "lead_only";
+        case HarmonyPreviewMode::IntervalCue: return "interval_cue";
+        default: return "target_plus_ghost_lead";
     }
 }
 

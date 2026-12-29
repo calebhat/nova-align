@@ -371,6 +371,7 @@ private:
     float sg_zoom_bars_ = 4.0f; // Default 4 full bars (16 beats) phrase window!
     RectF sg_highway_rect_{};
     RectF sg_guide_vol_rect_{};
+    RectF sg_bed_vol_rect_{};
     bool sg_guide_vol_dirty_save_ = false;
     bool sg_prefs_dirty_save_ = false;
     std::string active_comp_layer_ = "lead";

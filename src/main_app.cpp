@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -153,7 +154,18 @@ std::vector<std::string> extract_json_str_array(const std::string& json, const s
     return out;
 }
 
-// Cue Bitwig transport loop over :61172 native TCP NDJSON (non-blocking / quick timeout)
+int resolve_main_app_bitwig_port() {
+    if (const char* env_port = std::getenv("BITWIG_AGENT_PORT"); env_port && env_port[0] != '\0') {
+        char* endp = nullptr;
+        long v = std::strtol(env_port, &endp, 10);
+        if (endp != env_port && *endp == '\0' && v >= 1 && v <= 65535) {
+            return static_cast<int>(v);
+        }
+    }
+    return 61172;
+}
+
+// Cue Bitwig transport loop over $BITWIG_AGENT_PORT (default 61172) protocol 0.5 NDJSON
 void cue_bitwig_transport_loop(double start_beat, double end_beat) {
     if (end_beat <= start_beat) return;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -166,7 +178,7 @@ void cue_bitwig_transport_loop(double start_beat, double end_beat) {
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(61172);
+    addr.sin_port = htons(static_cast<uint16_t>(resolve_main_app_bitwig_port()));
     inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
     if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
         close(fd);
@@ -174,10 +186,10 @@ void cue_bitwig_transport_loop(double start_beat, double end_beat) {
     }
     std::ostringstream req;
     req << std::fixed << std::setprecision(4)
-        << "{\"jsonrpc\":\"2.0\",\"id\":9101,\"method\":\"transport.set\",\"params\":{"
+        << "{\"protocol\":\"0.5\",\"id\":\"9101\",\"method\":\"transport.set\",\"params\":{"
         << "\"loopEnabled\":true,\"loop\":{\"start\":" << start_beat
         << ",\"length\":" << (end_beat - start_beat)
-        << "},\"position\":" << start_beat << "}}\n";
+        << "},\"position\":" << start_beat << "},\"timeoutMs\":2000}\n";
     std::string payload = req.str();
     ssize_t w = send(fd, payload.data(), payload.size(), MSG_NOSIGNAL);
     (void)w;
@@ -274,16 +286,26 @@ private:
         if (cmd == "status") {
             std::lock_guard<std::mutex> lk(mtx_);
             std::ostringstream oss;
+            const bool bg_loaded = (!sess_.backing_l.empty() || !sess_.backing_audio.empty());
             oss << "{\"ok\":true,\"takes\":" << sess_.takes.size()
                 << ",\"bpm\":" << sess_.bpm
                 << ",\"key\":\"" << note_name_pc(sess_.key_root_pc) << " " << scale_name(sess_.scale_kind)
                 << "\",\"view_mode\":\"" << view_mode_name(sess_.view_mode)
                 << "\",\"active_variation_id\":\"" << json_escape(sess_.vocal_guide.active_variation_id)
                 << "\",\"active_layer_id\":\"" << json_escape(sess_.vocal_guide.active_layer_id)
-                << "\",\"variations\":" << sess_.vocal_guide.variations.size()
+                << "\",\"guide_synth_mode\":\"" << guide_synth_mode_name(sess_.vocal_guide.guide_synth_mode)
+                << "\",\"guide_synth_timbre\":\"" << guide_synth_timbre_name(sess_.vocal_guide.guide_synth_timbre)
+                << "\",\"guide_gain_db\":" << sess_.vocal_guide.guide_gain_db
+                << ",\"harmony_preview_mode\":\"" << harmony_preview_mode_name(sess_.vocal_guide.harmony_preview_mode)
+                << "\",\"cue_tone_enabled\":" << (sess_.vocal_guide.cue_tone_enabled ? "true" : "false")
+                << ",\"variations\":" << sess_.vocal_guide.variations.size()
                 << ",\"redo_overlays\":" << sess_.vocal_guide.active_redo_overlays.size()
                 << ",\"capture_armed\":" << ((audio_ && audio_->capture_armed()) ? "true" : "false")
-                << ",\"backing_loaded\":" << (!sess_.backing_audio.empty() ? "true" : "false")
+                << ",\"backing_loaded\":" << (bg_loaded ? "true" : "false")
+                << ",\"backing_path\":\"" << json_escape(sess_.backing_path)
+                << "\",\"backing_start_beat\":" << sess_.backing_start_beat
+                << ",\"backing_gain_db\":" << sess_.backing_gain_db
+                << ",\"backing_muted\":" << (sess_.backing_muted ? "true" : "false")
                 << ",\"comp_slices\":" << sess_.comp_slices.size()
                 << ",\"session_file\":\"" << json_escape(sess_.session_file) << "\""
                 << ",\"return_mode\":\""
@@ -300,10 +322,22 @@ private:
             std::string err;
             {
                 std::lock_guard<std::mutex> lk(mtx_);
+                // P0-1: support flat vocal_guide, nested guide.vocal_guide, and full nova.align.session.v3 wrappers!
+                std::string g_sub = extract_json_sub(raw, "guide");
                 std::string vg_sub = extract_json_sub(raw, "vocal_guide");
-                if (vg_sub.empty()) vg_sub = extract_json_sub(raw, "guide");
+                if (vg_sub.empty() && !g_sub.empty()) {
+                    std::string inner_vg = extract_json_sub(g_sub, "vocal_guide");
+                    vg_sub = inner_vg.empty() ? g_sub : inner_vg;
+                }
                 if (vg_sub.empty()) vg_sub = raw;
-                ok = deserialize_vocal_guide_json_str(sess_.vocal_guide, vg_sub, &err);
+                // If full session object was sent, parse session metadata safely (preserving loaded stereo backing!)
+                if (!g_sub.empty() && g_sub.find("\"vocal_guide\"") != std::string::npos) {
+                    ok = deserialize_session_json_str(sess_, g_sub, true, &err);
+                } else if (raw.find("\"chords_by_bar\"") != std::string::npos || raw.find("\"vocal_profile\"") != std::string::npos) {
+                    ok = deserialize_session_json_str(sess_, raw, true, &err);
+                } else {
+                    ok = deserialize_vocal_guide_json_str(sess_.vocal_guide, vg_sub, &err);
+                }
                 double b = extract_json_double(raw, "bpm", 0.0);
                 if (b > 20.0 && b <= 300.0) sess_.bpm = b;
                 if (raw.find("\"key_root_pc\"") != std::string::npos) {
@@ -321,6 +355,57 @@ private:
             if (ok) push_shm_after_edit();
             return std::string("{\"ok\":") + (ok ? "true" : "false") +
                    (err.empty() ? "" : (",\"error\":\"" + json_escape(err) + "\"")) + "}\n";
+        }
+        if (cmd == "backing.load") {
+            std::string bpath = extract_json_string(raw, "path");
+            if (bpath.empty()) bpath = extract_json_string(raw, "backing_path");
+            double start_b = extract_json_double(raw, "start_beat", 0.0);
+            float gdb = static_cast<float>(extract_json_double(raw, "gain_db", -6.0));
+            if (bpath.empty()) return "{\"ok\":false,\"error\":\"missing_path\"}\n";
+            std::string err;
+            bool ok = false;
+            size_t frames = 0;
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                ok = load_backing_track_stereo(sess_, bpath, start_b, gdb, true, &err);
+                frames = sess_.backing_l.size();
+                if (ok && ui_) ui_->set_status("Loaded stereo track bed -> " + std::filesystem::path(bpath).filename().string());
+            }
+            if (ok) push_shm_after_edit();
+            if (!ok) return "{\"ok\":false,\"error\":\"" + json_escape(err.empty() ? "load_failed" : err) + "\"}\n";
+            std::ostringstream os;
+            os << "{\"ok\":true,\"path\":\"" << json_escape(bpath)
+               << "\",\"frames\":" << frames
+               << ",\"channels\":2"
+               << ",\"start_beat\":" << start_b
+               << ",\"gain_db\":" << gdb << "}\n";
+            return os.str();
+        }
+        if (cmd == "backing.set_mix") {
+            bool has_en = (raw.find("\"enabled\"") != std::string::npos);
+            bool has_mu = (raw.find("\"muted\"") != std::string::npos);
+            bool has_gdb = (raw.find("\"gain_db\"") != std::string::npos);
+            bool has_sb = (raw.find("\"start_beat\"") != std::string::npos);
+            bool muted_out = false;
+            float gdb_out = -6.0f;
+            double sb_out = 0.0;
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (has_en) sess_.backing_muted = !extract_json_bool(raw, "enabled", true);
+                else if (has_mu) sess_.backing_muted = extract_json_bool(raw, "muted", false);
+                if (has_gdb) sess_.backing_gain_db = std::clamp(static_cast<float>(extract_json_double(raw, "gain_db", sess_.backing_gain_db)), -36.0f, 12.0f);
+                if (has_sb) sess_.backing_start_beat = extract_json_double(raw, "start_beat", sess_.backing_start_beat);
+                muted_out = sess_.backing_muted;
+                gdb_out = sess_.backing_gain_db;
+                sb_out = sess_.backing_start_beat;
+            }
+            push_shm_after_edit();
+            std::ostringstream os;
+            os << "{\"ok\":true,\"enabled\":" << (!muted_out ? "true" : "false")
+               << ",\"muted\":" << (muted_out ? "true" : "false")
+               << ",\"gain_db\":" << gdb_out
+               << ",\"start_beat\":" << sb_out << "}\n";
+            return os.str();
         }
         if (cmd == "guide.from_audio") {
             std::string wav_path = extract_json_string(raw, "wav_path");
@@ -592,6 +677,15 @@ private:
             std::string vm = extract_json_string(raw, "view_mode");
             if (vm.empty()) vm = extract_json_string(raw, "active_view");
             std::string gsm = extract_json_string(raw, "guide_synth_mode");
+            std::string gst = extract_json_string(raw, "guide_synth_timbre");
+            std::string hpm = extract_json_string(raw, "harmony_preview_mode");
+            std::string ctm = extract_json_string(raw, "cue_tone_mode");
+            bool has_cte = (raw.find("\"cue_tone_enabled\"") != std::string::npos);
+            bool cte_val = extract_json_bool(raw, "cue_tone_enabled", true);
+            bool has_lrg = (raw.find("\"lead_ref_gain_db\"") != std::string::npos);
+            float lrg_val = static_cast<float>(extract_json_double(raw, "lead_ref_gain_db", -6.0));
+            bool has_glv = (raw.find("\"show_ghost_lead_visual\"") != std::string::npos);
+            bool glv_val = extract_json_bool(raw, "show_ghost_lead_visual", true);
             bool has_hl = (raw.find("\"hear_lead\"") != std::string::npos);
             bool hl_val = extract_json_bool(raw, "hear_lead", true);
             bool has_cb = (raw.find("\"show_lyric_bounce\"") != std::string::npos);
@@ -607,6 +701,21 @@ private:
                 if (gsm == "off") sess_.vocal_guide.set_guide_synth_mode(GuideSynthMode::Off);
                 else if (gsm == "always_on") sess_.vocal_guide.set_guide_synth_mode(GuideSynthMode::AlwaysOn);
                 else if (gsm == "auto_duck") sess_.vocal_guide.set_guide_synth_mode(GuideSynthMode::AutoDuck);
+                if (gst == "warm_hybrid") sess_.vocal_guide.guide_synth_timbre = GuideSynthTimbre::WarmHybrid;
+                else if (gst == "formant_warm") sess_.vocal_guide.guide_synth_timbre = GuideSynthTimbre::FormantWarm;
+                else if (gst == "formant_bright") sess_.vocal_guide.guide_synth_timbre = GuideSynthTimbre::FormantBright;
+                else if (gst == "soft_bell") sess_.vocal_guide.guide_synth_timbre = GuideSynthTimbre::SoftBell;
+                if (hpm == "target_only") sess_.vocal_guide.harmony_preview_mode = HarmonyPreviewMode::TargetOnly;
+                else if (hpm == "target_plus_ghost_lead") sess_.vocal_guide.harmony_preview_mode = HarmonyPreviewMode::TargetPlusGhostLead;
+                else if (hpm == "lead_only") sess_.vocal_guide.harmony_preview_mode = HarmonyPreviewMode::LeadOnly;
+                else if (hpm == "interval_cue") sess_.vocal_guide.harmony_preview_mode = HarmonyPreviewMode::IntervalCue;
+                if (ctm == "start_note" || ctm == "root_plus_start" || ctm == "off") {
+                    sess_.vocal_guide.cue_tone_mode = ctm;
+                    sess_.vocal_guide.cue_tone_enabled = (ctm != "off");
+                }
+                if (has_cte) sess_.vocal_guide.cue_tone_enabled = cte_val;
+                if (has_lrg) sess_.vocal_guide.lead_ref_gain_db = std::clamp(lrg_val, -30.0f, 6.0f);
+                if (has_glv) sess_.vocal_guide.show_ghost_lead_visual = glv_val;
                 if (has_hl) sess_.vocal_guide.set_hear_lead_enabled(hl_val);
                 if (has_cb) sess_.vocal_guide.show_lyric_bounce = cb_val;
                 if (audio_) audio_->sync_guide_state_from_session(sess_.vocal_guide);
@@ -725,8 +834,9 @@ private:
         if (cmd == "export.to_bitwig") {
             auto layers = extract_json_str_array(raw, "layers");
             bool apply_mm = extract_json_bool(raw, "apply_mix_map", true);
+            bool reuse_fresh = extract_json_bool(raw, "reuse_fresh_lanes", false);
             std::lock_guard<std::mutex> lk(mtx_);
-            auto r = export_layers_to_bitwig(sess_, layers, apply_mm);
+            auto r = export_layers_to_bitwig(sess_, layers, apply_mm, reuse_fresh);
             if (ui_) ui_->set_status(r.message);
             return std::string("{\"ok\":") + (r.ok ? "true" : "false") +
                    ",\"tracks\":" + std::to_string(r.tracks_processed) +

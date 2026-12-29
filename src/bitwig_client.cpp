@@ -43,7 +43,18 @@ std::string to_lower_str(std::string s) {
     return s;
 }
 
-// Minimal NDJSON-over-TCP RPC call to bitwig-agent on 127.0.0.1:61172
+int resolve_bitwig_agent_port() {
+    if (const char* env_port = std::getenv("BITWIG_AGENT_PORT"); env_port && env_port[0] != '\0') {
+        char* endp = nullptr;
+        long v = std::strtol(env_port, &endp, 10);
+        if (endp != env_port && *endp == '\0' && v >= 1 && v <= 65535) {
+            return static_cast<int>(v);
+        }
+    }
+    return 61172;
+}
+
+// Minimal NDJSON-over-TCP RPC call to bitwig-agent on 127.0.0.1:$BITWIG_AGENT_PORT (default 61172)
 bool bitwig_rpc(const std::string& method, const std::string& params_json,
                 std::string& out_response, int timeout_ms = 8000) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -57,7 +68,7 @@ bool bitwig_rpc(const std::string& method, const std::string& params_json,
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(61172);
+    addr.sin_port = htons(static_cast<uint16_t>(resolve_bitwig_agent_port()));
     inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
 
     if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
@@ -67,9 +78,10 @@ bool bitwig_rpc(const std::string& method, const std::string& params_json,
 
     static int req_seq = 1;
     std::ostringstream req;
-    req << "{\"jsonrpc\":\"2.0\",\"id\":" << (req_seq++)
-        << ",\"method\":\"" << json_esc(method)
-        << "\",\"params\":" << (params_json.empty() ? "{}" : params_json) << "}\n";
+    req << "{\"protocol\":\"0.5\",\"id\":\"" << (req_seq++)
+        << "\",\"method\":\"" << json_esc(method)
+        << "\",\"params\":" << (params_json.empty() ? "{}" : params_json)
+        << ",\"timeoutMs\":" << timeout_ms << "}\n";
     std::string payload = req.str();
 
     size_t sent = 0;
@@ -122,8 +134,10 @@ std::string read_udp_bridge_token() {
 }
 
 // Lightweight Agent Bridge for Bitwig UDP 127.0.0.1:50701 RPC (used for Slot-0 delete_device & track arm cleanup!)
+// Guarded so isolated sandbox ports (BITWIG_AGENT_PORT != 61172) NEVER send UDP mutations to live Bitwig :50701!
 bool bitwig_udp_rpc(const std::string& method, const std::string& params_json,
                     std::string& out_response, int timeout_ms = 4000) {
+    if (resolve_bitwig_agent_port() != 61172) return false;
     std::string token = read_udp_bridge_token();
     if (token.empty()) return false;
 
@@ -258,7 +272,26 @@ std::string j_get_str(const std::string& json, const std::string& key, size_t st
     ++p;
     std::string out;
     while (p < json.size() && json[p] != '"') {
-        if (json[p] == '\\' && p + 1 < json.size()) ++p;
+        if (json[p] == '\\' && p + 1 < json.size()) {
+            ++p;
+            if (json[p] == 'u' && p + 4 < json.size()) {
+                unsigned int cp = 0;
+                bool ok = true;
+                for (int k = 1; k <= 4; ++k) {
+                    char h = json[p + k];
+                    cp <<= 4;
+                    if (h >= '0' && h <= '9') cp |= static_cast<unsigned int>(h - '0');
+                    else if (h >= 'a' && h <= 'f') cp |= static_cast<unsigned int>(10 + (h - 'a'));
+                    else if (h >= 'A' && h <= 'F') cp |= static_cast<unsigned int>(10 + (h - 'A'));
+                    else { ok = false; break; }
+                }
+                if (ok && cp > 0 && cp < 128) {
+                    out.push_back(static_cast<char>(cp));
+                    p += 5;
+                    continue;
+                }
+            }
+        }
         out.push_back(json[p++]);
     }
     return out;
@@ -433,31 +466,100 @@ bool import_wav_to_bitwig_arranger(const std::string& track_id, const std::strin
         }
     }
 
-    // Fallback: import into empty launcher slot (scene 4..15) then clips.copy to arranger start_beat
-    for (int scene_idx = 0; scene_idx < 16; ++scene_idx) {
-        std::ostringstream slot_ref;
-        slot_ref << "{\"kind\":\"slot\",\"track\":" << track_ref.str()
-                 << ",\"scene\":{\"kind\":\"scene\",\"index\":" << scene_idx << "}}";
-        std::ostringstream p_slot;
-        p_slot << "{\"to\":" << slot_ref.str()
-               << ",\"path\":\"" << json_esc(wav_path)
-               << "\",\"stretch\":\"raw\"}";
-        if (!bitwig_rpc("clips.import", p_slot.str(), resp, 15000)) continue;
-        if (resp.find("\"error\"") != std::string::npos) continue;
-
-        // Copy slot clip to arranger beat
-        std::ostringstream p_copy;
-        p_copy << "{\"from\":" << slot_ref.str()
-               << ",\"to\":{\"track\":" << track_ref.str()
-               << ",\"lane\":\"main\",\"start\":" << std::fixed << std::setprecision(6) << start_beat << "}}";
-        std::string copy_resp;
-        bool copied = bitwig_rpc("clips.copy", p_copy.str(), copy_resp, 10000) &&
-                      copy_resp.find("\"error\"") == std::string::npos;
-
-        // Clean up temporary launcher slot
-        std::string del_resp;
-        bitwig_rpc("clips.delete", "{\"target\":" + slot_ref.str() + "}", del_resp, 5000);
-        if (copied) return true;
+    // Protocol 0.5 launcher-slot flow: query launcher.list for first empty slot (keeps scene.name!)
+    std::string ll_resp;
+    if (bitwig_rpc("launcher.list", "{\"target\":" + track_ref.str() + "}", ll_resp, 10000)) {
+        size_t sp = ll_resp.find("\"slots\"");
+        size_t arr_s = (sp != std::string::npos) ? ll_resp.find('[', sp) : std::string::npos;
+        size_t arr_e = (arr_s != std::string::npos) ? j_find_matching(ll_resp, arr_s) : std::string::npos;
+        if (arr_s != std::string::npos && arr_e != std::string::npos) {
+            size_t pos = arr_s + 1;
+            while (pos < arr_e) {
+                size_t os = ll_resp.find('{', pos);
+                if (os == std::string::npos || os >= arr_e) break;
+                size_t oe = j_find_matching(ll_resp, os);
+                if (oe == std::string::npos || oe > arr_e) break;
+                std::string sobj = ll_resp.substr(os, oe - os + 1);
+                if (!j_get_bool(sobj, "hasContent", true, 0)) {
+                    size_t rp = sobj.find("\"ref\"");
+                    size_t r_os = (rp != std::string::npos) ? sobj.find('{', rp) : std::string::npos;
+                    size_t r_oe = (r_os != std::string::npos) ? j_find_matching(sobj, r_os) : std::string::npos;
+                    if (r_os != std::string::npos && r_oe != std::string::npos) {
+                        std::string slot_ref = sobj.substr(r_os, r_oe - r_os + 1);
+                        std::ostringstream p_slot;
+                        p_slot << "{\"to\":" << slot_ref
+                               << ",\"path\":\"" << json_esc(wav_path)
+                               << "\",\"stretch\":\"raw\"}";
+                        if (bitwig_rpc("clips.import", p_slot.str(), resp, 15000) &&
+                            resp.find("\"error\"") == std::string::npos) {
+                            std::string clip_ref;
+                            // Protocol 0.5 returns `result.ref` (preferred) or `result.clip`; fallback to re-reading launcher.list `slot.clip`!
+                            for (const char* rkey : {"\"clip\"", "\"ref\""}) {
+                                size_t cp = resp.find(rkey);
+                                size_t c_os = (cp != std::string::npos) ? resp.find('{', cp) : std::string::npos;
+                                size_t c_oe = (c_os != std::string::npos) ? j_find_matching(resp, c_os) : std::string::npos;
+                                if (c_os != std::string::npos && c_oe != std::string::npos) {
+                                    std::string cand = resp.substr(c_os, c_oe - c_os + 1);
+                                    if (j_get_str(cand, "kind", 0) == "clip" && !j_get_str(cand, "name", 0).empty()) {
+                                        clip_ref = cand;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (clip_ref.empty()) {
+                                std::string sc_name = j_get_str(slot_ref, "name", slot_ref.find("\"scene\"") != std::string::npos ? slot_ref.find("\"scene\"") : 0);
+                                int sc_idx = static_cast<int>(j_get_num(slot_ref, "index", 0.0, slot_ref.find("\"scene\"") != std::string::npos ? slot_ref.find("\"scene\"") : 0));
+                                std::string ll2;
+                                if (bitwig_rpc("launcher.list", "{\"target\":" + track_ref.str() + "}", ll2, 10000)) {
+                                    size_t sp2 = ll2.find("\"slots\"");
+                                    size_t a2s = (sp2 != std::string::npos) ? ll2.find('[', sp2) : std::string::npos;
+                                    size_t a2e = (a2s != std::string::npos) ? j_find_matching(ll2, a2s) : std::string::npos;
+                                    size_t p2 = (a2s != std::string::npos) ? (a2s + 1) : ll2.size();
+                                    while (p2 < (a2e != std::string::npos ? a2e : 0)) {
+                                        size_t o2s = ll2.find('{', p2);
+                                        if (o2s == std::string::npos || o2s >= a2e) break;
+                                        size_t o2e = j_find_matching(ll2, o2s);
+                                        if (o2e == std::string::npos || o2e > a2e) break;
+                                        std::string s2 = ll2.substr(o2s, o2e - o2s + 1);
+                                        size_t scp = s2.find("\"scene\"");
+                                        if (scp != std::string::npos &&
+                                            static_cast<int>(j_get_num(s2, "index", -1.0, scp)) == sc_idx) {
+                                            size_t clp = s2.find("\"clip\"");
+                                            size_t cls = (clp != std::string::npos) ? s2.find('{', clp) : std::string::npos;
+                                            size_t cle = (cls != std::string::npos) ? j_find_matching(s2, cls) : std::string::npos;
+                                            if (cls != std::string::npos && cle != std::string::npos) {
+                                                clip_ref = s2.substr(cls, cle - cls + 1);
+                                            }
+                                            break;
+                                        }
+                                        p2 = o2e + 1;
+                                    }
+                                }
+                                (void)sc_name;
+                            }
+                            if (clip_ref.empty()) {
+                                err_msg = "clips.import succeeded but failed to resolve clip ref for " + track_name;
+                                return false;
+                            }
+                            std::ostringstream p_copy;
+                            p_copy << "{\"from\":" << clip_ref
+                                   << ",\"to\":{\"track\":" << track_ref.str()
+                                   << ",\"start\":" << std::fixed << std::setprecision(6) << start_beat << "}}";
+                            std::string copy_resp;
+                            bool copied = bitwig_rpc("clips.copy", p_copy.str(), copy_resp, 10000) &&
+                                          copy_resp.find("\"error\"") == std::string::npos;
+                            std::string del_resp;
+                            bitwig_rpc("clips.delete", "{\"target\":" + clip_ref + "}", del_resp, 5000);
+                            if (copied) return true;
+                            err_msg = "clips.copy failed for " + track_name + ": " + copy_resp;
+                            return false;
+                        }
+                        break;
+                    }
+                }
+                pos = oe + 1;
+            }
+        }
     }
 
     err_msg = "clips.import failed for " + track_name;
@@ -704,25 +806,42 @@ bool insert_midi_clip_to_bitwig(const std::string& track_id, const std::string& 
 
 } // namespace
 
+bool query_bitwig_tempo(double& out_bpm, int timeout_ms) {
+    std::string resp;
+    if (bitwig_rpc("transport.get", "{}", resp, timeout_ms)) {
+        double t = j_get_num(resp, "tempo", 0.0);
+        if (t >= 40.0 && t <= 300.0) { out_bpm = t; return true; }
+    }
+    return false;
+}
+
 void sync_session_context_from_nova(Session& session) {
     const char* home = std::getenv("HOME");
-    if (!home) return;
-    fs::path ctx = fs::path(home) / ".local" / "state" / "nova" / "session-context.json";
-    std::ifstream ifs(ctx);
-    if (!ifs) return;
-    std::stringstream ss;
-    ss << ifs.rdbuf();
-    std::string body = ss.str();
+    if (home) {
+        fs::path ctx = fs::path(home) / ".local" / "state" / "nova" / "session-context.json";
+        std::ifstream ifs(ctx);
+        if (ifs) {
+            std::stringstream ss;
+            ss << ifs.rdbuf();
+            std::string body = ss.str();
 
-    std::string key = j_get_str(body, "key");
-    if (!key.empty()) parse_key_string(key, session.key_root_pc, session.scale_kind);
-    double bpm = j_get_num(body, "bpm", 0.0);
-    if (bpm >= 40.0 && bpm <= 300.0) session.bpm = bpm;
+            std::string key = j_get_str(body, "key");
+            if (!key.empty()) parse_key_string(key, session.key_root_pc, session.scale_kind);
+            double bpm = j_get_num(body, "bpm", 0.0);
+            if (bpm >= 40.0 && bpm <= 300.0) session.bpm = bpm;
+        }
+    }
+    // P2-3: always prefer live Bitwig :61172 tempo over stale session-context.json!
+    double live_bpm = 0.0;
+    if (query_bitwig_tempo(live_bpm, 350)) {
+        session.bpm = live_bpm;
+    }
 }
 
 bool is_bitwig_agent_reachable() {
     std::string resp;
-    return bitwig_rpc("tracks.list", "{}", resp, 1200) && !resp.empty();
+    return bitwig_rpc("tracks.list", "{}", resp, 1200) && !resp.empty() &&
+           resp.find("\"error\"") == std::string::npos;
 }
 
 SpacebarAction resolve_spacebar_action(bool text_edit_active, bool bitwig_connected) {
@@ -901,7 +1020,8 @@ BitwigResult pull_takes_from_bitwig(Session& session, bool vocal_tracks_only) {
     std::string arr_resp;
     if (!bitwig_rpc("arranger.list", "{}", arr_resp, 6000)) {
         res.ok = false;
-        res.message = "Bitwig native bridge (127.0.0.1:61172) not reachable. Open Bitwig or drag WAVs directly.";
+        res.message = "Bitwig native bridge (127.0.0.1:" + std::to_string(resolve_bitwig_agent_port()) +
+                      ") not reachable. Open Bitwig or drag WAVs directly.";
         return res;
     }
 
@@ -1177,7 +1297,7 @@ BitwigResult pull_takes_from_bitwig(Session& session, bool vocal_tracks_only) {
 
 LayerMixDefaults default_mix_map_for_layer(const std::string& layer_id_or_name) {
     std::string low = to_lower_str(layer_id_or_name);
-    if (low == "lead" || low.find("center") != std::string::npos || low.find("main lead") != std::string::npos) {
+    if (low == "lead" || low == "lead_call" || low.find("center") != std::string::npos || low.find("main lead") != std::string::npos) {
         return {0.0f, 0.0f};
     }
     if (low == "double_l" || (low.find("double") != std::string::npos && (low.find("_l") != std::string::npos || low.find(" l") != std::string::npos || low.find("left") != std::string::npos))) {
@@ -1189,17 +1309,37 @@ LayerMixDefaults default_mix_map_for_layer(const std::string& layer_id_or_name) 
     if (low.find("double") != std::string::npos) {
         return {-0.85f, -8.0f};
     }
+    if (low == "harm_oct" || low.find("+12") != std::string::npos || low.find("oct_harm") != std::string::npos ||
+        low.find("octave") != std::string::npos || low.find("sheen") != std::string::npos) {
+        return {0.0f, -10.0f};
+    }
+    if (low == "harm_hi3" || low.find("hi3") != std::string::npos || low.find("+3") != std::string::npos ||
+        low.find("high harm") != std::string::npos) {
+        return {0.50f, -5.5f};
+    }
     if (low == "harm_lo3" || low.find("harm") != std::string::npos) {
-        bool right = (low.find("_r") != std::string::npos || low.find("hi3") != std::string::npos ||
-                      low.find("+3") != std::string::npos || low.find("right") != std::string::npos);
-        return {right ? 0.45f : -0.45f, -8.0f};
-    }
-    if (low.find("ooh") != std::string::npos || low.find("ah") != std::string::npos || low.find("pad") != std::string::npos) {
         bool right = (low.find("_r") != std::string::npos || low.find("right") != std::string::npos);
-        return {right ? 0.90f : -0.90f, -13.0f};
+        return {right ? 0.50f : -0.50f, right ? -5.5f : -6.5f};
     }
-    if (low.find("sheen") != std::string::npos || low.find("+oct") != std::string::npos || low.find("sub") != std::string::npos) {
-        return {0.0f, -11.0f};
+    if (low == "ooh_ah_pad" || low.find("ooh") != std::string::npos || low.find("velvet_bloom") != std::string::npos ||
+        low.find("soaring") != std::string::npos || low.find("pad") != std::string::npos) {
+        bool left = (low.find("_l") != std::string::npos || low.find("left") != std::string::npos);
+        return {left ? -0.65f : 0.65f, -9.5f};
+    }
+    if (low == "adlib_bounce" || low.find("adlib") != std::string::npos || low.find("vocal_answer") != std::string::npos || low.find("answer") != std::string::npos) {
+        return {0.45f, -6.5f};
+    }
+    if (low == "stutter_throw" || low.find("stutter") != std::string::npos || low.find("chop_throw") != std::string::npos) {
+        return {0.0f, -3.0f};
+    }
+    if (low == "formant_echo" || low.find("formant") != std::string::npos || low.find("echo") != std::string::npos) {
+        return {-0.70f, -8.5f};
+    }
+    if (low == "fakeout_hook" || low.find("fakeout") != std::string::npos) {
+        return {0.0f, -2.0f};
+    }
+    if (low == "reverse_swell" || low.find("swell") != std::string::npos || low.find("reverse") != std::string::npos) {
+        return {0.0f, -10.0f};
     }
     if (low.find("gang") != std::string::npos || low.find("shout") != std::string::npos) {
         bool right = (low.find("_r") != std::string::npos || low.find("right") != std::string::npos);
@@ -1413,7 +1553,7 @@ BitwigResult render_back_to_bitwig(Session& session) {
     return res;
 }
 
-BitwigResult export_layers_to_bitwig(Session& session, const std::vector<std::string>& layer_ids, bool apply_mix_map) {
+BitwigResult export_layers_to_bitwig(Session& session, const std::vector<std::string>& layer_ids, bool apply_mix_map, bool reuse_fresh_lanes) {
     BitwigResult res;
     migrate_vault_takes_to_project(session);
     fs::path out_dir = resolve_export_dir(session) / "exports";
@@ -1429,7 +1569,7 @@ BitwigResult export_layers_to_bitwig(Session& session, const std::vector<std::st
             if (lc.comp_enabled && !lc.slices.empty()) layers.push_back(lc.layer_id);
         }
         for (const auto& tk : session.takes) {
-            if (tk.muted) continue;
+            if (tk.muted || tk.trashed) continue;
             std::string lid = tk.layer_id.empty() ? (tk.is_guide ? "lead" : tk.name) : tk.layer_id;
             if (std::find(layers.begin(), layers.end(), lid) == layers.end()) {
                 layers.push_back(lid);
@@ -1466,7 +1606,7 @@ BitwigResult export_layers_to_bitwig(Session& session, const std::vector<std::st
             const Take* best_tk = nullptr;
             for (const auto& tk : session.takes) {
                 std::string tl = tk.layer_id.empty() ? (tk.is_guide ? "lead" : tk.name) : tk.layer_id;
-                if (tl == lid && !tk.muted) {
+                if (tl == lid && !tk.muted && !tk.trashed) {
                     if (!best_tk || tk.guide_score.composite > best_tk->guide_score.composite) best_tk = &tk;
                 }
             }
@@ -1511,42 +1651,97 @@ BitwigResult export_layers_to_bitwig(Session& session, const std::vector<std::st
 
     stop_bitwig_transport();
 
-    // Find Live Vocals (or session.export_template_track_id) to duplicate with full NOVASynthFX chain
+    // Fetch tracks once for Live Vocals & optional Vox Fresh - * lane reuse (P1-7)
     std::string live_tid, live_tname;
+    struct FreshLane { std::string id; std::string name; std::string low; };
+    std::vector<FreshLane> fresh_lanes;
     for (const auto& tk : session.takes) {
         if (!tk.bw_track_id.empty()) { live_tid = tk.bw_track_id; live_tname = tk.bw_track_name; break; }
     }
-    if (live_tid.empty()) {
+    {
         std::string tr_resp;
         if (bitwig_rpc("tracks.list", "{}", tr_resp, 4000)) {
-            size_t pos = 0;
-            while ((pos = tr_resp.find("{", pos)) != std::string::npos) {
-                size_t end = j_find_matching(tr_resp, pos);
-                if (end == std::string::npos) break;
-                std::string obj = tr_resp.substr(pos, end - pos + 1);
-                std::string tn = j_get_str(obj, "name", 0);
+            size_t tp = tr_resp.find("\"tracks\"");
+            size_t arr_s = (tp != std::string::npos) ? tr_resp.find('[', tp) : std::string::npos;
+            size_t arr_e = (arr_s != std::string::npos) ? j_find_matching(tr_resp, arr_s) : std::string::npos;
+            size_t pos = (arr_s != std::string::npos) ? (arr_s + 1) : 0;
+            size_t lim = (arr_e != std::string::npos) ? arr_e : tr_resp.size();
+            while (pos < lim) {
+                size_t os = tr_resp.find('{', pos);
+                if (os == std::string::npos || os >= lim) break;
+                size_t end = j_find_matching(tr_resp, os);
+                if (end == std::string::npos || end > lim) break;
+                std::string obj = tr_resp.substr(os, end - os + 1);
+                size_t ref_p = obj.find("\"ref\"");
+                std::string ref_slice = obj;
+                if (ref_p != std::string::npos) {
+                    size_t r_os = obj.find('{', ref_p);
+                    size_t r_oe = (r_os != std::string::npos) ? j_find_matching(obj, r_os) : std::string::npos;
+                    if (r_os != std::string::npos && r_oe != std::string::npos) {
+                        ref_slice = obj.substr(r_os, r_oe - r_os + 1);
+                    }
+                }
+                std::string tid = j_get_str(ref_slice, "id", 0);
+                std::string tn = j_get_str(ref_slice, "name", 0);
+                if (tn.empty()) tn = j_get_str(obj, "name", 0);
                 std::string low = to_lower_str(tn);
-                if (low.find("live vocal") != std::string::npos || low == "vocals") {
-                    live_tid = j_get_str(obj, "id", 0);
+                if (live_tid.empty() && (low.find("live vocal") != std::string::npos || low == "vocals")) {
+                    live_tid = tid;
                     live_tname = tn;
-                    break;
+                }
+                if (reuse_fresh_lanes && !tid.empty() && low.find("vox fresh") != std::string::npos) {
+                    fresh_lanes.push_back({tid, tn, low});
                 }
                 pos = end + 1;
             }
         }
     }
 
+    auto find_fresh_lane = [&](const std::string& lid) -> const FreshLane* {
+        if (!reuse_fresh_lanes || fresh_lanes.empty()) return nullptr;
+        std::string l = to_lower_str(lid);
+        for (const auto& fl : fresh_lanes) {
+            if (l == "lead" && fl.low.find("lead") != std::string::npos) return &fl;
+            if (l == "double_l" && fl.low.find("double l") != std::string::npos) return &fl;
+            if (l == "double_r" && fl.low.find("double r") != std::string::npos) return &fl;
+            if (l.find("harm") != std::string::npos && fl.low.find("harm") != std::string::npos) return &fl;
+            if ((l.find("adlib") != std::string::npos || l.find("stutter") != std::string::npos ||
+                 l.find("formant") != std::string::npos || l.find("fakeout") != std::string::npos ||
+                 l.find("swell") != std::string::npos) &&
+                (fl.low.find("ad-lib") != std::string::npos || fl.low.find("throw") != std::string::npos ||
+                 fl.low.find("adlib") != std::string::npos)) return &fl;
+            if (l.find("ooh") != std::string::npos && fl.low.find("ooh") != std::string::npos) return &fl;
+        }
+        return nullptr;
+    };
+
     std::string dup_src_tid = session.export_template_track_id.empty() ? live_tid : session.export_template_track_id;
     std::string dup_src_tname = session.export_template_track_id.empty() ? live_tname : "Vox - Mix Template";
-    if (dup_src_tid.empty()) {
+    if (dup_src_tid.empty() && fresh_lanes.empty()) {
         res.ok = true;
         res.message = "Exported " + std::to_string(items.size()) + " layer WAVs to " + out_dir.string() +
-                      " (no Live Vocals track found to duplicate).";
+                      " (no Live Vocals or Vox Fresh track found).";
         return res;
     }
 
     int duped = 0, pushed = 0;
     for (const auto& it : items) {
+        if (const FreshLane* fl = find_fresh_lane(it.layer_id)) {
+            double bw_pan = std::clamp(0.5 + 0.5 * static_cast<double>(it.pan), 0.0, 1.0);
+            std::ostringstream p_set;
+            p_set << "{\"target\":{\"kind\":\"track\",\"id\":\"" << json_esc(fl->id)
+                  << "\",\"name\":\"" << json_esc(fl->name)
+                  << "\"},\"pan\":" << std::fixed << std::setprecision(3) << bw_pan
+                  << ",\"volume\":" << std::fixed << std::setprecision(4) << db_to_bitwig_volume(it.gain_db) << "}";
+            std::string set_resp;
+            bitwig_rpc("tracks.set", p_set.str(), set_resp, 5000);
+            std::string ierr;
+            if (import_wav_to_bitwig_arranger(fl->id, fl->name, it.start_beat, it.wav_path, ierr)) {
+                ++pushed;
+            }
+            continue;
+        }
+        if (dup_src_tid.empty()) continue;
         std::ostringstream p_dup;
         p_dup << "{\"target\":{\"kind\":\"track\",\"id\":\"" << json_esc(dup_src_tid)
               << "\",\"name\":\"" << json_esc(dup_src_tname) << "\"}}";

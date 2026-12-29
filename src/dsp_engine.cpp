@@ -860,15 +860,105 @@ bool save_wav_24bit_48k(const std::string& path, const std::vector<float>& mono,
     return true;
 }
 
-bool load_backing_track(Session& session, const std::string& path, std::string* err) {
-    std::vector<float> audio;
-    if (!load_audio_file_mono_48k(path, audio, err)) {
+bool load_audio_file_stereo_48k(const std::string& path, std::vector<float>& out_l, std::vector<float>& out_r, std::string* err) {
+    SF_INFO info{};
+    SNDFILE* sf = sf_open(path.c_str(), SFM_READ, &info);
+    if (!sf) {
+        if (err) *err = std::string("sf_open failed: ") + sf_strerror(nullptr);
         return false;
     }
+    if (info.frames <= 0 || info.channels <= 0) {
+        sf_close(sf);
+        if (err) *err = "Empty audio file";
+        return false;
+    }
+
+    std::vector<float> interleaved(static_cast<size_t>(info.frames) * static_cast<size_t>(info.channels));
+    sf_count_t read_n = sf_readf_float(sf, interleaved.data(), info.frames);
+    sf_close(sf);
+
+    std::vector<float> raw_l(static_cast<size_t>(read_n), 0.0f);
+    std::vector<float> raw_r(static_cast<size_t>(read_n), 0.0f);
+    if (info.channels == 1) {
+        std::memcpy(raw_l.data(), interleaved.data(), static_cast<size_t>(read_n) * sizeof(float));
+        raw_r = raw_l;
+    } else if (info.channels == 2) {
+        for (sf_count_t i = 0; i < read_n; ++i) {
+            raw_l[static_cast<size_t>(i)] = interleaved[static_cast<size_t>(i) * 2 + 0];
+            raw_r[static_cast<size_t>(i)] = interleaved[static_cast<size_t>(i) * 2 + 1];
+        }
+    } else {
+        float inv_ch = 1.0f / static_cast<float>(info.channels);
+        for (sf_count_t i = 0; i < read_n; ++i) {
+            float l = interleaved[static_cast<size_t>(i) * static_cast<size_t>(info.channels) + 0];
+            float r = interleaved[static_cast<size_t>(i) * static_cast<size_t>(info.channels) + 1];
+            float s = 0.0f;
+            for (int c = 2; c < info.channels; ++c) s += interleaved[static_cast<size_t>(i) * static_cast<size_t>(info.channels) + c];
+            raw_l[static_cast<size_t>(i)] = l + s * inv_ch;
+            raw_r[static_cast<size_t>(i)] = r + s * inv_ch;
+        }
+    }
+
+    if (info.samplerate == SAMPLE_RATE) {
+        out_l = std::move(raw_l);
+        out_r = std::move(raw_r);
+        return true;
+    }
+
+    double ratio = static_cast<double>(SAMPLE_RATE) / static_cast<double>(info.samplerate);
+    auto resample_ch = [&](const std::vector<float>& in, std::vector<float>& out) -> bool {
+        long out_frames = static_cast<long>(std::ceil(in.size() * ratio)) + 64;
+        out.assign(static_cast<size_t>(out_frames), 0.0f);
+        SRC_DATA data{};
+        data.data_in = in.data();
+        data.input_frames = static_cast<long>(in.size());
+        data.data_out = out.data();
+        data.output_frames = out_frames;
+        data.src_ratio = ratio;
+        int rc = src_simple(&data, SRC_SINC_BEST_QUALITY, 1);
+        if (rc != 0) {
+            if (err) *err = std::string("libsamplerate error: ") + src_strerror(rc);
+            return false;
+        }
+        out.resize(static_cast<size_t>(data.output_frames_gen));
+        return true;
+    };
+    if (!resample_ch(raw_l, out_l) || !resample_ch(raw_r, out_r)) return false;
+    size_t n = std::min(out_l.size(), out_r.size());
+    out_l.resize(n);
+    out_r.resize(n);
+    return true;
+}
+
+bool load_backing_track_stereo(Session& session, const std::string& path,
+                               double start_beat, float gain_db,
+                               bool override_mix, std::string* err) {
+    std::vector<float> bl, br;
+    if (!load_audio_file_stereo_48k(path, bl, br, err)) {
+        return false;
+    }
+    const size_t n = std::min(bl.size(), br.size());
+    bl.resize(n);
+    br.resize(n);
+    std::vector<float> mono(n, 0.0f);
+    for (size_t i = 0; i < n; ++i) {
+        mono[i] = 0.5f * (bl[i] + br[i]);
+    }
     session.backing_path = path;
-    session.backing_audio = std::move(audio);
+    session.backing_hash_16 = compute_audio_sha256_16(mono);
+    session.backing_l = std::move(bl);
+    session.backing_r = std::move(br);
+    session.backing_audio = std::move(mono);
+    if (override_mix) {
+        session.backing_start_beat = start_beat;
+        session.backing_gain_db = std::clamp(gain_db, -36.0f, 12.0f);
+    }
     session.backing_muted = false;
     return true;
+}
+
+bool load_backing_track(Session& session, const std::string& path, std::string* err) {
+    return load_backing_track_stereo(session, path, session.backing_start_beat, session.backing_gain_db, false, err);
 }
 
 TrackMode infer_track_mode(const std::string& name) {
@@ -3979,6 +4069,13 @@ void write_vocal_guide_json_into(std::ostringstream& os, const VocalGuide& vg) {
        << "\",\"guide_synth_mode\":\"" << guide_synth_mode_name(vg.guide_synth_mode)
        << "\",\"guide_synth_timbre\":\"" << guide_synth_timbre_name(vg.guide_synth_timbre)
        << "\",\"guide_gain_db\":" << vg.guide_gain_db
+       << ",\"cue_tone_enabled\":" << (vg.cue_tone_enabled ? "true" : "false")
+       << ",\"cue_tone_mode\":\"" << json_escape(vg.cue_tone_mode)
+       << "\",\"cue_tone_gain_db\":" << vg.cue_tone_gain_db
+       << ",\"guide_duck_floor_db\":" << vg.guide_duck_floor_db
+       << ",\"harmony_preview_mode\":\"" << harmony_preview_mode_name(vg.harmony_preview_mode)
+       << "\",\"lead_ref_gain_db\":" << vg.lead_ref_gain_db
+       << ",\"show_ghost_lead_visual\":" << (vg.show_ghost_lead_visual ? "true" : "false")
        << ",\"zoom_bars\":" << vg.zoom_bars
        << ",\"tolerance_cents\":" << vg.tolerance_cents
        << ",\"hear_lead_on_harmony\":" << (vg.hear_lead_on_harmony ? "true" : "false")
@@ -4011,7 +4108,11 @@ void write_vocal_guide_json_into(std::ostringstream& os, const VocalGuide& vg) {
                << "\",\"default_pan\":" << l.default_pan
                << ",\"default_gain_db\":" << l.default_gain_db
                << ",\"delivery\":\"" << json_escape(l.delivery)
-               << "\",\"muted\":" << (l.muted ? "true" : "false")
+               << "\",\"source_mode\":\"" << json_escape(l.source_mode)
+               << "\",\"fx_cue\":\"" << json_escape(l.fx_cue)
+               << "\",\"dry_cut_ms\":" << l.dry_cut_ms
+               << ",\"trigger_pocket_bar\":" << l.trigger_pocket_bar
+               << ",\"muted\":" << (l.muted ? "true" : "false")
                << ",\"solo\":" << (l.solo ? "true" : "false")
                << ",\"ghost_overlay\":" << (l.ghost_overlay ? "true" : "false")
                << ",\"phrases\":[";
@@ -4025,6 +4126,10 @@ void write_vocal_guide_json_into(std::ostringstream& os, const VocalGuide& vg) {
                    << ",\"entry_class\":\"" << json_escape(ph.entry_class)
                    << "\",\"contour\":\"" << json_escape(ph.contour)
                    << "\",\"lyric_display\":\"" << json_escape(ph.lyric_display)
+                   << "\",\"bounce_kind\":\"" << json_escape(ph.bounce_kind)
+                   << "\",\"parent_phrase_id\":\"" << json_escape(ph.parent_phrase_id)
+                   << "\",\"role_badge\":\"" << json_escape(ph.role_badge)
+                   << "\",\"adlib_kind\":\"" << json_escape(ph.adlib_kind)
                    << "\",\"mic_coaching\":";
                 write_mic_coaching_json(os, ph.mic_coaching);
                 os << ",\"syllables\":[";
@@ -4047,7 +4152,17 @@ void write_vocal_guide_json_into(std::ostringstream& os, const VocalGuide& vg) {
                        << ",\"is_anticipation\":" << (sy.is_anticipation ? "true" : "false")
                        << ",\"vibrato_target\":" << (sy.vibrato_target ? "true" : "false")
                        << ",\"breath_after_beats\":" << sy.breath_after_beats
-                       << ",\"vowel_mod_hint\":\"" << json_escape(sy.vowel_mod_hint) << "\"}";
+                       << ",\"vowel_mod_hint\":\"" << json_escape(sy.vowel_mod_hint)
+                       << "\",\"rhyme_key\":\"" << json_escape(sy.rhyme_key)
+                       << "\",\"arpabet\":\"" << json_escape(sy.arpabet)
+                       << "\",\"layer_role\":\"" << json_escape(sy.layer_role)
+                       << "\",\"is_stutter_hit\":" << (sy.is_stutter_hit ? "true" : "false")
+                       << ",\"is_melisma\":" << (sy.is_melisma ? "true" : "false")
+                       << ",\"is_content_word\":" << (sy.is_content_word ? "true" : "false")
+                       << ",\"is_bounce_answer\":" << (sy.is_bounce_answer ? "true" : "false")
+                       << ",\"display_text\":\"" << json_escape(sy.display_text)
+                       << "\",\"phonetic_slice\":\"" << json_escape(sy.phonetic_slice)
+                       << "\",\"source_word\":\"" << json_escape(sy.source_word) << "\"}";
                 }
                 os << "]}";
             }
@@ -4062,6 +4177,16 @@ void write_vocal_guide_json_into(std::ostringstream& os, const VocalGuide& vg) {
 
 void parse_vocal_guide_json_from(const JsonVal* obj, VocalGuide& vg) {
     if (!obj || obj->type != JsonVal::Object) return;
+    // P0-1: unwrap nested guide.vocal_guide payloads safely
+    while (obj->type == JsonVal::Object && !obj->get("variations")) {
+        if (const JsonVal* inner = obj->get("vocal_guide"); inner && inner->type == JsonVal::Object) {
+            obj = inner;
+        } else if (const JsonVal* g = obj->get("guide"); g && g->type == JsonVal::Object) {
+            obj = g;
+        } else {
+            break;
+        }
+    }
     vg.active_variation_id = obj->str("active_variation_id", vg.active_variation_id);
     vg.active_layer_id = obj->str("active_layer_id", vg.active_layer_id.empty() ? "lead" : vg.active_layer_id);
 
@@ -4072,11 +4197,30 @@ void parse_vocal_guide_json_from(const JsonVal* obj, VocalGuide& vg) {
     else if (gsm == "auto_duck") vg.set_guide_synth_mode(GuideSynthMode::AutoDuck);
 
     std::string gst = obj->str("guide_synth_timbre");
-    if (gst == "formant_bright") vg.guide_synth_timbre = GuideSynthTimbre::FormantBright;
+    if (gst == "warm_hybrid") vg.guide_synth_timbre = GuideSynthTimbre::WarmHybrid;
+    else if (gst == "formant_bright") vg.guide_synth_timbre = GuideSynthTimbre::FormantBright;
     else if (gst == "soft_bell") vg.guide_synth_timbre = GuideSynthTimbre::SoftBell;
     else if (gst == "formant_warm") vg.guide_synth_timbre = GuideSynthTimbre::FormantWarm;
 
     vg.guide_gain_db = std::clamp(static_cast<float>(obj->num("guide_gain_db", vg.guide_gain_db)), -24.0f, 12.0f);
+    if (const JsonVal* cte = obj->get("cue_tone_enabled"); cte && cte->type == JsonVal::Bool) {
+        vg.cue_tone_enabled = cte->bval;
+    }
+    std::string ctm = obj->str("cue_tone_mode");
+    if (ctm == "start_note" || ctm == "root_plus_start" || ctm == "off") {
+        vg.cue_tone_mode = ctm;
+    }
+    vg.cue_tone_gain_db = std::clamp(static_cast<float>(obj->num("cue_tone_gain_db", vg.cue_tone_gain_db)), -30.0f, 6.0f);
+    vg.guide_duck_floor_db = std::clamp(static_cast<float>(obj->num("guide_duck_floor_db", vg.guide_duck_floor_db)), -24.0f, 0.0f);
+    std::string hpm = obj->str("harmony_preview_mode");
+    if (hpm == "target_only") vg.harmony_preview_mode = HarmonyPreviewMode::TargetOnly;
+    else if (hpm == "target_plus_ghost_lead") vg.harmony_preview_mode = HarmonyPreviewMode::TargetPlusGhostLead;
+    else if (hpm == "lead_only") vg.harmony_preview_mode = HarmonyPreviewMode::LeadOnly;
+    else if (hpm == "interval_cue") vg.harmony_preview_mode = HarmonyPreviewMode::IntervalCue;
+    vg.lead_ref_gain_db = std::clamp(static_cast<float>(obj->num("lead_ref_gain_db", vg.lead_ref_gain_db)), -30.0f, 6.0f);
+    if (const JsonVal* glv = obj->get("show_ghost_lead_visual"); glv && glv->type == JsonVal::Bool) {
+        vg.show_ghost_lead_visual = glv->bval;
+    }
     vg.zoom_bars = std::clamp(static_cast<float>(obj->num("zoom_bars", vg.zoom_bars)), 1.5f, 12.0f);
     vg.tolerance_cents = static_cast<float>(obj->num("tolerance_cents", vg.tolerance_cents));
     if (const JsonVal* slb = obj->get("show_lyric_bounce"); slb && slb->type == JsonVal::Bool) {
@@ -4122,6 +4266,10 @@ void parse_vocal_guide_json_from(const JsonVal* obj, VocalGuide& vg) {
                     l.default_pan = static_cast<float>(lo.num("default_pan", 0.0));
                     l.default_gain_db = static_cast<float>(lo.num("default_gain_db", 0.0));
                     l.delivery = lo.str("delivery", "sung_chest_mix");
+                    l.source_mode = lo.str("source_mode");
+                    l.fx_cue = lo.str("fx_cue");
+                    l.dry_cut_ms = static_cast<int>(lo.num("dry_cut_ms", -1));
+                    l.trigger_pocket_bar = static_cast<int>(lo.num("trigger_pocket_bar", 0));
                     l.muted = lo.boolean("muted", false);
                     l.solo = lo.boolean("solo", false);
                     l.ghost_overlay = lo.boolean("ghost_overlay", false);
@@ -4132,10 +4280,14 @@ void parse_vocal_guide_json_from(const JsonVal* obj, VocalGuide& vg) {
                             ph.id = po.str("id");
                             ph.section = po.str("section", "verse");
                             ph.bar = static_cast<int>(po.num("bar", 1));
-                            ph.bars = static_cast<int>(po.num("bars", 2));
+                            ph.bars = std::max(0.125, po.num("bars", 2.0));
                             ph.entry_class = po.str("entry_class", "on_beat_1");
                             ph.contour = po.str("contour", "arch");
                             ph.lyric_display = po.str("lyric_display");
+                            ph.bounce_kind = po.str("bounce_kind");
+                            ph.parent_phrase_id = po.str("parent_phrase_id");
+                            ph.role_badge = po.str("role_badge");
+                            ph.adlib_kind = po.str("adlib_kind");
                             parse_mic_coaching_json(po.get("mic_coaching"), ph.mic_coaching);
                             if (const JsonVal* s_arr = po.get("syllables"); s_arr && s_arr->type == JsonVal::Array) {
                                 for (const auto& so : s_arr->arr) {
@@ -4158,6 +4310,16 @@ void parse_vocal_guide_json_from(const JsonVal* obj, VocalGuide& vg) {
                                     sy.vibrato_target = so.boolean("vibrato_target", false);
                                     sy.breath_after_beats = static_cast<float>(so.num("breath_after_beats", 0.0));
                                     sy.vowel_mod_hint = so.str("vowel_mod_hint");
+                                    sy.rhyme_key = so.str("rhyme_key");
+                                    sy.arpabet = so.str("arpabet");
+                                    sy.layer_role = so.str("layer_role");
+                                    sy.is_stutter_hit = so.boolean("is_stutter_hit", false);
+                                    sy.is_melisma = so.boolean("is_melisma", sy.text == "-");
+                                    sy.is_content_word = so.boolean("is_content_word", true);
+                                    sy.is_bounce_answer = so.boolean("is_bounce_answer", false);
+                                    sy.display_text = so.str("display_text");
+                                    sy.phonetic_slice = so.str("phonetic_slice");
+                                    sy.source_word = so.str("source_word");
                                     ph.syllables.push_back(std::move(sy));
                                 }
                             }
@@ -4599,7 +4761,7 @@ std::vector<PhraseAuditOverlay> build_basic_phrase_audits(const Session& session
     if (vlayer && !vlayer->phrases.empty()) {
         for (const auto& ph : vlayer->phrases) {
             double b0 = static_cast<double>((ph.bar - 1) * 4);
-            double b1 = b0 + static_cast<double>(std::max(1, ph.bars) * 4);
+            double b1 = b0 + std::max(0.25, ph.bars) * 4.0;
             if (!ph.syllables.empty()) {
                 b0 = ph.syllables.front().p_center_beat;
                 b1 = ph.syllables.back().p_center_beat + ph.syllables.back().duration_beats;
@@ -4772,7 +4934,7 @@ void auto_comp_layer_guide_aware(Session& session, const std::string& layer_id) 
         std::vector<PhRange> prs;
         for (const auto& ph : vlayer->phrases) {
             double b0 = static_cast<double>((ph.bar - 1) * 4);
-            double b1 = b0 + static_cast<double>(std::max(1, ph.bars) * 4);
+            double b1 = b0 + std::max(0.25, ph.bars) * 4.0;
             if (!ph.syllables.empty()) {
                 b0 = ph.syllables.front().p_center_beat;
                 b1 = ph.syllables.back().p_center_beat + ph.syllables.back().duration_beats;
@@ -4998,8 +5160,13 @@ int duplicate_take_as_ceiling_safe_harmony(Session& session, int source_idx, int
     if (source_idx < 0 || source_idx >= static_cast<int>(session.takes.size())) return -1;
     const Take& src = session.takes[static_cast<size_t>(source_idx)];
 
-    const float sweet_cap = static_cast<float>(session.vocal_profile.sweet_ceiling_midi); // F4 = 65
-    const float hard_cap = static_cast<float>(session.vocal_profile.hard_ceiling_midi);   // G4 = 67
+    const bool moderate_mode = (session.vocal_profile.volume_preference == "house_friendly_moderate");
+    const float sweet_cap = static_cast<float>(moderate_mode
+        ? std::min(session.vocal_profile.sweet_ceiling_midi, session.vocal_profile.moderate_ceiling_midi)
+        : session.vocal_profile.sweet_ceiling_midi); // D4=62 in moderate mode, F4=65 in belt mode
+    const float hard_cap = static_cast<float>(moderate_mode
+        ? std::min(session.vocal_profile.hard_ceiling_midi, session.vocal_profile.belt_ceiling_midi)
+        : session.vocal_profile.hard_ceiling_midi);
 
     // Inspect source take's 90th-percentile pitch to enforce ceiling-safe harmony routing:
     // If lead has D4..G4 (MIDI >= 62), upward sung harmonies (+3rd/+5th/+6th) breach F4/G4 -> route below!
@@ -5082,9 +5249,14 @@ bool generate_ceiling_safe_layer_in_guide(Session& sess, const std::string& targ
     for (char& c : role) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     if (role.empty()) role = "harm_lo3";
 
-    const float floor_m = static_cast<float>(sess.vocal_profile.floor_midi);           // A2 = 45
-    const float sweet_cap = static_cast<float>(sess.vocal_profile.sweet_ceiling_midi); // F4 = 65
-    const float hard_cap = static_cast<float>(sess.vocal_profile.hard_ceiling_midi);   // G4 = 67
+    const bool moderate_mode = (sess.vocal_profile.volume_preference == "house_friendly_moderate");
+    const float floor_m = static_cast<float>(sess.vocal_profile.floor_midi);           // G2 = 43
+    const float sweet_cap = static_cast<float>(moderate_mode
+        ? std::min(sess.vocal_profile.sweet_ceiling_midi, sess.vocal_profile.moderate_ceiling_midi)
+        : sess.vocal_profile.sweet_ceiling_midi); // D4=62 moderate, F4=65 belt
+    const float hard_cap = static_cast<float>(moderate_mode
+        ? std::min(sess.vocal_profile.hard_ceiling_midi, sess.vocal_profile.belt_ceiling_midi)
+        : sess.vocal_profile.hard_ceiling_midi);
 
     // Inspect Lead p90 pitch to enforce ceiling-safe auto-down routing when Lead >= D4 (62)
     std::vector<float> lead_pitches;
@@ -5124,9 +5296,9 @@ bool generate_ceiling_safe_layer_in_guide(Session& sess, const std::string& targ
         nl.name = "Harmony -3rd";
         harm_mode = HARM_THIRD_DOWN;
     } else if (role == "harm_hi3") {
-        // Enforce ceiling-safe auto-down rule when lead >= D4 (62) or +3rd breaches F4 (65)!
+        // Enforce ceiling-safe auto-down rule when +3rd breaches effective ceiling (D4=62 in moderate mode, F4=65 in belt)!
         float est_hi = nova_align_harmony_midi(lead_p90, sess.key_root_pc, sess.scale_kind, HARM_THIRD_UP);
-        if (lead_p90 >= 62.0f || est_hi > sweet_cap + 0.1f) {
+        if (est_hi > sweet_cap + 0.1f || (!moderate_mode && lead_p90 >= 62.0f)) {
             nl.id = "harm_lo3";
             nl.role = "harm_lo3";
             nl.name = "Harmony -3rd (Safe)";
@@ -5163,7 +5335,7 @@ bool generate_ceiling_safe_layer_in_guide(Session& sess, const std::string& targ
         if (is_oohs) {
             // Convert phrase into lush sustained Ooh pad note(s) capped strictly <= F4 (65)
             double b0 = static_cast<double>((ph.bar - 1) * 4);
-            double b1 = b0 + static_cast<double>(std::max(1, ph.bars) * 4);
+            double b1 = b0 + std::max(0.25, ph.bars) * 4.0;
             std::vector<float> pms;
             if (!ph.syllables.empty()) {
                 b0 = ph.syllables.front().p_center_beat;
@@ -5322,6 +5494,7 @@ std::string serialize_session_v3_json(const Session& session, bool sparse_for_cl
 
     ofs << "{\n";
     ofs << "  \"schema\": \"nova.align.session.v3\",\n";
+    ofs << "  \"schema_rev\": \"3.1\",\n";
     ofs << "  \"session_uuid\": \"" << json_escape(uuid) << "\",\n";
     ofs << "  \"title\": \"" << json_escape(session.title) << "\",\n";
     ofs << "  \"project_dir\": \"" << json_escape(session.project_dir) << "\",\n";
@@ -5351,12 +5524,37 @@ std::string serialize_session_v3_json(const Session& session, bool sparse_for_cl
     ofs << "  \"grit_cumulative_sec\": " << session.grit_cumulative_sec << ",\n";
     ofs << "  \"export_template_track_id\": \"" << json_escape(session.export_template_track_id) << "\",\n";
     ofs << "  \"backing_path\": \"" << json_escape(session.backing_path) << "\",\n";
+    ofs << "  \"backing_start_beat\": " << session.backing_start_beat << ",\n";
+    ofs << "  \"backing_hash_16\": \"" << json_escape(session.backing_hash_16) << "\",\n";
     ofs << "  \"backing_gain_db\": " << session.backing_gain_db << ",\n";
     ofs << "  \"backing_muted\": " << (session.backing_muted ? "true" : "false") << ",\n";
 
-    ofs << "  \"vocal_profile\": {\"floor_midi\": " << session.vocal_profile.floor_midi
+    ofs << "  \"chords_by_bar\": [";
+    for (size_t ci = 0; ci < session.chords_by_bar.size(); ++ci) {
+        if (ci > 0) ofs << ", ";
+        ofs << "{\"bar\": " << session.chords_by_bar[ci].first
+            << ", \"chord\": \"" << json_escape(session.chords_by_bar[ci].second) << "\"}";
+    }
+    ofs << "],\n";
+    ofs << "  \"chords\": [";
+    for (size_t ci = 0; ci < session.chords.size(); ++ci) {
+        if (ci > 0) ofs << ", ";
+        ofs << "\"" << json_escape(session.chords[ci]) << "\"";
+    }
+    ofs << "],\n";
+
+    ofs << "  \"vocal_profile\": {\"name\": \"" << json_escape(session.vocal_profile.name)
+        << "\", \"volume_preference\": \"" << json_escape(session.vocal_profile.volume_preference)
+        << "\", \"measured\": " << (session.vocal_profile.measured ? "true" : "false")
+        << ", \"floor_midi\": " << session.vocal_profile.floor_midi
+        << ", \"verse_ceiling_midi\": " << session.vocal_profile.verse_ceiling_midi
+        << ", \"moderate_ceiling_midi\": " << session.vocal_profile.moderate_ceiling_midi
         << ", \"sweet_ceiling_midi\": " << session.vocal_profile.sweet_ceiling_midi
-        << ", \"hard_ceiling_midi\": " << session.vocal_profile.hard_ceiling_midi << "},\n";
+        << ", \"passaggio_midi\": " << session.vocal_profile.passaggio_midi
+        << ", \"belt_ceiling_midi\": " << session.vocal_profile.belt_ceiling_midi
+        << ", \"hard_ceiling_midi\": " << session.vocal_profile.hard_ceiling_midi
+        << ", \"falsetto_range_midi\": [" << session.vocal_profile.falsetto_min_midi
+        << ", " << session.vocal_profile.falsetto_max_midi << "]},\n";
 
     ofs << "  \"vocal_guide\": ";
     write_vocal_guide_json_into(ofs, session.vocal_guide);
@@ -5645,21 +5843,78 @@ bool deserialize_session_json_str(Session& session, const std::string& body, boo
     session.grit_takes_count = static_cast<int>(root.num("grit_takes_count", 0));
     session.grit_cumulative_sec = static_cast<float>(root.num("grit_cumulative_sec", 0.0));
     session.export_template_track_id = root.str("export_template_track_id");
-    session.backing_path = root.str("backing_path");
-    session.backing_gain_db = static_cast<float>(root.num("backing_gain_db", -6.0));
-    session.backing_muted = root.boolean("backing_muted", false);
-    session.backing_audio.clear();
-    if (!lazy_audio && !session.backing_path.empty()) {
-        std::vector<float> bg;
-        if (load_audio_file_mono_48k(session.backing_path, bg)) {
-            session.backing_audio = std::move(bg);
+    // P0-4: preserve loaded stereo backing_l/r/audio when lazy_audio=true and backing_path is unchanged (or omitted!)
+    const JsonVal* bp_node = root.get("backing_path");
+    const std::string new_bg_path = bp_node ? root.str("backing_path") : session.backing_path;
+    const bool bg_changed = (bp_node != nullptr) && (new_bg_path != session.backing_path);
+    session.backing_path = new_bg_path;
+    session.backing_start_beat = root.num("backing_start_beat", session.backing_start_beat);
+    if (root.get("backing_hash_16")) {
+        session.backing_hash_16 = root.str("backing_hash_16", session.backing_hash_16);
+    }
+    session.backing_gain_db = static_cast<float>(root.num("backing_gain_db", session.backing_gain_db));
+    if (const JsonVal* bm = root.get("backing_muted"); bm && bm->type == JsonVal::Bool) {
+        session.backing_muted = bm->bval;
+    }
+    if (bg_changed || (!lazy_audio && session.backing_l.empty() && session.backing_audio.empty())) {
+        session.backing_l.clear();
+        session.backing_r.clear();
+        session.backing_audio.clear();
+        if (!lazy_audio && !session.backing_path.empty()) {
+            load_backing_track_stereo(session, session.backing_path, session.backing_start_beat,
+                                      session.backing_gain_db, false);
         }
     }
 
+    if (const JsonVal* cbb = root.get("chords_by_bar")) {
+        session.chords_by_bar.clear();
+        if (cbb->type == JsonVal::Array) {
+            for (const auto& item : cbb->arr) {
+                if (item.type != JsonVal::Object) continue;
+                int bnum = static_cast<int>(std::round(item.num("bar", 0)));
+                std::string ch = item.str("chord");
+                if (ch.empty()) ch = item.str("symbol");
+                if (bnum >= 1 && !ch.empty()) session.chords_by_bar.push_back({bnum, ch});
+            }
+        } else if (cbb->type == JsonVal::Object) {
+            for (size_t ci = 0; ci < cbb->obj_keys.size() && ci < cbb->obj_vals.size(); ++ci) {
+                int bnum = 0;
+                try { bnum = std::stoi(cbb->obj_keys[ci]); } catch (...) { continue; }
+                const auto& cv = cbb->obj_vals[ci];
+                if (bnum >= 1 && cv.type == JsonVal::String && !cv.sval.empty()) {
+                    session.chords_by_bar.push_back({bnum, cv.sval});
+                }
+            }
+            std::sort(session.chords_by_bar.begin(), session.chords_by_bar.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+        }
+    }
+    if (const JsonVal* chs = root.get("chords"); chs && chs->type == JsonVal::Array) {
+        session.chords.clear();
+        for (const auto& cv : chs->arr) {
+            if (cv.type == JsonVal::String && !cv.sval.empty()) session.chords.push_back(cv.sval);
+        }
+    }
+    if (!root.get("key_root_pc")) {
+        std::string ks = root.str("key");
+        if (!ks.empty()) parse_key_string(ks, session.key_root_pc, session.scale_kind);
+    }
+
     if (const JsonVal* vp = root.get("vocal_profile"); vp && vp->type == JsonVal::Object) {
-        session.vocal_profile.floor_midi = static_cast<int>(vp->num("floor_midi", 45));
-        session.vocal_profile.sweet_ceiling_midi = static_cast<int>(vp->num("sweet_ceiling_midi", 65));
-        session.vocal_profile.hard_ceiling_midi = static_cast<int>(vp->num("hard_ceiling_midi", 67));
+        session.vocal_profile.name = vp->str("name", session.vocal_profile.name);
+        session.vocal_profile.volume_preference = vp->str("volume_preference", session.vocal_profile.volume_preference);
+        session.vocal_profile.measured = vp->boolean("measured", session.vocal_profile.measured);
+        session.vocal_profile.floor_midi = static_cast<int>(vp->num("floor_midi", 43));
+        session.vocal_profile.verse_ceiling_midi = static_cast<int>(vp->num("verse_ceiling_midi", 56));
+        session.vocal_profile.moderate_ceiling_midi = static_cast<int>(vp->num("moderate_ceiling_midi", 62));
+        session.vocal_profile.sweet_ceiling_midi = static_cast<int>(vp->num("sweet_ceiling_midi", 62));
+        session.vocal_profile.passaggio_midi = static_cast<int>(vp->num("passaggio_midi", 63));
+        session.vocal_profile.belt_ceiling_midi = static_cast<int>(vp->num("belt_ceiling_midi", 65));
+        session.vocal_profile.hard_ceiling_midi = static_cast<int>(vp->num("hard_ceiling_midi", 65));
+        if (const JsonVal* fr = vp->get("falsetto_range_midi"); fr && fr->type == JsonVal::Array && fr->arr.size() >= 2) {
+            session.vocal_profile.falsetto_min_midi = static_cast<int>(fr->arr[0].nval);
+            session.vocal_profile.falsetto_max_midi = static_cast<int>(fr->arr[1].nval);
+        }
     }
 
     if (const JsonVal* vg = root.get("vocal_guide")) {
@@ -6440,6 +6695,19 @@ void normalize_vocal_phrase_syllables(VocalPhrase& phrase) {
     size_t i = 0;
     while (i < phrase.syllables.size()) {
         size_t j = i + 1;
+        auto is_stutter_pair_fn = [](const VocalSyllable& a, const VocalSyllable& b) -> bool {
+            if (a.is_stutter_hit || b.is_stutter_hit) return true;
+            if (!a.phonetic_slice.empty() || !b.phonetic_slice.empty()) return true;
+            std::string ac = syl_to_lower(strip_edge_hyphens(a.text));
+            std::string bc = syl_to_lower(strip_edge_hyphens(b.text));
+            if (ac.empty() || bc.empty()) return false;
+            if (ac == bc && ac.size() <= 3) return true;
+            if (a.text.size() >= 2 && a.text.back() == '-' && ac.size() <= 2 &&
+                bc.size() > ac.size() && bc.rfind(ac, 0) == 0) {
+                return true;
+            }
+            return false;
+        };
         while (j < phrase.syllables.size()) {
             const auto& prev = phrase.syllables[j - 1];
             const auto& cur = phrase.syllables[j];
@@ -6447,8 +6715,9 @@ void normalize_vocal_phrase_syllables(VocalPhrase& phrase) {
             // Only join on explicit hyphenated syllables (size > 1), never treating standalone melisma "-" as a joiner to the NEXT word!
             bool prev_hyph = (prev.text.size() > 1 && prev.text.back() == '-');
             bool cur_hyph = (cur.text.size() > 1 && cur.text.front() == '-');
-            bool cur_melisma = (cur.text == "-");
-            if (same_w || prev_hyph || cur_hyph || cur_melisma) {
+            bool cur_melisma = (cur.text == "-" || cur.is_melisma);
+            bool stutter_pair = is_stutter_pair_fn(prev, cur);
+            if (stutter_pair || same_w || prev_hyph || cur_hyph || cur_melisma) {
                 ++j;
             } else {
                 break;
@@ -6458,7 +6727,7 @@ void normalize_vocal_phrase_syllables(VocalPhrase& phrase) {
         const size_t group_n = j - i;
         if (group_n == 1) {
             VocalSyllable sy = phrase.syllables[i];
-            if (sy.text != "-") sy.text = strip_edge_hyphens(sy.text);
+            if (sy.text != "-" && !sy.is_stutter_hit) sy.text = strip_edge_hyphens(sy.text);
             sy.word_idx = next_word_idx;
             sy.syl_idx = 0;
             healed.push_back(std::move(sy));
@@ -6468,20 +6737,31 @@ void normalize_vocal_phrase_syllables(VocalPhrase& phrase) {
         }
 
         bool has_melisma = false;
+        bool has_stutter = false;
         std::string joined;
         for (size_t k = i; k < j; ++k) {
-            if (phrase.syllables[k].text == "-") {
+            const auto& s = phrase.syllables[k];
+            if (s.is_stutter_hit) has_stutter = true;
+            if (s.text == "-" || s.is_melisma) {
                 has_melisma = true;
             } else {
-                joined += strip_edge_hyphens(phrase.syllables[k].text);
+                joined += strip_edge_hyphens(s.text);
+            }
+        }
+        if (!has_stutter) {
+            for (size_t k = i; k + 1 < j; ++k) {
+                if (is_stutter_pair_fn(phrase.syllables[k], phrase.syllables[k + 1])) {
+                    has_stutter = true;
+                    break;
+                }
             }
         }
 
-        // Preserve explicit melisma "-" continuations as distinct notes under the same word_idx without merging them away!
-        if (has_melisma) {
+        // Preserve explicit melisma "-" continuations AND stutter throws ("st-st-stay", "b-b-burn") as distinct notes!
+        if (has_melisma || has_stutter) {
             for (size_t k = 0; k < group_n; ++k) {
                 VocalSyllable sy = phrase.syllables[i + k];
-                if (sy.text != "-") sy.text = strip_edge_hyphens(sy.text);
+                if (sy.text != "-" && !has_stutter) sy.text = strip_edge_hyphens(sy.text);
                 sy.word_idx = next_word_idx;
                 sy.syl_idx = static_cast<int>(k);
                 healed.push_back(std::move(sy));
@@ -6602,9 +6882,13 @@ std::vector<ChoirWordSpan> assemble_choir_phrase_words(const VocalPhrase& phrase
 
 std::string format_pitch_pill_syllable(const VocalPhrase& phrase, size_t syl_idx) {
     if (syl_idx >= phrase.syllables.size()) return "";
-    const int widx = phrase.syllables[syl_idx].word_idx;
-    if (phrase.syllables[syl_idx].text == "-") return "";
-    std::string clean = strip_edge_hyphens(phrase.syllables[syl_idx].text);
+    const auto& cur = phrase.syllables[syl_idx];
+    // Cycle 3: always prefer clean orthographic display_text (never expose raw ARPAbet phonetic_slice!)
+    if (!cur.display_text.empty()) return cur.display_text;
+    const int widx = cur.word_idx;
+    if (cur.text == "-") return "";
+    if (cur.is_stutter_hit) return cur.text;
+    std::string clean = strip_edge_hyphens(cur.text);
     if (clean.empty()) return "";
 
     size_t first = syl_idx;
@@ -6644,7 +6928,7 @@ ChoirPhraseSelection select_choir_teleprompter_phrases(const VocalLayer& layer, 
     for (size_t i = 0; i < layer.phrases.size(); ++i) {
         const auto& ph = layer.phrases[i];
         double sb = static_cast<double>((ph.bar - 1) * 4);
-        double eb = sb + static_cast<double>(std::max(1, ph.bars) * 4);
+        double eb = sb + std::max(0.25, ph.bars) * 4.0;
         if (!ph.syllables.empty()) {
             double s_min = ph.syllables.front().p_center_beat;
             double e_max = s_min + std::max(0.08, ph.syllables.front().duration_beats);
@@ -6917,7 +7201,7 @@ void rebuild_phrase_metadata(VocalPhrase& phrase) {
     }
     phrase.bar = std::max(1, 1 + static_cast<int>(std::floor(std::max(0.0, min_b) / 4.0)));
     double bar_start_b = static_cast<double>(phrase.bar - 1) * 4.0;
-    phrase.bars = std::max(1, static_cast<int>(std::ceil(std::max(0.25, max_e - bar_start_b) / 4.0)));
+    phrase.bars = std::max(0.25, std::ceil(std::max(0.25, max_e - bar_start_b) * 2.0) / 8.0);
 
     auto words = assemble_choir_phrase_words(phrase);
     std::string disp;
@@ -7166,7 +7450,7 @@ GuideNoteRef guide_add_note(VocalLayer& layer,
         nph.id = "ph_" + std::to_string(layer.phrases.size() + 1);
         nph.section = layer.phrases.empty() ? "verse" : layer.phrases.back().section;
         nph.bar = std::max(1, 1 + static_cast<int>(std::floor(s_beat / 4.0)));
-        nph.bars = std::max(1, static_cast<int>(std::ceil(dur / 4.0)));
+        nph.bars = std::max(0.25, std::ceil(dur * 2.0) / 8.0);
         layer.phrases.push_back(std::move(nph));
         target_pi = static_cast<int>(layer.phrases.size()) - 1;
     }
@@ -7578,6 +7862,28 @@ AudioToGuideResult convert_audio_to_vocal_guide_layer(
             continue;
         }
         clean_segs.push_back(seg);
+    }
+
+    // 5a. Smooth trailing vibrato-tail blips (< 95 ms within 30 ms & <= 1.15 st of a sustained >= 225 ms note)
+    if (clean_segs.size() >= 2) {
+        std::vector<RawSeg> smoothed_segs;
+        smoothed_segs.reserve(clean_segs.size());
+        for (const auto& seg : clean_segs) {
+            int len = seg.f1 - seg.f0;
+            if (!smoothed_segs.empty() && !smoothed_segs.back().had_energy_split) {
+                auto& prev = smoothed_segs.back();
+                int prev_len = prev.f1 - prev.f0;
+                int gap = seg.f0 - prev.f1;
+                if (prev_len >= 45 && len < 19 && gap <= 6 &&
+                    std::fabs(seg.core_midi - prev.core_midi) <= 1.15f) {
+                    prev.f1 = seg.f1;
+                    prev.core_midi = compute_trimmed_pitch(prev.f0, prev.f1, &prev.pitch_std);
+                    continue;
+                }
+            }
+            smoothed_segs.push_back(seg);
+        }
+        clean_segs.swap(smoothed_segs);
     }
 
     const double bpm = std::max(40.0, opts.bpm);

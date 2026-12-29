@@ -8,12 +8,16 @@
 
 namespace nova_align {
 
-// Audio I/O (auto-resamples to 48 kHz mono float32; writes 24-bit 48 kHz WAV)
+// Audio I/O (auto-resamples to 48 kHz mono/stereo float32; writes 24-bit 48 kHz WAV)
 bool load_audio_file_mono_48k(const std::string& path, std::vector<float>& out_mono, std::string* err = nullptr);
+bool load_audio_file_stereo_48k(const std::string& path, std::vector<float>& out_l, std::vector<float>& out_r, std::string* err = nullptr);
 bool save_wav_24bit_48k(const std::string& path, const std::vector<float>& mono, std::string* err = nullptr);
 
-// Backing Instrumental Reference Track (mixed in AudioPreviewEngine only, NEVER exported with vocals)
+// Backing Instrumental Reference Track (stereo planar previewed in AudioPreviewEngine only, NEVER exported with vocals)
 bool load_backing_track(Session& session, const std::string& path, std::string* err = nullptr);
+bool load_backing_track_stereo(Session& session, const std::string& path,
+                               double start_beat = 0.0, float gain_db = -6.0f,
+                               bool override_mix = true, std::string* err = nullptr);
 
 // Vocal-to-MIDI & Guitar-Chords-to-MIDI Exporter (Standard MIDI File Type-0 with exact BPM tempo meta-event)
 bool export_take_to_midi(const Session& session, int take_idx, const std::string& out_mid_path, std::string* err = nullptr);

@@ -93,9 +93,11 @@ public:
     int replaying_take_idx() const { return replaying_take_idx_.load(std::memory_order_relaxed); }
     float replay_progress() const;
 
-    // Live Peak-Hold Meter Getter & Clip-Hold Reset
+    // Live Peak-Hold Meter Getter, Clip-Hold Reset & Duck State (QA-observable)
     float peak_hold_dbfs() const { return pitch_tracker_.peak_hold_dbfs(); }
     void reset_peak_hold() { pitch_tracker_.reset_peak_hold(); }
+    bool is_duck_engaged() const { return duck_engaged_; }
+    float current_duck_gain() const { return duck_env_; }
 
     void attach_session(Session* sess, std::mutex* sess_mutex);
 
@@ -179,6 +181,25 @@ private:
         void set_bandpass(float freq_hz, float q, float sr);
         float process(float x);
         void reset() { z1 = z2 = 0.0f; }
+    };
+
+    struct CueToneVoice {
+        double phase = 0.0;
+        int samples_left = 0;
+        int total_samples = 0;
+        int attack_samples = 384; // 8 ms @ 48 kHz
+        float freq_hz = 261.63f;
+        float gain = 0.35f;
+        // Optional second note for IntervalCue arpeggio (Lead -> Harmony!)
+        bool has_next = false;
+        int next_delay_samples = 0;
+        float next_freq_hz = 329.63f;
+        float next_gain = 0.35f;
+        int next_dur_samples = 22000;
+        void reset();
+        void trigger(float midi, float gain_lin, int dur_samples);
+        void trigger_interval(float lead_midi, float target_midi, float gain_lin, int note_samples, int gap_samples);
+        float tick(float sr);
     };
 
     struct GuideSynthVoice {
@@ -271,10 +292,19 @@ private:
     AlignSharedSync* shm_ = nullptr;
     uint32_t last_clap_state_gen_ = 0u;
 
-    // Live MPM Pitch Tracker + Guide Synth voices (primary target + optional Lead reference on harmony)
+    // Live MPM Pitch Tracker + Guide Synth voices (primary target + Ghost Lead ref + starting-pitch cue!)
     RealtimePitchTracker pitch_tracker_{static_cast<double>(SAMPLE_RATE)};
     GuideSynthVoice guide_voice_;
     GuideSynthVoice lead_ref_voice_;
+    CueToneVoice cue_voice_;
+
+    // Hysteresis Schmitt-trigger Auto-Duck state (calibrated to house_friendly_moderate)
+    bool duck_engaged_ = false;
+    int duck_hold_samples_ = 0;
+    float duck_env_ = 1.0f;
+    int last_cue_phrase_idx_ = -999;
+    int last_preroll_cue_beat_ = -999999;
+    int last_ci_cue_beat_ = -999;
 
     // Loop-wrap & non-ARA hardened capture state
     std::atomic<bool> capture_armed_{false};

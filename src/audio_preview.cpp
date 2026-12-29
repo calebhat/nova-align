@@ -417,6 +417,7 @@ bool AudioPreviewEngine::init(bool open_audio_device, const std::string& shm_nam
                 }
                 std::snprintf(shm_->shm_name, sizeof(shm_->shm_name), "%s", shm_name_.c_str());
                 shm_->app_connected.store(1u, std::memory_order_release);
+                shm_->app_pid.store(static_cast<uint32_t>(getpid()), std::memory_order_release);
                 shm_->app_heartbeat_ns.store(steady_ns(), std::memory_order_release);
                 // Sync initial in_ring_read to current write head so we don't ingest stale audio
                 shm_->in_ring_read.store(shm_->in_ring_write.load(std::memory_order_acquire), std::memory_order_release);
@@ -445,6 +446,8 @@ void AudioPreviewEngine::shutdown() {
     }
     if (shm_) {
         shm_->app_connected.store(0u, std::memory_order_release);
+        shm_->app_pid.store(0u, std::memory_order_release);
+        shm_->open_window_request.store(0u, std::memory_order_release);
         shm_->app_streaming_to_clap.store(0u, std::memory_order_release);
         shm_->sing_guide_active.store(0u, std::memory_order_release);
         shm_->capture_armed.store(0u, std::memory_order_release);
@@ -471,6 +474,11 @@ void AudioPreviewEngine::attach_session(Session* sess, std::mutex* sess_mutex) {
         } else {
             sess->vocal_guide.zoom_bars = sing_zoom_bars_.load(std::memory_order_relaxed);
         }
+        if (!show_lyric_bounce_override_.load(std::memory_order_relaxed)) {
+            show_lyric_bounce_.store(sess->vocal_guide.show_lyric_bounce, std::memory_order_relaxed);
+        } else {
+            sess->vocal_guide.show_lyric_bounce = show_lyric_bounce_.load(std::memory_order_relaxed);
+        }
         if (sess->practice_speed >= 0.5f && sess->practice_speed <= 1.5f) {
             practice_speed_.store(sess->practice_speed, std::memory_order_relaxed);
         }
@@ -487,6 +495,7 @@ void AudioPreviewEngine::sync_guide_state_from_session(const VocalGuide& vg) {
     last_active_guide_mode_.store(static_cast<int32_t>(remembered), std::memory_order_relaxed);
     guide_synth_mode_.store(static_cast<int32_t>(eff_mode), std::memory_order_release);
     hear_lead_active_.store(enabled, std::memory_order_release);
+    show_lyric_bounce_.store(vg.show_lyric_bounce, std::memory_order_relaxed);
 }
 
 void AudioPreviewEngine::set_guide_synth_mode(GuideSynthMode mode) {
@@ -554,6 +563,18 @@ void AudioPreviewEngine::set_sing_zoom_bars(float bars, bool persist_config) {
     if (session_ && sess_mutex_) {
         std::unique_lock<std::mutex> lk(*sess_mutex_, std::try_to_lock);
         if (lk.owns_lock()) session_->vocal_guide.zoom_bars = c;
+    }
+    if (persist_config) {
+        save_audio_calibration();
+    }
+}
+
+void AudioPreviewEngine::set_show_lyric_bounce(bool show, bool persist_config) {
+    show_lyric_bounce_.store(show, std::memory_order_relaxed);
+    show_lyric_bounce_override_.store(true, std::memory_order_release);
+    if (session_ && sess_mutex_) {
+        std::unique_lock<std::mutex> lk(*sess_mutex_, std::try_to_lock);
+        if (lk.owns_lock()) session_->vocal_guide.show_lyric_bounce = show;
     }
     if (persist_config) {
         save_audio_calibration();
@@ -854,6 +875,19 @@ bool AudioPreviewEngine::load_audio_calibration_from(const std::string& path) {
         sing_zoom_bars_.store(zb, std::memory_order_relaxed);
         sing_zoom_override_.store(true, std::memory_order_release);
     }
+    if (size_t p_lb = body.find("\"show_lyric_bounce\""); p_lb != std::string::npos) {
+        size_t colon = body.find(':', p_lb + 19);
+        if (colon != std::string::npos) {
+            size_t q = colon + 1;
+            while (q < body.size() && (body[q] == ' ' || body[q] == '\t')) ++q;
+            bool val = (body.compare(q, 4, "true") == 0);
+            bool valid_bool = val || (body.compare(q, 5, "false") == 0);
+            if (valid_bool) {
+                show_lyric_bounce_.store(val, std::memory_order_relaxed);
+                show_lyric_bounce_override_.store(true, std::memory_order_release);
+            }
+        }
+    }
     set_input_latency_samples(lat);
     set_manual_latency_nudge_ms(nudge);
     last_calib_ms_.store(static_cast<float>(lat) * 1000.0f / static_cast<float>(SAMPLE_RATE), std::memory_order_relaxed);
@@ -890,6 +924,7 @@ bool AudioPreviewEngine::save_audio_calibration_to(const std::string& path_str) 
         << "  \"manual_offset_ms\": " << nudge << ",\n"
         << "  \"guide_gain_db\": " << guide_gain_db_.load(std::memory_order_relaxed) << ",\n"
         << "  \"zoom_bars\": " << sing_zoom_bars_.load(std::memory_order_relaxed) << ",\n"
+        << "  \"show_lyric_bounce\": " << (show_lyric_bounce_.load(std::memory_order_relaxed) ? "true" : "false") << ",\n"
         << "  \"preferred_output_device\": \"" << json_escape_cfg(pref_dev) << "\"\n"
         << "}\n";
     return ofs.good();
@@ -1618,11 +1653,16 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
                     shm_->ring_r[idx] = out_interleaved[i * 2 + 1];
                 }
                 shm_->ring_write.store(w + static_cast<uint32_t>(frames), std::memory_order_release);
+                // Mute local SDL3 so blob preview plays cleanly ONCE through CLAP (never doubled!)
+                std::memset(out_interleaved, 0, static_cast<size_t>(frames) * 2 * sizeof(float));
+            } else if (shm_) {
+                shm_->app_streaming_to_clap.store(0u, std::memory_order_release);
             }
             meter_l_.store(pk, std::memory_order_relaxed);
             meter_r_.store(pk, std::memory_order_relaxed);
             phase_corr_.store(1.0f, std::memory_order_relaxed);
         } else {
+            if (shm_) shm_->app_streaming_to_clap.store(0u, std::memory_order_release);
             meter_l_.store(meter_l_.load(std::memory_order_relaxed) * 0.85f, std::memory_order_relaxed);
             meter_r_.store(meter_r_.load(std::memory_order_relaxed) * 0.85f, std::memory_order_relaxed);
         }
@@ -1639,10 +1679,46 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
         cur_beat_start = session_->timeline_start_beat + sec * (cur_bpm / 60.0);
     }
 
+    // Check whether non-SingGuide tabs actually have processed/edited/comped/soloed audio to replace Bitwig dry!
+    // Prevents unintended doubling when merely viewing 2 Comp / 3 Align / 4 Pitch with unmodified raw takes or RAW bypass!
+    auto take_has_active_edits = [](const Take& tk) -> bool {
+        if (tk.solo || tk.is_harmony_clone || tk.harmony_mode != HARM_UNISON) return true;
+        if (tk.pitch_correct_pct > 0.5f || tk.pitch_drift_pct > 0.5f) return true;
+        if (std::fabs(tk.vibrato_scale_pct - 100.0f) > 0.5f || tk.vib_add_depth_c > 0.5f) return true;
+        if (std::fabs(tk.formant_shift_st) > 0.05f || std::fabs(tk.micro_detune_cents) > 0.5f) return true;
+        if (tk.phase_lock_enabled || tk.polarity_inverted || tk.match_guide_pitch) return true;
+        if (!tk.warp_pins.empty()) return true;
+        for (const auto& b : tk.blobs) {
+            if (std::fabs(b.pitch_offset_st) > 0.01f || b.pitch_snap_pct > 0.5f ||
+                b.drift_smooth_pct > 0.5f || std::fabs(b.vibrato_scale_pct - 100.0f) > 0.5f ||
+                b.vib_add_depth_c > 0.5f || std::fabs(b.formant_shift_st) > 0.05f ||
+                std::fabs(b.gain_db) > 0.05f || std::fabs(b.time_start_offset_ms) > 0.5f ||
+                std::fabs(b.time_end_offset_ms) > 0.5f) {
+                return true;
+            }
+        }
+        for (const auto& ch : tk.chords) {
+            if (std::fabs(ch.pitch_shift_st) > 0.01f || std::fabs(ch.gain_db) > 0.05f) return true;
+            for (const auto& cn : ch.notes) {
+                if (cn.muted || std::fabs(cn.pitch_offset_st) > 0.01f || std::fabs(cn.gain_db) > 0.05f) return true;
+            }
+        }
+        return false;
+    };
+
     bool any_solo = false;
+    bool has_processed_replacement = false;
+    if (!session_->bypass_processed) {
+        if (session_->comp_enabled && !session_->master_comp_audio.empty()) {
+            has_processed_replacement = true;
+        }
+    }
     int64_t max_len = 0;
     for (const auto& t : session_->takes) {
         if (t.solo) any_solo = true;
+        if (!session_->bypass_processed && !t.muted && !t.rendered_audio.empty() && take_has_active_edits(t)) {
+            has_processed_replacement = true;
+        }
         int64_t len = static_cast<int64_t>(
             (session_->bypass_processed || t.rendered_audio.empty()) ? t.raw_audio.size() : t.rendered_audio.size());
         max_len = std::max(max_len, len);
@@ -1964,10 +2040,13 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
         playhead_.store(static_cast<int64_t>(std::llround(playhead_frac_)), std::memory_order_relaxed);
     }
 
-    // Clean Monitoring Split:
-    //   - During SingGuide OR recording: keep local SDL3/PipeWire stereo output UNMUTED and force out_ring OFF!
-    //   - Outside SingGuide & not recording: stream stereo preview into Bitwig Vocal Bus via out_ring!
-    if (allow_clap_out_ring && shm_) {
+    // Clean Zero-Doubling Monitoring Split:
+    //   - During SingGuide OR recording: keep local SDL3/PipeWire stereo output UNMUTED (guide/click) and force out_ring OFF!
+    //   - Outside SingGuide when Bitwig is playing:
+    //       * If PROC has active processed/comped/edited replacement audio: stream cleanly to CLAP (100% replace!) & mute SDL3!
+    //       * If RAW bypass or unedited takes: set app_streaming_to_clap=0 AND mute SDL3 so Bitwig plays 100% pure dry!
+    const bool wants_clap_stream = allow_clap_out_ring && (!slaved_to_bw || has_processed_replacement);
+    if (wants_clap_stream && shm_) {
         shm_->app_streaming_to_clap.store(1u, std::memory_order_release);
         uint32_t w = shm_->ring_write.load(std::memory_order_relaxed);
         for (int i = 0; i < frames; ++i) {
@@ -1976,11 +2055,14 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
             shm_->ring_r[idx] = out_interleaved[i * 2 + 1];
         }
         shm_->ring_write.store(w + static_cast<uint32_t>(frames), std::memory_order_release);
-        if (slaved_to_bw) {
+        // Always mute local SDL3 when streaming into CLAP so audio NEVER plays twice!
+        std::memset(out_interleaved, 0, static_cast<size_t>(frames) * 2 * sizeof(float));
+    } else {
+        if (shm_) shm_->app_streaming_to_clap.store(0u, std::memory_order_release);
+        if (slaved_to_bw && !sing_guide_mode) {
+            // Pure Bitwig dry passthrough — mute SDL3 so Bitwig + SDL3 NEVER double!
             std::memset(out_interleaved, 0, static_cast<size_t>(frames) * 2 * sizeof(float));
         }
-    } else if (shm_) {
-        shm_->app_streaming_to_clap.store(0u, std::memory_order_release);
     }
 
     meter_l_.store(pk_l, std::memory_order_relaxed);

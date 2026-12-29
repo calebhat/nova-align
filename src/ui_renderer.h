@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio_preview.h"
+#include "dsp_engine.h"
 #include "nova_align_types.h"
 
 #include <SDL3/SDL.h>
@@ -72,6 +73,7 @@ public:
     void set_view_range_sec(double start_sec, double end_sec);
     void set_open_select(const std::string& id);
     void set_poly_assign_mode(bool on) { poly_assign_mode_ = on; }
+    void set_demo_sg_selection(int count);
 
     SDL_Window* window() const { return window_; }
     bool should_quit() const { return should_quit_; }
@@ -324,23 +326,53 @@ private:
     int selected_blob_idx_ = -1;
     int selected_chord_idx_ = -1;
     int selected_chord_note_idx_ = -1;
+    int pb_hover_blob_idx_ = -1;
+    int pb_hover_frame_ = -1;
+    bool pb_ctx_menu_open_ = false;
+    float pb_ctx_x_ = 0.0f;
+    float pb_ctx_y_ = 0.0f;
+    int pb_ctx_blob_idx_ = -1;
+    int pb_ctx_frame_ = -1;
+
+    // Apple-quality hover tooltip state (~350ms dwell, zero flicker, clamped in viewport)
+    struct TooltipSpec {
+        std::string id;
+        RectF anchor;
+        std::string title;
+        std::string desc;
+        std::string shortcut;
+    };
+    TooltipSpec frame_tooltip_{};
+    bool has_frame_tooltip_ = false;
+    std::string active_tooltip_id_;
+    uint64_t tooltip_hover_start_ms_ = 0;
 
     // Deferred actions triggered during immediate-mode draw
     std::string pending_action_;
     int pending_take_idx_ = -1;
     bool needs_re_render_take_ = false;
     int re_render_take_idx_ = -1;
+    int pending_blob_preview_take_ = -1;
+    int pending_blob_preview_idx_ = -1;
 
     // SingGuide & In-Comp coaching state
-    void commit_sg_lyric_edit();
-    void commit_sg_lyric_edit_locked();
+    void commit_sg_lyric_edit(bool advance_next = false);
+    void commit_sg_lyric_edit_locked(bool advance_next = false);
     void cancel_sg_lyric_edit();
+    void render_sg_context_menu();
+    void render_pb_context_menu();
+    void register_tooltip(const std::string& id, RectF anchor, const std::string& title,
+                          const std::string& desc, const std::string& shortcut = "");
+    void render_hover_tooltip();
+    void update_cursor_kind(int kind);
+    void apply_sg_from_take_locked(int take_idx, bool keep_lyrics);
     float sing_min_midi_ = 48.0f;
     float sing_max_midi_ = 69.0f;
     float sg_zoom_bars_ = 4.0f; // Default 4 full bars (16 beats) phrase window!
     RectF sg_highway_rect_{};
     RectF sg_guide_vol_rect_{};
     bool sg_guide_vol_dirty_save_ = false;
+    bool sg_prefs_dirty_save_ = false;
     std::string active_comp_layer_ = "lead";
     std::function<void(double, double)> on_cue_bitwig_loop_;
     std::function<void()> on_toggle_transport_;
@@ -354,14 +386,45 @@ private:
     std::string coach_toast_;
     uint64_t coach_toast_until_ms_ = 0;
 
-    // SingGuide output device picker popover, vertical pitch drag & inline lyric edit
+    // SingGuide Piano-Roll Editor state (Full move/resize/marquee/split/undo + inline lyric edit)
+    SDL_Cursor* cursor_default_ = nullptr;
+    SDL_Cursor* cursor_ew_resize_ = nullptr;
+    SDL_Cursor* cursor_move_ = nullptr;
+    int current_cursor_kind_ = 0;
+    int desired_cursor_kind_ = 0;
+
     bool output_picker_open_ = false;
     RectF output_picker_btn_rect_{};
     std::vector<std::string> cached_output_devices_;
-    int sg_drag_phrase_idx_ = -1;
-    int sg_drag_syl_idx_ = -1;
+    GuideUndoStack sg_undo_stack_;
+    std::vector<GuideNoteRef> sg_selected_notes_;
+    int sg_drag_mode_ = 0; // 0=none, 1=move_body, 2=resize_left, 3=resize_right, 4=marquee
+    GuideNoteRef sg_drag_anchor_{};
+    float sg_drag_start_x_ = 0.0f;
     float sg_drag_start_y_ = 0.0f;
+    double sg_drag_orig_beat_ = 0.0;
+    double sg_drag_orig_dur_ = 0.5;
     float sg_drag_orig_midi_ = 60.0f;
+    int sg_drag_axis_lock_ = 0; // 0=free, 1=horiz, 2=vert (Shift lock)
+    bool sg_drag_changed_ = false;
+    VocalGuide sg_drag_base_guide_{};
+    std::vector<GuideNoteRef> sg_drag_base_selected_;
+    float sg_marquee_x0_ = 0.0f;
+    float sg_marquee_y0_ = 0.0f;
+    float sg_marquee_x1_ = 0.0f;
+    float sg_marquee_y1_ = 0.0f;
+    bool sg_marquee_additive_ = false;
+    std::vector<GuideNoteRef> sg_marquee_base_selected_;
+    GuideNoteRef sg_hover_note_{};
+    int sg_hover_edge_ = 0;
+    double sg_hover_beat_ = 0.0;
+    bool sg_ctx_menu_open_ = false;
+    float sg_ctx_x_ = 0.0f;
+    float sg_ctx_y_ = 0.0f;
+    GuideNoteRef sg_ctx_note_{};
+    double sg_ctx_beat_ = 0.0;
+    bool sg_a2m_snap_scale_ = false;
+    bool sg_show_demo_tooltip_ = false;
     bool sg_chart_dirty_ = false;
     bool sg_edit_lyric_active_ = false;
     int sg_edit_phrase_idx_ = -1;

@@ -499,7 +499,9 @@ inline std::vector<float> build_noise_protection_mask(
     int end_frame,
     int hop_samples,
     int region_samples,
-    int fade_samples = 192
+    int fade_samples = 192,
+    const std::vector<float>* voiced_conf = nullptr,
+    const std::vector<float>* hf_ratio = nullptr
 ) {
     std::vector<float> mask(static_cast<size_t>(std::max(0, region_samples)), 1.0f);
     if (zones.empty() || region_samples <= 0 || hop_samples <= 0 || end_frame <= start_frame) return mask;
@@ -509,7 +511,17 @@ inline std::vector<float> build_noise_protection_mask(
     auto is_noise_zone = [&](int abs_f) -> bool {
         if (abs_f < 0 || abs_f >= static_cast<int>(zones.size())) return false;
         uint8_t z = zones[static_cast<size_t>(abs_f)];
-        return z == ZONE_CONSONANT || z == ZONE_BREATH;
+        if (z == ZONE_CONSONANT || z == ZONE_BREATH) return true;
+        // Intra-blob sibilance gate: protect unvoiced high-HF consonant bursts trapped at blob edges!
+        if (voiced_conf && hf_ratio &&
+            abs_f < static_cast<int>(voiced_conf->size()) &&
+            abs_f < static_cast<int>(hf_ratio->size())) {
+            if ((*voiced_conf)[static_cast<size_t>(abs_f)] < 0.35f &&
+                (*hf_ratio)[static_cast<size_t>(abs_f)] > 0.32f) {
+                return true;
+            }
+        }
+        return false;
     };
 
     int f = 0;

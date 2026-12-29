@@ -177,6 +177,8 @@ struct VocalGuide {
     float zoom_bars = 4.0f;            // Persisted SingGuide phrase zoom window (1.5..12.0 bars)
     float tolerance_cents = 35.0f;
     bool hear_lead_on_harmony = true;
+    bool show_lyric_bounce = true;     // Toggle bouncing conductor ball + per-word highlight on teleprompter
+    float piano_roll_snap_beats = 0.5f;// 0.0=Off, 1.0=1/4, 0.5=1/8, 0.25=1/16
     MicCoaching default_mic_coaching;
     std::vector<VocalVariation> variations;
     std::vector<PhraseAuditOverlay> active_redo_overlays;
@@ -317,6 +319,7 @@ struct BlobDelta {
     float time_start_offset_ms = 0.0f;
     float time_end_offset_ms = 0.0f;
     float transition_pct = 35.0f;
+    bool custom_pitch_params = false;
 };
 
 struct ChordNote {
@@ -421,6 +424,7 @@ struct PitchBlob {
     // Phase 1/4 consonant-anchored syllable bounds (appended to preserve aggregate initializers)
     int onset_start_frame = -1; // consonant-anchored syllable start (<= start_frame; -1 = same as start_frame)
     int coda_end_frame = -1;    // consonant-anchored phrase coda end (>= end_frame; -1 = same as end_frame)
+    bool custom_pitch_params = false; // true => per-blob bidirectional override of take-wide pitch/drift/vib/glide/formant
 };
 
 struct AlignMetrics {

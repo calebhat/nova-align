@@ -223,7 +223,12 @@ bool WorkbenchUI::init(int width, int height, bool hidden_offscreen) {
     gl_ctx_ = SDL_GL_CreateContext(window_);
     if (!gl_ctx_) return false;
     SDL_GL_MakeCurrent(window_, gl_ctx_);
-    SDL_GL_SetSwapInterval(1);
+    // Non-blocking swap prevents Wayland/Hyprland wl_surface_frame __futex_wait freezes when occluded!
+    SDL_GL_SetSwapInterval(0);
+
+    cursor_default_ = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
+    cursor_ew_resize_ = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_EW_RESIZE);
+    cursor_move_ = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_MOVE);
 
     std::string fp_reg = find_font_path(false);
     std::string fp_bold = find_font_path(true);
@@ -267,6 +272,9 @@ void WorkbenchUI::shutdown() {
     font_bold_ = nullptr;
     if (font_reg_) { TTF_CloseFont(font_reg_); font_reg_ = nullptr; }
     if (gl_ctx_) { SDL_GL_DestroyContext(gl_ctx_); gl_ctx_ = nullptr; }
+    if (cursor_move_) { SDL_DestroyCursor(cursor_move_); cursor_move_ = nullptr; }
+    if (cursor_ew_resize_) { SDL_DestroyCursor(cursor_ew_resize_); cursor_ew_resize_ = nullptr; }
+    if (cursor_default_) { SDL_DestroyCursor(cursor_default_); cursor_default_ = nullptr; }
     if (window_) { SDL_DestroyWindow(window_); window_ = nullptr; }
     TTF_Quit();
 }
@@ -403,6 +411,8 @@ bool WorkbenchUI::reload_session() {
         selected_chord_note_idx_ = -1;
         undo_stack_.clear();
         redo_stack_.clear();
+        sg_undo_stack_.clear();
+        sg_selected_notes_.clear();
         set_status("Reloaded session: " + fs::path(path).filename().string());
     } else {
         set_status("Reload failed: " + (err.empty() ? path : err));
@@ -558,7 +568,20 @@ void WorkbenchUI::push_undo_snapshot(int take_idx) {
 }
 
 void WorkbenchUI::undo() {
-    if (!session_ || undo_stack_.empty()) {
+    if (!session_) return;
+    if (session_->view_mode == ViewMode::SingGuide) {
+        if (!sg_undo_stack_.undo(session_->vocal_guide)) {
+            set_status("Nothing to undo in Piano Roll.");
+            return;
+        }
+        sg_selected_notes_.clear();
+        sg_ctx_menu_open_ = false;
+        if (audio_) audio_->sync_guide_state_from_session(session_->vocal_guide);
+        sg_chart_dirty_ = true;
+        set_status("Undid Piano Roll edit (" + std::to_string(sg_undo_stack_.undo_states.size()) + " undo left).");
+        return;
+    }
+    if (undo_stack_.empty()) {
         set_status("Nothing to undo.");
         return;
     }
@@ -573,7 +596,20 @@ void WorkbenchUI::undo() {
 }
 
 void WorkbenchUI::redo() {
-    if (!session_ || redo_stack_.empty()) {
+    if (!session_) return;
+    if (session_->view_mode == ViewMode::SingGuide) {
+        if (!sg_undo_stack_.redo(session_->vocal_guide)) {
+            set_status("Nothing to redo in Piano Roll.");
+            return;
+        }
+        sg_selected_notes_.clear();
+        sg_ctx_menu_open_ = false;
+        if (audio_) audio_->sync_guide_state_from_session(session_->vocal_guide);
+        sg_chart_dirty_ = true;
+        set_status("Redid Piano Roll edit (" + std::to_string(sg_undo_stack_.redo_states.size()) + " redo left).");
+        return;
+    }
+    if (redo_stack_.empty()) {
         set_status("Nothing to redo.");
         return;
     }
@@ -1346,8 +1382,10 @@ void WorkbenchUI::handle_text_input(const char* utf8_text) {
     }
 }
 
-void WorkbenchUI::commit_sg_lyric_edit_locked() {
+void WorkbenchUI::commit_sg_lyric_edit_locked(bool advance_next) {
     if (!sg_edit_lyric_active_) return;
+    const int cur_pi = sg_edit_phrase_idx_;
+    const int cur_si = sg_edit_syl_idx_;
     sg_edit_lyric_active_ = false;
     if (window_) SDL_StopTextInput(window_);
     if (!session_) return;
@@ -1355,21 +1393,17 @@ void WorkbenchUI::commit_sg_lyric_edit_locked() {
     std::string trimmed = sg_edit_buf_;
     while (!trimmed.empty() && trimmed.front() == ' ') trimmed.erase(trimmed.begin());
     while (!trimmed.empty() && trimmed.back() == ' ') trimmed.pop_back();
-    if (!trimmed.empty()) {
-        if (VocalLayer* layer = session_->vocal_guide.active_layer()) {
-            if (sg_edit_phrase_idx_ >= 0 && sg_edit_phrase_idx_ < static_cast<int>(layer->phrases.size())) {
-                auto& ph = layer->phrases[static_cast<size_t>(sg_edit_phrase_idx_)];
-                if (sg_edit_syl_idx_ >= 0 && sg_edit_syl_idx_ < static_cast<int>(ph.syllables.size())) {
-                    auto& sy = ph.syllables[static_cast<size_t>(sg_edit_syl_idx_)];
+    VocalLayer* layer = session_->vocal_guide.active_layer();
+    if (!trimmed.empty() && layer) {
+        if (cur_pi >= 0 && cur_pi < static_cast<int>(layer->phrases.size())) {
+            auto& ph = layer->phrases[static_cast<size_t>(cur_pi)];
+            if (cur_si >= 0 && cur_si < static_cast<int>(ph.syllables.size())) {
+                auto& sy = ph.syllables[static_cast<size_t>(cur_si)];
+                if (sy.text != trimmed) {
+                    sg_undo_stack_.push(session_->vocal_guide);
                     sy.text = trimmed;
                     sy.pre_beat_offset_ms = compute_pre_beat_offset_ms_for_text(sy.text, &sy.onset_c);
-                    auto words = assemble_choir_phrase_words(ph);
-                    std::string disp;
-                    for (size_t i = 0; i < words.size(); ++i) {
-                        if (i > 0) disp.push_back(' ');
-                        disp += words[i].display_word;
-                    }
-                    ph.lyric_display = std::move(disp);
+                    rebuild_phrase_metadata(ph);
                     sg_chart_dirty_ = true;
                     char mb[96];
                     std::snprintf(mb, sizeof(mb), "Updated syllable -> \"%s\" (onset=%s, pre-beat=%.0f ms).",
@@ -1382,16 +1416,39 @@ void WorkbenchUI::commit_sg_lyric_edit_locked() {
     sg_edit_phrase_idx_ = -1;
     sg_edit_syl_idx_ = -1;
     sg_edit_buf_.clear();
+
+    // Tab advances directly to editing the next note's lyric!
+    if (advance_next && layer && cur_pi >= 0 && cur_pi < static_cast<int>(layer->phrases.size())) {
+        int next_pi = cur_pi;
+        int next_si = cur_si + 1;
+        if (next_si >= static_cast<int>(layer->phrases[static_cast<size_t>(next_pi)].syllables.size())) {
+            ++next_pi;
+            next_si = 0;
+            while (next_pi < static_cast<int>(layer->phrases.size()) &&
+                   layer->phrases[static_cast<size_t>(next_pi)].syllables.empty()) {
+                ++next_pi;
+            }
+        }
+        if (next_pi < static_cast<int>(layer->phrases.size()) &&
+            next_si < static_cast<int>(layer->phrases[static_cast<size_t>(next_pi)].syllables.size())) {
+            sg_edit_lyric_active_ = true;
+            sg_edit_phrase_idx_ = next_pi;
+            sg_edit_syl_idx_ = next_si;
+            sg_edit_buf_ = layer->phrases[static_cast<size_t>(next_pi)].syllables[static_cast<size_t>(next_si)].text;
+            sg_selected_notes_ = {{next_pi, next_si}};
+            if (window_) SDL_StartTextInput(window_);
+        }
+    }
 }
 
-void WorkbenchUI::commit_sg_lyric_edit() {
+void WorkbenchUI::commit_sg_lyric_edit(bool advance_next) {
     if (!sg_edit_lyric_active_) return;
     if (!session_ || !sess_mutex_) {
         cancel_sg_lyric_edit();
         return;
     }
     std::lock_guard<std::mutex> lk(*sess_mutex_);
-    commit_sg_lyric_edit_locked();
+    commit_sg_lyric_edit_locked(advance_next);
 }
 
 void WorkbenchUI::cancel_sg_lyric_edit() {
@@ -1409,6 +1466,7 @@ bool WorkbenchUI::process_event(const SDL_Event& ev) {
             handle_text_input(ev.text.text);
             break;
         case SDL_EVENT_QUIT:
+        case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
             should_quit_ = true;
             return false;
 
@@ -1504,10 +1562,17 @@ bool WorkbenchUI::process_event(const SDL_Event& ev) {
                     drag_blob_mode_ = 0;
                     drag_multi_orig_vals_.clear();
                 }
-                if (sg_drag_phrase_idx_ >= 0) {
-                    sg_drag_phrase_idx_ = -1;
-                    sg_drag_syl_idx_ = -1;
-                    sg_chart_dirty_ = true;
+                if (sg_drag_mode_ != 0) {
+                    if (sg_drag_mode_ >= 1 && sg_drag_mode_ <= 3 && sg_drag_changed_) {
+                        sg_undo_stack_.push(sg_drag_base_guide_);
+                        sg_chart_dirty_ = true;
+                    }
+                    sg_drag_mode_ = 0;
+                    sg_drag_axis_lock_ = 0;
+                    sg_drag_changed_ = false;
+                    sg_drag_anchor_ = {};
+                    sg_drag_base_selected_.clear();
+                    sg_marquee_base_selected_.clear();
                 }
             } else if (ev.button.button == SDL_BUTTON_MIDDLE) {
                 panning_canvas_ = false;
@@ -1538,13 +1603,21 @@ bool WorkbenchUI::process_event(const SDL_Event& ev) {
                     break;
                 }
                 if (sg_highway_rect_.contains(mouse_x_, mouse_y_)) {
+                    if ((shift_held_ || std::fabs(ev.wheel.x) > 0.01f) && audio_ && !audio_->is_actively_playing() && session_) {
+                        double spb = 60.0 / std::max(40.0, session_->bpm);
+                        double dir = (std::fabs(ev.wheel.x) > 0.01f) ? ev.wheel.x : -ev.wheel.y;
+                        int64_t delta_samps = static_cast<int64_t>(std::llround(dir * 2.0 * spb * SAMPLE_RATE));
+                        audio_->seek_sample(std::max<int64_t>(0, audio_->playhead_sample() + delta_samps));
+                        break;
+                    }
                     float factor = (ev.wheel.y > 0.0f) ? 0.85f : 1.18f;
                     sg_zoom_bars_ = std::clamp(sg_zoom_bars_ * factor, 1.5f, 12.0f);
                     if (session_ && sess_mutex_) {
                         std::lock_guard<std::mutex> lk(*sess_mutex_);
                         session_->vocal_guide.zoom_bars = sg_zoom_bars_;
                     }
-                    if (audio_) audio_->set_sing_zoom_bars(sg_zoom_bars_, true);
+                    if (audio_) audio_->set_sing_zoom_bars(sg_zoom_bars_, false);
+                    sg_prefs_dirty_save_ = true;
                     sg_chart_dirty_ = true;
                     break;
                 }
@@ -1576,6 +1649,16 @@ bool WorkbenchUI::process_event(const SDL_Event& ev) {
                 } else if (!ctrl_held_ && session_ && session_->view_mode == ViewMode::SwipeComp &&
                            (comp_max_scroll_ > 1.0f || alt_held_)) {
                     comp_scroll_y_ = std::clamp(comp_scroll_y_ - ev.wheel.y * 48.0f, 0.0f, comp_max_scroll_);
+                } else if (ctrl_held_ && session_ && session_->view_mode == ViewMode::PitchBlobs) {
+                    // Vertical pitch zoom (8..42 semitones) anchored around mouse MIDI pitch!
+                    float cur_span = std::max(6.0f, pitch_max_midi_ - pitch_min_midi_);
+                    float factor = (ev.wheel.y > 0.0f) ? 0.84f : 1.19f;
+                    float new_span = std::clamp(cur_span * factor, 8.0f, 42.0f);
+                    float u = std::clamp(1.0f - (mouse_y_ - canvas.y) / std::max(1.0f, canvas.h), 0.0f, 1.0f);
+                    float anchor_m = pitch_min_midi_ + u * cur_span;
+                    float new_min = std::clamp(anchor_m - u * new_span, 24.0f, 96.0f - new_span);
+                    pitch_min_midi_ = new_min;
+                    pitch_max_midi_ = new_min + new_span;
                 } else if (alt_held_ && session_ && session_->view_mode == ViewMode::PitchBlobs) {
                     float shift_m = ev.wheel.y * 2.0f;
                     float span_m = pitch_max_midi_ - pitch_min_midi_;
@@ -1606,7 +1689,9 @@ bool WorkbenchUI::process_event(const SDL_Event& ev) {
             // Inline SingGuide syllable text editor captures keyboard input cleanly
             if (sg_edit_lyric_active_) {
                 if (sym == SDLK_RETURN || sym == SDLK_KP_ENTER) {
-                    commit_sg_lyric_edit();
+                    commit_sg_lyric_edit(false);
+                } else if (sym == SDLK_TAB) {
+                    commit_sg_lyric_edit(true);
                 } else if (sym == SDLK_ESCAPE) {
                     cancel_sg_lyric_edit();
                 } else if (sym == SDLK_BACKSPACE && !sg_edit_buf_.empty()) {
@@ -1648,11 +1733,60 @@ bool WorkbenchUI::process_event(const SDL_Event& ev) {
                         set_status("No recorded take available to replay yet.");
                     }
                 }
+            } else if (sym == SDLK_ESCAPE && pb_ctx_menu_open_) {
+                pb_ctx_menu_open_ = false;
+            } else if (sym == SDLK_ESCAPE && sg_ctx_menu_open_) {
+                sg_ctx_menu_open_ = false;
             } else if (sym == SDLK_ESCAPE && is_select_open()) {
                 open_select_id_.clear();
                 select_open_anim_ = 0.0f;
             } else if (sym == SDLK_ESCAPE && output_picker_open_) {
                 output_picker_open_ = false;
+            } else if (sym == SDLK_ESCAPE && session_ && session_->view_mode == ViewMode::SingGuide) {
+                sg_selected_notes_.clear();
+                sg_show_demo_tooltip_ = false;
+            } else if ((sym == SDLK_DELETE || sym == SDLK_BACKSPACE) && !ctrl_held_ && !alt_held_ &&
+                       session_ && sess_mutex_ && session_->view_mode == ViewMode::SingGuide && !sg_selected_notes_.empty()) {
+                std::lock_guard<std::mutex> lk(*sess_mutex_);
+                if (VocalLayer* l = session_->vocal_guide.active_layer()) {
+                    sg_undo_stack_.push(session_->vocal_guide);
+                    int n_del = guide_delete_notes(*l, sg_selected_notes_);
+                    sg_selected_notes_.clear();
+                    sg_show_demo_tooltip_ = false;
+                    if (n_del > 0) {
+                        sg_chart_dirty_ = true;
+                        set_status("Deleted " + std::to_string(n_del) + " note(s) from Piano Roll (Ctrl+Z to undo).");
+                    }
+                }
+            } else if (sym == SDLK_S && !ctrl_held_ && !alt_held_ &&
+                       session_ && sess_mutex_ && session_->view_mode == ViewMode::SingGuide) {
+                std::lock_guard<std::mutex> lk(*sess_mutex_);
+                if (VocalLayer* l = session_->vocal_guide.active_layer()) {
+                    GuideNoteRef target = (sg_hover_note_.phrase_idx >= 0) ? sg_hover_note_
+                                        : (!sg_selected_notes_.empty() ? sg_selected_notes_.front() : GuideNoteRef{});
+                    double s_beat = (sg_hover_note_.phrase_idx >= 0) ? sg_hover_beat_ : -1.0;
+                    if (target.phrase_idx >= 0) {
+                        VocalGuide snap_before = session_->vocal_guide;
+                        GuideNoteRef second{};
+                        if (guide_split_note(*l, target, s_beat, 0.125, &second)) {
+                            sg_undo_stack_.push(snap_before);
+                            sg_selected_notes_ = {target, second};
+                            sg_chart_dirty_ = true;
+                            set_status("Split note into two syllables (Ctrl+Z to undo).");
+                        }
+                    }
+                }
+            } else if (sym == SDLK_A && ctrl_held_ && session_ && sess_mutex_ && session_->view_mode == ViewMode::SingGuide) {
+                std::lock_guard<std::mutex> lk(*sess_mutex_);
+                sg_selected_notes_.clear();
+                if (const VocalLayer* l = session_->vocal_guide.active_layer()) {
+                    for (int pi = 0; pi < static_cast<int>(l->phrases.size()); ++pi) {
+                        for (int si = 0; si < static_cast<int>(l->phrases[static_cast<size_t>(pi)].syllables.size()); ++si) {
+                            sg_selected_notes_.push_back({pi, si});
+                        }
+                    }
+                }
+                set_status("Selected all " + std::to_string(sg_selected_notes_.size()) + " notes in Piano Roll.");
             } else if (sym == SDLK_1 && session_) {
                 session_->view_mode = ViewMode::SingGuide;
             } else if (sym == SDLK_2 && session_) {
@@ -1694,23 +1828,41 @@ bool WorkbenchUI::process_event(const SDL_Event& ev) {
                     clear_blob_selection(session_->takes[session_->selected_take_idx]);
                     selected_blob_idx_ = -1;
                 }
-            } else if (sym == SDLK_X && session_ && session_->view_mode == ViewMode::PitchBlobs && audio_) {
+            } else if ((sym == SDLK_S || sym == SDLK_X) && !ctrl_held_ && !alt_held_ &&
+                       session_ && sess_mutex_ && session_->view_mode == ViewMode::PitchBlobs) {
+                std::lock_guard<std::mutex> lk(*sess_mutex_);
                 if (session_->selected_take_idx >= 0 && session_->selected_take_idx < static_cast<int>(session_->takes.size())) {
-                    push_undo_snapshot();
-                    int f = static_cast<int>(audio_->playhead_sample() / HOP_SAMPLES);
-                    if (split_blob_at_frame(session_->takes[session_->selected_take_idx], f)) {
-                        re_render_take_idx_ = session_->selected_take_idx;
-                        needs_re_render_take_ = true;
-                        set_status("Split pitch blob at playhead.");
+                    auto& tk = session_->takes[session_->selected_take_idx];
+                    int split_f = -1;
+                    if (sym == SDLK_S && pb_hover_blob_idx_ >= 0 && pb_hover_frame_ > 0) {
+                        split_f = pb_hover_frame_;
+                    } else if (sym == SDLK_S && selected_blob_idx_ >= 0 && selected_blob_idx_ < static_cast<int>(tk.blobs.size())) {
+                        const auto& sb = tk.blobs[static_cast<size_t>(selected_blob_idx_)];
+                        split_f = (sb.start_frame + sb.end_frame) / 2;
+                    } else if (audio_) {
+                        split_f = static_cast<int>(audio_->playhead_sample() / HOP_SAMPLES);
+                    }
+                    if (split_f > 0) {
+                        push_undo_snapshot();
+                        if (split_blob_at_frame(tk, split_f)) {
+                            compute_edited_pitch_contour(tk, nullptr, session_->key_root_pc, session_->scale_kind);
+                            re_render_take_idx_ = session_->selected_take_idx;
+                            needs_re_render_take_ = true;
+                            set_status("Split sung note into two editable segments (Ctrl+Z to undo).");
+                        }
                     }
                 }
-            } else if (sym == SDLK_J && session_ && session_->view_mode == ViewMode::PitchBlobs && selected_blob_idx_ >= 0) {
+            } else if ((sym == SDLK_J || sym == SDLK_M) && !ctrl_held_ && !alt_held_ &&
+                       session_ && sess_mutex_ && session_->view_mode == ViewMode::PitchBlobs && selected_blob_idx_ >= 0) {
+                std::lock_guard<std::mutex> lk(*sess_mutex_);
                 if (session_->selected_take_idx >= 0 && session_->selected_take_idx < static_cast<int>(session_->takes.size())) {
+                    auto& tk = session_->takes[session_->selected_take_idx];
                     push_undo_snapshot();
-                    if (merge_blob_with_next(session_->takes[session_->selected_take_idx], selected_blob_idx_)) {
+                    if (merge_blob_with_next(tk, selected_blob_idx_)) {
+                        compute_edited_pitch_contour(tk, nullptr, session_->key_root_pc, session_->scale_kind);
                         re_render_take_idx_ = session_->selected_take_idx;
                         needs_re_render_take_ = true;
-                        set_status("Merged pitch blob with next neighbor.");
+                        set_status("Merged pitch blob with next neighbor (Ctrl+Z to undo).");
                     }
                 }
             } else if (sym == SDLK_0) {
@@ -1893,6 +2045,14 @@ void WorkbenchUI::render_top_bar() {
                     pending_action_ = "auto_comp";
                 }
             }
+            static const char* TAB_TIPS[4] = {
+                "Lyrics teleprompter, Piano-Roll editor & Audio-to-MIDI guide.",
+                "Best-of phrase comping across recorded vocal takes.",
+                "Consonant-protected multi-take time alignment to Guide.",
+                "Melodyne-grade note pitch, drift, vibrato, split & harmony."
+            };
+            static const char* TAB_KEYS[4] = {"1", "2", "3", "4"};
+            register_tooltip("tab_" + std::to_string(i), sr, TABS[i].label, TAB_TIPS[i], TAB_KEYS[i]);
         }
     }
 
@@ -1901,29 +2061,39 @@ void WorkbenchUI::render_top_bar() {
     // -----------------------------------------------------------------------
     float rx = right_start;
     if (show_align_btn) {
-        if (draw_button("align_all", {rx, by, 58.0f, bh}, "Align", false, COL_EMERALD, true)) {
+        RectF ar{rx, by, 58.0f, bh};
+        if (draw_button("align_all", ar, "Align", false, COL_EMERALD, true)) {
             pending_action_ = "align_all";
         }
+        register_tooltip("btn_align", ar, "Align Takes", "Time-aligns all unlocked takes to Guide while protecting consonants.");
         rx += 64.0f;
     }
     if (show_proc_btn) {
-        if (draw_button("bypass", {rx, by, 54.0f, bh}, session_->bypass_processed ? "RAW" : "PROC",
+        RectF pr_btn{rx, by, 54.0f, bh};
+        if (draw_button("bypass", pr_btn, session_->bypass_processed ? "RAW" : "PROC",
                         session_->bypass_processed, COL_AMBER, true)) {
             session_->bypass_processed = !session_->bypass_processed;
         }
+        register_tooltip("btn_bypass", pr_btn, "Bypass Processed", "Instant A/B between edited audio (PROC) and raw takes (RAW).", "B");
         rx += 60.0f;
     }
     if (show_render_btn) {
-        if (draw_button("render_back", {rx, by, 98.0f, bh}, "Render Back", true, COL_EMERALD, true)) {
+        RectF rr{rx, by, 98.0f, bh};
+        if (draw_button("render_back", rr, "Render Back", true, COL_EMERALD, true)) {
             pending_action_ = "render_back";
         }
+        register_tooltip("btn_render", rr, "Render Back to Bitwig", "Commits aligned & tuned 24-bit audio cleanly onto Bitwig tracks.");
         rx += 105.0f;
         draw_vdiv(rx);
         rx += 7.0f;
     }
 
-    if (draw_button("save_btn", {rx, by, 56.0f, bh}, "Save", false, COL_CYAN, true)) {
-        pending_action_ = "save_session";
+    {
+        RectF sr_btn{rx, by, 56.0f, bh};
+        if (draw_button("save_btn", sr_btn, "Save", false, COL_CYAN, true)) {
+            pending_action_ = "save_session";
+        }
+        register_tooltip("btn_save", sr_btn, "Save Session", "Saves edits to .novaalign sidecar & exports phrasing reference.", "Ctrl+S");
     }
     rx += 62.0f;
 
@@ -1947,9 +2117,7 @@ void WorkbenchUI::render_top_bar() {
                     if (idx == 0) {
                         pending_action_ = "pull_bitwig";
                     } else if (idx == 1) {
-                        const char* def_loc = session_->project_dir.empty() ? nullptr : session_->project_dir.c_str();
-                        SDL_ShowOpenFileDialog(on_backing_dialog_cb, this, window_, BACKING_FILE_FILTERS, 2, def_loc, false);
-                        set_status("Select a Backing Instrumental WAV (or Alt+drop any audio file onto the window).");
+                        pending_action_ = "open_backing_dialog";
                     } else if (idx == 2) {
                         pending_action_ = "export_midi";
                     } else if (idx == 3) {
@@ -2245,6 +2413,23 @@ void WorkbenchUI::render_sidebar() {
         fill_rounded_rect(11.0f, y, outer_w, sec3_h, 8.0f, COL_SURFACE);
         stroke_rounded_rect(11.0f, y, outer_w, sec3_h, 8.0f, {COL_BORDER.r, COL_BORDER.g, COL_BORDER.b, 0.55f}, 1.0f);
         draw_text("PITCH & HARMONY", ix, y + 8.0f, COL_TEXT_DIM, true, true);
+
+        // Selection-aware Scope Badge (Scope: N Sel vs Scope: Full Track)
+        const int pb_sel_cnt = (session_->view_mode == ViewMode::PitchBlobs) ? count_selected_blobs(tk) : 0;
+        {
+            std::string sc_lbl = (pb_sel_cnt > 0)
+                ? ("Scope: " + std::to_string(pb_sel_cnt) + " Sel")
+                : "Scope: Full Track";
+            float sc_w = measure_text_w(sc_lbl, true, true) + 12.0f;
+            RectF sc_r{ix + sw - sc_w, y + 5.0f, sc_w, 18.0f};
+            Color4 sc_c = (pb_sel_cnt > 0) ? COL_CYAN : COL_SLATE;
+            fill_rounded_rect(sc_r.x, sc_r.y, sc_r.w, sc_r.h, 5.0f, {sc_c.r * 0.18f, sc_c.g * 0.18f, sc_c.b * 0.18f, 0.95f});
+            stroke_rounded_rect(sc_r.x, sc_r.y, sc_r.w, sc_r.h, 5.0f, {sc_c.r, sc_c.g, sc_c.b, 0.72f}, 1.0f);
+            draw_text(sc_lbl, sc_r.x + 6.0f, sc_r.y + 2.0f, sc_c, true, true);
+            register_tooltip("pb_scope", sc_r, "Correction Scope",
+                             pb_sel_cnt > 0 ? "Sliders below edit ONLY the selected notes bidirectionally."
+                                            : "Sliders below edit the full take. Select notes to sculpt individually.");
+        }
         float sy = y + 26.0f;
 
         static const std::vector<SelectOption> HARM_OPTS = {
@@ -2278,34 +2463,111 @@ void WorkbenchUI::render_sidebar() {
         }
         sy += 30.0f;
 
-        if (draw_slider("p_snap", {ix, sy, sw, 28}, "Pitch Scale Snap", tk.pitch_correct_pct, 0.0f, 100.0f, "%.0f%%", COL_VIOLET, in_insp)) {
+        // Compute live selection average when pb_sel_cnt > 0 so sliders display & edit selected notes cleanly!
+        auto read_sel_avg = [&](auto getter, float fallback) -> float {
+            if (pb_sel_cnt <= 0) return fallback;
+            double sum = 0.0;
+            int cnt = 0;
+            for (const auto& b : tk.blobs) {
+                if (!b.selected) continue;
+                sum += getter(b);
+                ++cnt;
+            }
+            return (cnt > 0) ? static_cast<float>(sum / cnt) : fallback;
+        };
+        auto init_custom_if_needed = [&](PitchBlob& b) {
+            if (!b.custom_pitch_params) {
+                b.pitch_snap_pct = std::max(b.pitch_snap_pct, tk.pitch_correct_pct);
+                b.drift_smooth_pct = std::max(b.drift_smooth_pct, tk.pitch_drift_pct);
+                b.vibrato_scale_pct = std::clamp((b.vibrato_scale_pct / 100.0f) * tk.vibrato_scale_pct, 0.0f, 200.0f);
+                b.vib_add_depth_c = std::max(b.vib_add_depth_c, tk.vib_add_depth_c);
+                b.formant_shift_st = b.formant_shift_st + tk.formant_shift_st;
+                if (std::abs(b.transition_pct - 35.0f) < 0.5f) b.transition_pct = tk.pitch_transition_pct;
+                b.custom_pitch_params = true;
+            }
+        };
+
+        float val_snap = read_sel_avg([&](const PitchBlob& b) { return b.custom_pitch_params ? b.pitch_snap_pct : std::max(b.pitch_snap_pct, tk.pitch_correct_pct); }, tk.pitch_correct_pct);
+        RectF r_snap{ix, sy, sw, 28};
+        if (draw_slider("p_snap", r_snap, "Pitch Lock (Scale)", val_snap, 0.0f, 100.0f, "%.0f%%", COL_VIOLET, in_insp)) {
+            if (pb_sel_cnt > 0) {
+                for (auto& b : tk.blobs) if (b.selected) { init_custom_if_needed(b); b.pitch_snap_pct = val_snap; }
+            } else {
+                tk.pitch_correct_pct = val_snap;
+            }
+            compute_edited_pitch_contour(tk, nullptr, session_->key_root_pc, session_->scale_kind);
             slider_dirty_pitch_ = true;
         }
+        register_tooltip("sl_snap", r_snap, "Pitch Lock", "Pulls note centers toward the active key & scale without flattening vibrato.");
         sy += 34.0f;
 
-        if (draw_slider("p_drift", {ix, sy, sw, 28}, "Pitch Drift Smooth", tk.pitch_drift_pct, 0.0f, 100.0f, "%.0f%%", COL_VIOLET, in_insp)) {
+        float val_drift = read_sel_avg([&](const PitchBlob& b) { return b.custom_pitch_params ? b.drift_smooth_pct : std::max(b.drift_smooth_pct, tk.pitch_drift_pct); }, tk.pitch_drift_pct);
+        RectF r_drift{ix, sy, sw, 28};
+        if (draw_slider("p_drift", r_drift, "Variance / Drift", val_drift, 0.0f, 100.0f, "%.0f%%", COL_VIOLET, in_insp)) {
+            if (pb_sel_cnt > 0) {
+                for (auto& b : tk.blobs) if (b.selected) { init_custom_if_needed(b); b.drift_smooth_pct = val_drift; }
+            } else {
+                tk.pitch_drift_pct = val_drift;
+            }
+            compute_edited_pitch_contour(tk, nullptr, session_->key_root_pc, session_->scale_kind);
             slider_dirty_pitch_ = true;
         }
+        register_tooltip("sl_drift", r_drift, "Variance / Drift", "Smooths slow flat/sharp pitch wander (<2.6 Hz) while keeping natural 5-7 Hz vibrato.");
         sy += 34.0f;
 
-        if (draw_slider("p_glide", {ix, sy, sw, 28}, "Pitch Glide", tk.pitch_transition_pct, 0.0f, 100.0f, "%.0f%%", COL_CYAN, in_insp)) {
+        float val_glide = read_sel_avg([&](const PitchBlob& b) { return b.custom_pitch_params ? b.transition_pct : tk.pitch_transition_pct; }, tk.pitch_transition_pct);
+        RectF r_glide{ix, sy, sw, 28};
+        if (draw_slider("p_glide", r_glide, "Pitch Glide", val_glide, 0.0f, 100.0f, "%.0f%%", COL_CYAN, in_insp)) {
+            if (pb_sel_cnt > 0) {
+                for (auto& b : tk.blobs) if (b.selected) { init_custom_if_needed(b); b.transition_pct = val_glide; }
+            } else {
+                tk.pitch_transition_pct = val_glide;
+            }
+            compute_edited_pitch_contour(tk, nullptr, session_->key_root_pc, session_->scale_kind);
             slider_dirty_pitch_ = true;
         }
+        register_tooltip("sl_glide", r_glide, "Pitch Glide", "Sets transition scoop speed between adjacent notes (0% hard step, 100% smooth slide).");
         sy += 34.0f;
 
-        if (draw_slider("v_scale", {ix, sy, sw, 28}, "Vibrato Scale", tk.vibrato_scale_pct, 0.0f, 200.0f, "%.0f%%", COL_CYAN, in_insp)) {
+        float val_vib = read_sel_avg([&](const PitchBlob& b) { return b.custom_pitch_params ? b.vibrato_scale_pct : (b.vibrato_scale_pct * tk.vibrato_scale_pct * 0.01f); }, tk.vibrato_scale_pct);
+        RectF r_vib{ix, sy, sw, 28};
+        if (draw_slider("v_scale", r_vib, "Vibrato Depth", val_vib, 0.0f, 200.0f, "%.0f%%", COL_CYAN, in_insp)) {
+            if (pb_sel_cnt > 0) {
+                for (auto& b : tk.blobs) if (b.selected) { init_custom_if_needed(b); b.vibrato_scale_pct = val_vib; }
+            } else {
+                tk.vibrato_scale_pct = val_vib;
+            }
+            compute_edited_pitch_contour(tk, nullptr, session_->key_root_pc, session_->scale_kind);
             slider_dirty_pitch_ = true;
         }
+        register_tooltip("sl_vib", r_vib, "Vibrato Depth", "Scales natural vocal vibrato depth (0% flat, 100% original, 200% deeper).");
         sy += 34.0f;
 
-        if (draw_slider("v_add", {ix, sy, sw, 28}, "Add Organic Vibrato", tk.vib_add_depth_c, 0.0f, 60.0f, "%.0f ct", COL_EMERALD, in_insp)) {
+        float val_vadd = read_sel_avg([&](const PitchBlob& b) { return b.custom_pitch_params ? b.vib_add_depth_c : std::max(b.vib_add_depth_c, tk.vib_add_depth_c); }, tk.vib_add_depth_c);
+        RectF r_vadd{ix, sy, sw, 28};
+        if (draw_slider("v_add", r_vadd, "Add Organic Vibrato", val_vadd, 0.0f, 60.0f, "%.0f ct", COL_EMERALD, in_insp)) {
+            if (pb_sel_cnt > 0) {
+                for (auto& b : tk.blobs) if (b.selected) { init_custom_if_needed(b); b.vib_add_depth_c = val_vadd; }
+            } else {
+                tk.vib_add_depth_c = val_vadd;
+            }
+            compute_edited_pitch_contour(tk, nullptr, session_->key_root_pc, session_->scale_kind);
             slider_dirty_pitch_ = true;
         }
+        register_tooltip("sl_vadd", r_vadd, "Add Organic Vibrato", "Blooms natural delayed 5.4 Hz vibrato into sustained notes.");
         sy += 34.0f;
 
-        if (draw_slider("formant", {ix, sy, sw, 28}, "Formant Shift", tk.formant_shift_st, -6.0f, 6.0f, "%+.1f st", COL_VIOLET, in_insp)) {
+        float val_form = read_sel_avg([&](const PitchBlob& b) { return b.custom_pitch_params ? b.formant_shift_st : (b.formant_shift_st + tk.formant_shift_st); }, tk.formant_shift_st);
+        RectF r_form{ix, sy, sw, 28};
+        if (draw_slider("formant", r_form, "Formant Shift", val_form, -6.0f, 6.0f, "%+.1f st", COL_VIOLET, in_insp)) {
+            if (pb_sel_cnt > 0) {
+                for (auto& b : tk.blobs) if (b.selected) { init_custom_if_needed(b); b.formant_shift_st = val_form; }
+            } else {
+                tk.formant_shift_st = val_form;
+            }
             slider_dirty_pitch_ = true;
         }
+        register_tooltip("sl_formant", r_form, "Formant Shift", "Shifts vocal timbre brighter (+) or deeper (-) without changing musical pitch.");
         y += sec3_h + 8.0f;
     }
 
@@ -2926,7 +3188,9 @@ void WorkbenchUI::render_pitch_blobs(RectF area) {
         }
 
         // Precompute overlay bar rects so clicks on buttons/dropdowns never trigger marquee/blob drag!
-        RectF snap_guide_btn_r{grid.x + grid.w - 368.0f, grid.y + 8.0f, 110.0f, 28.0f};
+        RectF zoom_vm_btn_r{grid.x + grid.w - 434.0f, grid.y + 8.0f, 30.0f, 28.0f};
+        RectF zoom_vp_btn_r{grid.x + grid.w - 402.0f, grid.y + 8.0f, 30.0f, 28.0f};
+        RectF snap_guide_btn_r{grid.x + grid.w - 366.0f, grid.y + 8.0f, 108.0f, 28.0f};
         RectF safe_harm_btn_r{grid.x + grid.w - 252.0f, grid.y + 8.0f, 100.0f, 28.0f};
         RectF ghosts_btn_r{grid.x + grid.w - 146.0f, grid.y + 8.0f, 136.0f, 28.0f};
         int sel_count = count_selected_blobs(tk);
@@ -2940,14 +3204,18 @@ void WorkbenchUI::render_pitch_blobs(RectF area) {
         bool chord_note_bar_visible = (chord_bar_visible &&
                                        selected_chord_note_idx_ >= 0 &&
                                        selected_chord_note_idx_ < static_cast<int>(tk.chords[selected_chord_idx_].notes.size()));
-        float mb_w = chord_note_bar_visible ? 610.0f : (chord_bar_visible ? 656.0f : 582.0f);
-        RectF micro_bar_r{grid.x + 10.0f, grid.y + 8.0f, std::min(mb_w, grid.w - 388.0f), 32.0f};
-        bool click_on_overlay = (is_select_open() ||
+        float mb_w = chord_note_bar_visible ? 610.0f : (chord_bar_visible ? 656.0f : 636.0f);
+        RectF micro_bar_r{grid.x + 10.0f, grid.y + 8.0f, std::min(mb_w, grid.w - 452.0f), 32.0f};
+        bool click_on_overlay = (is_select_open() || pb_ctx_menu_open_ ||
+                                 zoom_vm_btn_r.contains(mouse_x_, mouse_y_) ||
+                                 zoom_vp_btn_r.contains(mouse_x_, mouse_y_) ||
                                  ghosts_btn_r.contains(mouse_x_, mouse_y_) ||
                                  snap_guide_btn_r.contains(mouse_x_, mouse_y_) ||
                                  safe_harm_btn_r.contains(mouse_x_, mouse_y_) ||
                                  ((sel_count > 0 || chord_bar_visible) && micro_bar_r.contains(mouse_x_, mouse_y_)));
 
+        pb_hover_blob_idx_ = -1;
+        pb_hover_frame_ = -1;
         if (tk.track_mode != TrackMode::GuitarPoly) {
             bool clicked_any_blob = false;
             std::vector<RectF> blob_rects(tk.blobs.size());
@@ -3010,6 +3278,27 @@ void WorkbenchUI::render_pitch_blobs(RectF area) {
 
                 bool sel_b = b.selected || (bi == selected_blob_idx_);
                 bool hov_b = !click_on_overlay && br.contains(mouse_x_, mouse_y_);
+                if (hov_b) {
+                    pb_hover_blob_idx_ = bi;
+                    pb_hover_frame_ = static_cast<int>(x_to_sample(mouse_x_, grid) / HOP_SAMPLES);
+                    if (br.w >= 20.0f && (mouse_x_ <= br.x + 6.0f || mouse_x_ >= br.x + br.w - 6.0f)) {
+                        desired_cursor_kind_ = 1;
+                    } else {
+                        desired_cursor_kind_ = 2;
+                    }
+                    if (mouse_right_pressed_) {
+                        pb_ctx_menu_open_ = true;
+                        pb_ctx_x_ = mouse_x_;
+                        pb_ctx_y_ = mouse_y_;
+                        pb_ctx_blob_idx_ = bi;
+                        pb_ctx_frame_ = pb_hover_frame_;
+                        if (!b.selected) {
+                            clear_blob_selection(tk);
+                            b.selected = true;
+                        }
+                        selected_blob_idx_ = bi;
+                    }
+                }
                 float bht = animate_scalar("bl:" + std::to_string(bi), hov_b ? 1.0f : 0.0f, 20.0f);
                 Color4 bc = sel_b ? COL_CYAN : Color4{tk.color_r, tk.color_g, tk.color_b, 1.0f};
                 if (sel_b || bht > 0.05f) {
@@ -3074,9 +3363,10 @@ void WorkbenchUI::render_pitch_blobs(RectF area) {
                         } else {
                             drag_blob_mode_ = 1;
                             drag_blob_orig_val_ = b.pitch_offset_st;
-                            // Live single-blob pitch audition on press!
+                            // Defer live single-blob pitch audition until AFTER releasing *sess_mutex_ (prevents AA self-deadlock!)
                             if (audio_) {
-                                audio_->trigger_blob_preview(session_->selected_take_idx, bi);
+                                pending_blob_preview_take_ = session_->selected_take_idx;
+                                pending_blob_preview_idx_ = bi;
                                 last_audition_st_ = static_cast<int>(std::round(b.orig_midi + b.pitch_offset_st));
                                 last_audition_ms_ = SDL_GetTicks();
                             }
@@ -3152,7 +3442,8 @@ void WorkbenchUI::render_pitch_blobs(RectF area) {
                     int cur_st = static_cast<int>(std::round(anchor.orig_midi + anchor.pitch_offset_st));
                     uint64_t now_ms = SDL_GetTicks();
                     if (audio_ && cur_st != last_audition_st_ && (now_ms - last_audition_ms_) >= 85) {
-                        audio_->trigger_blob_preview(session_->selected_take_idx, drag_blob_idx_);
+                        pending_blob_preview_take_ = session_->selected_take_idx;
+                        pending_blob_preview_idx_ = drag_blob_idx_;
                         last_audition_st_ = cur_st;
                         last_audition_ms_ = now_ms;
                     }
@@ -3492,70 +3783,109 @@ void WorkbenchUI::render_pitch_blobs(RectF area) {
                 }
             }
         } else if (tk.track_mode != TrackMode::GuitarPoly && sel_count > 0) {
-            RectF mb{grid.x + 10.0f, grid.y + 8.0f, std::min(582.0f, grid.w - 388.0f), 32.0f};
+            RectF mb{grid.x + 10.0f, grid.y + 8.0f, std::min(636.0f, grid.w - 452.0f), 32.0f};
             draw_shadow_rect(mb.x, mb.y, mb.w, mb.h, 8.0f, 8.0f, 0.36f);
             fill_rounded_rect_grad(mb.x, mb.y, mb.w, mb.h, 8.0f, COL_POPOVER, lift_col(COL_POPOVER, -0.02f));
             stroke_rounded_rect(mb.x, mb.y, mb.w, mb.h, 8.0f, {COL_CYAN.r, COL_CYAN.g, COL_CYAN.b, 0.80f}, 1.2f);
 
             std::string info_str;
-            if (sel_count == 1) {
-                int idx = selected_blob_idx_;
-                if (idx < 0 || idx >= static_cast<int>(tk.blobs.size()) || !tk.blobs[idx].selected) {
-                    for (int k = 0; k < static_cast<int>(tk.blobs.size()); ++k) {
-                        if (tk.blobs[k].selected) { idx = k; break; }
-                    }
+            int primary_bi = selected_blob_idx_;
+            if (primary_bi < 0 || primary_bi >= static_cast<int>(tk.blobs.size()) || !tk.blobs[primary_bi].selected) {
+                for (int k = 0; k < static_cast<int>(tk.blobs.size()); ++k) {
+                    if (tk.blobs[k].selected) { primary_bi = k; break; }
                 }
-                if (idx >= 0 && idx < static_cast<int>(tk.blobs.size())) {
-                    const auto& b = tk.blobs[idx];
-                    int nm = static_cast<int>(std::round(b.orig_midi + b.pitch_offset_st));
-                    char info[96];
-                    std::snprintf(info, sizeof(info), "BLOB %s%d  %+.1fst  Vib %.0f%%  %+.1fdB",
-                                  note_name_pc(nm), (nm / 12) - 1, b.pitch_offset_st, b.vibrato_scale_pct, b.gain_db);
-                    info_str = info;
-                }
-            } else {
-                info_str = std::to_string(sel_count) + " Blobs Selected (Batch Edit)";
             }
-            draw_text(truncate_to_width(info_str, mb.w - 310.0f, true, true), mb.x + 10.0f, mb.y + 8.5f, COL_TEXT, true, true);
+            if (sel_count == 1 && primary_bi >= 0 && primary_bi < static_cast<int>(tk.blobs.size())) {
+                const auto& b = tk.blobs[primary_bi];
+                float live_m = b.orig_midi + b.pitch_offset_st;
+                int nm = static_cast<int>(std::round(live_m));
+                int c_err = static_cast<int>(std::round((live_m - static_cast<float>(nm)) * 100.0f));
+                float eff_drf = b.custom_pitch_params ? b.drift_smooth_pct : std::max(b.drift_smooth_pct, tk.pitch_drift_pct);
+                char info[112];
+                std::snprintf(info, sizeof(info), "%s%d (%+dc) · Drf %.0f%% · Vib %.0f%%",
+                              note_name_pc(nm), (nm / 12) - 1, c_err, eff_drf, b.vibrato_scale_pct);
+                info_str = info;
+            } else {
+                info_str = "Scope: " + std::to_string(sel_count) + " Selected";
+            }
+            draw_text(truncate_to_width(info_str, std::max(80.0f, mb.w - 398.0f), true, true), mb.x + 10.0f, mb.y + 8.5f, COL_TEXT, true, true);
 
             bool did_batch_edit = false;
-            float bx = mb.x + mb.w - 294.0f;
-            if (draw_button("bg_snap", {bx, mb.y + 4.0f, 52.0f, 24.0f}, "Snap", false, COL_VIOLET, true)) {
+            float bx = mb.x + mb.w - 392.0f;
+            RectF r_split{bx, mb.y + 4.0f, 46.0f, 24.0f};
+            if (draw_button("bg_split", r_split, "Split", false, COL_AMBER, true)) {
+                if (primary_bi >= 0 && primary_bi < static_cast<int>(tk.blobs.size())) {
+                    push_undo_snapshot();
+                    int mid_f = (tk.blobs[primary_bi].start_frame + tk.blobs[primary_bi].end_frame) / 2;
+                    if (split_blob_at_frame(tk, mid_f)) {
+                        did_batch_edit = true;
+                        set_status("Split sung note into two independent editable notes (Ctrl+Z to undo).");
+                    }
+                }
+            }
+            register_tooltip("mb_split", r_split, "Split Note", "Splits the selected sung note into two independent notes with a click-free S-curve.", "S");
+
+            RectF r_drf{bx + 50.0f, mb.y + 4.0f, 52.0f, 24.0f};
+            if (draw_button("bg_drift", r_drf, "Drift", false, COL_VIOLET, true)) {
+                push_undo_snapshot();
+                for (auto& b : tk.blobs) {
+                    if (!b.selected) continue;
+                    b.custom_pitch_params = true;
+                    b.drift_smooth_pct = (b.drift_smooth_pct >= 65.0f) ? 0.0f : 80.0f;
+                }
+                did_batch_edit = true;
+            }
+            register_tooltip("mb_drift", r_drf, "Smooth Drift (80%)", "Toggles slow <2.6 Hz pitch drift smoothing on selected notes while keeping vibrato.");
+
+            RectF r_sn{bx + 106.0f, mb.y + 4.0f, 48.0f, 24.0f};
+            if (draw_button("bg_snap", r_sn, "Snap", false, COL_VIOLET, true)) {
                 push_undo_snapshot();
                 for (auto& b : tk.blobs) {
                     if (!b.selected) continue;
                     float tgt = nearest_scale_midi(b.orig_midi + b.pitch_offset_st, session_->key_root_pc, session_->scale_kind);
                     b.pitch_offset_st = std::clamp(tgt - b.orig_midi, -24.0f, 24.0f);
                     b.pitch_snap_pct = 100.0f;
+                    b.custom_pitch_params = true;
                 }
                 did_batch_edit = true;
             }
-            if (draw_button("bg_flat", {bx + 56.0f, mb.y + 4.0f, 70.0f, 24.0f}, "Flat Vib", false, COL_CYAN, true)) {
+            register_tooltip("mb_snap", r_sn, "Snap to Key", "Snaps selected notes cleanly to the nearest scale degree in the project key.");
+
+            RectF r_fv{bx + 158.0f, mb.y + 4.0f, 64.0f, 24.0f};
+            if (draw_button("bg_flat", r_fv, "Flat Vib", false, COL_CYAN, true)) {
                 push_undo_snapshot();
-                for (auto& b : tk.blobs) if (b.selected) b.vibrato_scale_pct = 0.0f;
+                for (auto& b : tk.blobs) if (b.selected) { b.custom_pitch_params = true; b.vibrato_scale_pct = 0.0f; }
                 did_batch_edit = true;
             }
-            if (draw_button("bg_m", {bx + 130.0f, mb.y + 4.0f, 48.0f, 24.0f}, "-2dB", false, COL_CYAN, true)) {
+            register_tooltip("mb_fv", r_fv, "Flatten Vibrato", "Sets vibrato depth to 0% on selected notes for glassy pop/EDM polish.");
+
+            if (draw_button("bg_m", {bx + 226.0f, mb.y + 4.0f, 48.0f, 24.0f}, "-2dB", false, COL_CYAN, true)) {
                 push_undo_snapshot();
                 for (auto& b : tk.blobs) if (b.selected) b.gain_db = std::clamp(b.gain_db - 2.0f, -24.0f, 12.0f);
                 did_batch_edit = true;
             }
-            if (draw_button("bg_p", {bx + 182.0f, mb.y + 4.0f, 48.0f, 24.0f}, "+2dB", false, COL_EMERALD, true)) {
+            if (draw_button("bg_p", {bx + 278.0f, mb.y + 4.0f, 48.0f, 24.0f}, "+2dB", false, COL_EMERALD, true)) {
                 push_undo_snapshot();
                 for (auto& b : tk.blobs) if (b.selected) b.gain_db = std::clamp(b.gain_db + 2.0f, -24.0f, 12.0f);
                 did_batch_edit = true;
             }
-            if (draw_button("bg_r", {bx + 234.0f, mb.y + 4.0f, 52.0f, 24.0f}, "Reset", false, COL_ROSE, true)) {
+            RectF r_rst{bx + 330.0f, mb.y + 4.0f, 54.0f, 24.0f};
+            if (draw_button("bg_r", r_rst, "Reset", false, COL_ROSE, true)) {
                 push_undo_snapshot();
                 for (auto& b : tk.blobs) {
                     if (!b.selected) continue;
                     b.pitch_offset_st = 0.0f;
                     b.pitch_snap_pct = 0.0f;
+                    b.drift_smooth_pct = 0.0f;
                     b.vibrato_scale_pct = 100.0f;
+                    b.vib_add_depth_c = 0.0f;
+                    b.formant_shift_st = 0.0f;
                     b.gain_db = 0.0f;
+                    b.custom_pitch_params = false;
                 }
                 did_batch_edit = true;
             }
+            register_tooltip("mb_rst", r_rst, "Reset Notes", "Restores original pitch, drift, vibrato, formant & gain on selected notes.");
             if (did_batch_edit) {
                 compute_edited_pitch_contour(tk, nullptr, session_->key_root_pc, session_->scale_kind);
                 re_render_take_idx_ = session_->selected_take_idx;
@@ -3563,13 +3893,35 @@ void WorkbenchUI::render_pitch_blobs(RectF area) {
             }
         }
 
-        // Top-right Pitch View quick overlay controls: Snap to Guide + Ceiling-Safe Harmony + Display Select
+        // Top-right Pitch View quick overlay controls: Vertical Zoom V-/V+ + Snap to Guide + Ceiling-Safe Harmony + Display Select
+        if (draw_button("pb_zv_out", zoom_vm_btn_r, "V-", false, COL_CYAN, true)) {
+            float mid = 0.5f * (pitch_min_midi_ + pitch_max_midi_);
+            float ns = std::clamp((pitch_max_midi_ - pitch_min_midi_) * 1.25f, 8.0f, 42.0f);
+            pitch_min_midi_ = std::clamp(mid - ns * 0.5f, 24.0f, 96.0f - ns);
+            pitch_max_midi_ = pitch_min_midi_ + ns;
+        }
+        register_tooltip("pb_zv_out_t", zoom_vm_btn_r, "Vertical Zoom Out", "Show more octaves on the pitch grid.", "Ctrl+Scroll");
+
+        if (draw_button("pb_zv_in", zoom_vp_btn_r, "V+", false, COL_CYAN, true)) {
+            float mid = 0.5f * (pitch_min_midi_ + pitch_max_midi_);
+            float ns = std::clamp((pitch_max_midi_ - pitch_min_midi_) * 0.78f, 8.0f, 42.0f);
+            pitch_min_midi_ = std::clamp(mid - ns * 0.5f, 24.0f, 96.0f - ns);
+            pitch_max_midi_ = pitch_min_midi_ + ns;
+        }
+        register_tooltip("pb_zv_in_t", zoom_vp_btn_r, "Vertical Zoom In", "Make pitch rows taller to inspect fine drift & vibrato curves.", "Ctrl+Scroll");
+
         if (draw_button("snap_guide_btn", snap_guide_btn_r, "Snap to Guide", false, COL_EMERALD, true)) {
             pending_action_ = "snap_to_guide";
         }
+        register_tooltip("pb_snap_g", snap_guide_btn_r, "Snap to Guide",
+                         sel_count > 0 ? "Locks selected sung notes to your Vocal Guide melody with natural drift & vibrato."
+                                       : "Locks sung notes to your Vocal Guide melody with natural drift & vibrato.");
+
         if (draw_button("safe_harm_btn", safe_harm_btn_r, "+ Safe Harm", false, COL_CYAN, true)) {
             pending_action_ = "dup_safe_harmony";
         }
+        register_tooltip("pb_safe_h", safe_harm_btn_r, "Add Ceiling-Safe Harmony", "Clones take into a natural vocal harmony avoiding harsh notes above F4/G4.");
+
         static const std::vector<SelectOption> OVERLAY_OPTS = {
             {"Ghosts + Rails", "All guides"},
             {"Guide Rails",    "No ghosts"},
@@ -3581,6 +3933,7 @@ void WorkbenchUI::render_pitch_blobs(RectF area) {
                         pitch_overlay_mode_ = std::clamp(idx, 0, 2);
                         session_->show_ghost_takes = (pitch_overlay_mode_ == 0);
                     }, COL_VIOLET, 178.0f);
+        register_tooltip("pb_overlay", ghosts_btn_r, "Pitch Grid Overlays", "Toggle Vocal Guide target rails and ghost curves from other takes.", "G");
 
         // Inline FIX_IN_ALIGN coaching badge strip at bottom-left of pitch grid when flagged
         for (const auto& ov : tk.phrase_audits) {
@@ -3765,9 +4118,10 @@ void WorkbenchUI::render_sing_guide(RectF area) {
         return false;
     };
 
-    const float add_btn_w = 108.0f;
-    const float more_btn_w = 72.0f;
-    const float pills_limit_x = max_left_x - add_btn_w - 6.0f;
+    const float add_btn_w = 100.0f;
+    const float from_audio_w = 104.0f;
+    const float more_btn_w = 68.0f;
+    const float pills_limit_x = max_left_x - add_btn_w - from_audio_w - 12.0f;
 
     auto measure_pill_w = [&](const LayerTab& lt, bool is_act) -> float {
         float w = 12.0f + (is_act ? 14.0f : 0.0f) + measure_text_w(lt.label, true, true) + 12.0f;
@@ -3925,19 +4279,52 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                             pending_action_ = "remove_guide_layer";
                         }
                     }, COL_VIOLET, 240.0f);
+        rx += add_btn_w + 6.0f;
+    }
+
+    // Audio-to-MIDI & Restart Dropdown ("From Audio v") right beside + Add Track v
+    {
+        std::vector<SelectOption> a2m_opts = {
+            {"Pull Live Take -> Guide (Keep Lyrics)", "Sung rhythm"},
+            {"Pull Live Take -> Guide (Hum / Blank)", "Hum melody"},
+            {"Current Take -> Editable Guide",        "Use loaded take"},
+            {"Restart Blank Lead",                    "Empty canvas"},
+            {"Scale Snap on Convert",                 sg_a2m_snap_scale_ ? "On (Key)" : "Off (Chromatic)"}
+        };
+        RectF fa_r{rx, r1y, from_audio_w, row_h};
+        draw_select("sel_sg_from_audio", fa_r, "From Audio",
+                    a2m_opts, sg_a2m_snap_scale_ ? 4 : -1,
+                    [this](int idx) {
+                        if (idx == 0) {
+                            pending_action_ = "a2m_pull_keep_lyrics";
+                        } else if (idx == 1) {
+                            pending_action_ = "a2m_pull_hum";
+                        } else if (idx == 2) {
+                            pending_action_ = "a2m_current_take";
+                        } else if (idx == 3) {
+                            pending_action_ = "a2m_restart_blank";
+                        } else if (idx == 4) {
+                            sg_a2m_snap_scale_ = !sg_a2m_snap_scale_;
+                            set_status(sg_a2m_snap_scale_
+                                ? "Audio -> Guide Scale Snap ON (snaps converted notes to project key)."
+                                : "Audio -> Guide Scale Snap OFF (preserves chromatic notes & bends).");
+                        }
+                    }, COL_CYAN, 310.0f);
+        register_tooltip("sg_from_audio", fa_r, "From Audio (Audio-to-MIDI)",
+                         "Converts a sung/hummed take into editable Guide MIDI and aligns your lyrics to how you sang.");
     }
 
     // -----------------------------------------------------------------------
     // Row 2: Pitch Guide Cluster (Guide Pitch ON/OFF + Guide Vol + Mode + Timbre)
-    //      | View & Setup Cluster (Zoom + Speed + Click + Setup v)
+    //      | View, Teleprompter & Piano-Roll Cluster (Zoom + Speed + Click + Cue Ball + Snap + Setup v)
     // -----------------------------------------------------------------------
     float r2x = dock.x + 12.0f;
 
     // 2a. Crisp 1-Click "Guide Pitch" ON/OFF Pill (silences BOTH guide_voice_ & lead_ref_voice_, 1:1 synced!)
     const bool guide_pitch_on = vg.is_hear_lead_enabled();
     {
-        RectF gp_r{r2x, r2y, 108.0f, row_h};
-        bool can_hit = !is_select_open();
+        RectF gp_r{r2x, r2y, 104.0f, row_h};
+        bool can_hit = !is_select_open() && !sg_ctx_menu_open_;
         bool hov = can_hit && gp_r.contains(mouse_x_, mouse_y_);
         float ht = animate_scalar("h:sg_gp", hov ? 1.0f : 0.0f, 20.0f);
         float at = animate_scalar("a:sg_gp", guide_pitch_on ? 1.0f : 0.0f, 18.0f);
@@ -3951,9 +4338,9 @@ void WorkbenchUI::render_sing_guide(RectF area) {
         }
         fill_rounded_rect_grad(gp_r.x, gp_r.y, gp_r.w, gp_r.h, 7.0f, bg_top, bg_bot);
         stroke_rounded_rect(gp_r.x, gp_r.y, gp_r.w, gp_r.h, 7.0f, bd, guide_pitch_on ? 1.35f : 1.0f);
-        fill_circle(gp_r.x + 13.0f, gp_r.y + gp_r.h * 0.5f, 3.6f,
+        fill_circle(gp_r.x + 12.0f, gp_r.y + gp_r.h * 0.5f, 3.6f,
                     guide_pitch_on ? COL_EMERALD : Color4{0.34f, 0.38f, 0.46f, 1.0f}, 12);
-        draw_text("Guide Pitch", gp_r.x + 23.0f, gp_r.y + (gp_r.h - 14.0f) * 0.5f - 0.5f,
+        draw_text("Guide Pitch", gp_r.x + 21.0f, gp_r.y + (gp_r.h - 14.0f) * 0.5f - 0.5f,
                   guide_pitch_on ? COL_TEXT : lerp_col(COL_TEXT_DIM, COL_TEXT_SUB, ht), true, true);
         if (hov && mouse_just_pressed_) {
             const bool next_on = !guide_pitch_on;
@@ -3965,15 +4352,15 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                    (vg.guide_synth_mode == GuideSynthMode::AlwaysOn ? "Always On)" : "Auto-Duck)"))
                 : "Guide Pitch OFF — follow-along pitch guide silenced.");
         }
-        r2x += gp_r.w + 6.0f;
+        r2x += gp_r.w + 5.0f;
     }
 
     // 2b. Tactile Guide Synth Volume Slider (-24..+12 dB) right beside Guide Pitch!
     {
         float g_db = audio_ ? audio_->guide_gain_db() : vg.guide_gain_db;
-        RectF vol_r{r2x, r2y, 166.0f, row_h};
+        RectF vol_r{r2x, r2y, 146.0f, row_h};
         sg_guide_vol_rect_ = vol_r;
-        bool vol_hov = !is_select_open() && vol_r.contains(mouse_x_, mouse_y_);
+        bool vol_hov = !is_select_open() && !sg_ctx_menu_open_ && vol_r.contains(mouse_x_, mouse_y_);
         bool vol_act = (active_slider_id_ == "sg_guide_vol");
         fill_rounded_rect_grad(vol_r.x, vol_r.y, vol_r.w, vol_r.h, 7.0f,
                                (vol_hov || vol_act) ? COL_CARD_HI : COL_CARD, lift_col(COL_CARD, -0.02f));
@@ -3983,8 +4370,8 @@ void WorkbenchUI::render_sing_guide(RectF area) {
             active_slider_id_ = "sg_guide_vol";
             vol_act = true;
         }
-        const float tr_x = vol_r.x + 10.0f;
-        const float tr_w = vol_r.w - 20.0f;
+        const float tr_x = vol_r.x + 9.0f;
+        const float tr_w = vol_r.w - 18.0f;
         const float tr_y = vol_r.y + 19.5f;
         if (vol_act && mouse_down_) {
             float u = std::clamp((mouse_x_ - tr_x) / std::max(1.0f, tr_w), 0.0f, 1.0f);
@@ -4007,12 +4394,12 @@ void WorkbenchUI::render_sing_guide(RectF area) {
         fill_circle(thumb_x, tr_y + 2.25f, vol_act ? 5.6f : 4.6f, guide_pitch_on ? COL_TEXT : COL_TEXT_SUB, 14);
         fill_circle(thumb_x, tr_y + 2.25f, vol_act ? 2.8f : 2.2f, bar_c, 12);
 
-        draw_text("Guide Vol", vol_r.x + 10.0f, vol_r.y + 2.5f, guide_pitch_on ? COL_TEXT_SUB : COL_TEXT_DIM, true, true);
+        draw_text("Guide Vol", vol_r.x + 9.0f, vol_r.y + 2.5f, guide_pitch_on ? COL_TEXT_SUB : COL_TEXT_DIM, true, true);
         char vb[24];
         std::snprintf(vb, sizeof(vb), "%+.0f dB", std::fabs(g_db) < 0.05f ? 0.0f : g_db);
         float vw = measure_text_w(vb, true, true);
-        draw_text(vb, vol_r.x + vol_r.w - vw - 9.0f, vol_r.y + 2.5f, bar_c, true, true);
-        r2x += vol_r.w + 6.0f;
+        draw_text(vb, vol_r.x + vol_r.w - vw - 8.0f, vol_r.y + 2.5f, bar_c, true, true);
+        r2x += vol_r.w + 5.0f;
     }
 
     // 2c. Compact Guide Mode Select (1:1 synced with Guide Pitch pill!)
@@ -4022,7 +4409,7 @@ void WorkbenchUI::render_sing_guide(RectF area) {
         {"Always On", "Continuous"}
     };
     int gsm_idx = std::clamp(static_cast<int>(vg.guide_synth_mode), 0, 2);
-    draw_select("sel_sg_mode", {r2x, r2y, 98.0f, row_h},
+    draw_select("sel_sg_mode", {r2x, r2y, 94.0f, row_h},
                 GSM_OPTS[gsm_idx].label, GSM_OPTS, gsm_idx,
                 [this](int idx) {
                     int clamped = std::clamp(idx, 0, 2);
@@ -4032,7 +4419,7 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                     sg_chart_dirty_ = true;
                     set_status("Guide Pitch -> " + GSM_OPTS[clamped].label);
                 }, COL_EMERALD, 196.0f);
-    r2x += 104.0f;
+    r2x += 99.0f;
 
     // 2d. Compact Guide Timbre Select
     static const std::vector<SelectOption> GST_OPTS = {
@@ -4042,17 +4429,17 @@ void WorkbenchUI::render_sing_guide(RectF area) {
     };
     static const char* GST_SHORT[3] = {"Warm", "Bright", "Soft Bell"};
     int gst_idx = std::clamp(static_cast<int>(vg.guide_synth_timbre), 0, 2);
-    draw_select("sel_sg_timbre", {r2x, r2y, 84.0f, row_h},
+    draw_select("sel_sg_timbre", {r2x, r2y, 78.0f, row_h},
                 GST_SHORT[gst_idx], GST_OPTS, gst_idx,
                 [this](int idx) {
                     session_->vocal_guide.guide_synth_timbre = static_cast<GuideSynthTimbre>(std::clamp(idx, 0, 2));
                     sg_chart_dirty_ = true;
                 }, COL_VIOLET, 206.0f);
-    r2x += 92.0f;
+    r2x += 84.0f;
 
-    // Hairline divider separating Pitch Guide cluster from View & Setup cluster
+    // Hairline divider separating Pitch Guide cluster from View & Editor cluster
     draw_line(r2x, r2y + 4.0f, r2x, r2y + row_h - 4.0f, {0.26f, 0.30f, 0.38f, 0.55f}, 1.0f);
-    r2x += 9.0f;
+    r2x += 7.0f;
 
     // 2e. Phrase Zoom Select (persisted in audio.json & session JSON)
     {
@@ -4071,20 +4458,21 @@ void WorkbenchUI::render_sing_guide(RectF area) {
         }
         char zb[32];
         if (std::fabs(sg_zoom_bars_ - std::round(sg_zoom_bars_)) < 0.08f) {
-            std::snprintf(zb, sizeof(zb), "Zoom: %.0f Bars", std::round(sg_zoom_bars_));
+            std::snprintf(zb, sizeof(zb), "Zoom: %.0fB", std::round(sg_zoom_bars_));
         } else {
-            std::snprintf(zb, sizeof(zb), "Zoom: %.1f Bars", sg_zoom_bars_);
+            std::snprintf(zb, sizeof(zb), "Zoom: %.1fB", sg_zoom_bars_);
         }
-        draw_select("sel_sg_zoom", {r2x, r2y, 114.0f, row_h}, zb, ZOOM_OPTS, z_cur,
+        draw_select("sel_sg_zoom", {r2x, r2y, 92.0f, row_h}, zb, ZOOM_OPTS, z_cur,
                     [this](int idx) {
                         int zi = std::clamp(idx, 0, 3);
                         sg_zoom_bars_ = ZOOM_BARS[zi];
                         if (session_) session_->vocal_guide.zoom_bars = sg_zoom_bars_;
-                        if (audio_) audio_->set_sing_zoom_bars(sg_zoom_bars_, true);
+                        if (audio_) audio_->set_sing_zoom_bars(sg_zoom_bars_, false);
+                        sg_prefs_dirty_save_ = true;
                         sg_chart_dirty_ = true;
                         set_status("SingGuide phrase zoom -> " + ZOOM_OPTS[zi].label + " (" + ZOOM_OPTS[zi].sublabel + ", saved)");
                     }, COL_CYAN, 178.0f);
-        r2x += 120.0f;
+        r2x += 97.0f;
     }
 
     // 2f. Practice Speed Select
@@ -4096,7 +4484,7 @@ void WorkbenchUI::render_sing_guide(RectF area) {
         {"0.75x", "Slow drill"}
     };
     int spd_idx = (cur_spd < 0.80f) ? 2 : (cur_spd < 0.92f ? 1 : 0);
-    draw_select("sel_sg_speed", {r2x, r2y, 68.0f, row_h},
+    draw_select("sel_sg_speed", {r2x, r2y, 62.0f, row_h},
                 SPD_OPTS[spd_idx].label, SPD_OPTS, spd_idx,
                 [this](int idx) {
                     int si = std::clamp(idx, 0, 2);
@@ -4104,15 +4492,78 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                     if (audio_) audio_->set_practice_speed(SPDS[si]);
                     set_status("Practice speed -> " + SPD_OPTS[si].label + " (standalone Guide Pitch tempo)");
                 }, COL_AMBER, 160.0f);
-    r2x += 74.0f;
+    r2x += 67.0f;
 
     // 2g. Click Toggle Pill
     bool click_on = audio_ && audio_->pre_roll_click_enabled();
-    if (draw_button("sg_click", {r2x, r2y, 64.0f, row_h}, "Click", click_on, COL_EMERALD, true)) {
+    if (draw_button("sg_click", {r2x, r2y, 54.0f, row_h}, "Click", click_on, COL_EMERALD, true, !is_select_open() && !sg_ctx_menu_open_)) {
         if (audio_) audio_->set_pre_roll_click_enabled(!click_on);
         set_status(click_on ? "Pre-roll click OFF." : "Pre-roll click ON.");
     }
-    r2x += 70.0f;
+    r2x += 59.0f;
+
+    // 2g2. Crisp 1-Click "Cue Ball" Toggle Pill (hides bouncing conductor ball + per-word highlight on teleprompter!)
+    {
+        const bool cue_on = vg.show_lyric_bounce;
+        RectF cb_r{r2x, r2y, 82.0f, row_h};
+        bool can_hit = !is_select_open() && !sg_ctx_menu_open_;
+        bool hov = can_hit && cb_r.contains(mouse_x_, mouse_y_);
+        float ht = animate_scalar("h:sg_cueball", hov ? 1.0f : 0.0f, 20.0f);
+        float at = animate_scalar("a:sg_cueball", cue_on ? 1.0f : 0.0f, 18.0f);
+        Color4 bg_top = lerp_col(lerp_col(COL_CARD, COL_CARD_HI, ht),
+                                 {0.04f, 0.22f, 0.29f, 1.0f}, at);
+        Color4 bg_bot = lift_col(bg_top, -0.02f);
+        Color4 bd = lerp_col(lerp_col(COL_BORDER, COL_BORDER_HI, ht), COL_CYAN, at);
+        fill_rounded_rect_grad(cb_r.x, cb_r.y, cb_r.w, cb_r.h, 7.0f, bg_top, bg_bot);
+        stroke_rounded_rect(cb_r.x, cb_r.y, cb_r.w, cb_r.h, 7.0f, bd, cue_on ? 1.35f : 1.0f);
+        fill_circle(cb_r.x + 11.5f, cb_r.y + cb_r.h * 0.5f, 3.4f,
+                    cue_on ? COL_CYAN : Color4{0.34f, 0.38f, 0.46f, 1.0f}, 12);
+        draw_text("Cue Ball", cb_r.x + 20.0f, cb_r.y + (cb_r.h - 14.0f) * 0.5f - 0.5f,
+                  cue_on ? COL_TEXT : lerp_col(COL_TEXT_DIM, COL_TEXT_SUB, ht), true, true);
+        if (hov && mouse_just_pressed_) {
+            const bool next_cb = !cue_on;
+            vg.show_lyric_bounce = next_cb;
+            if (audio_) audio_->set_show_lyric_bounce(next_cb, false);
+            sg_prefs_dirty_save_ = true;
+            sg_chart_dirty_ = true;
+            set_status(next_cb
+                ? "Cue Ball ON — bouncing conductor ball & syllable highlight active."
+                : "Cue Ball OFF — clean static lyrics for distraction-free reading.");
+        }
+        register_tooltip("sg_cueball", cb_r, "Cue Ball Toggle",
+                         "Turns the bouncing lyric timing ball & word highlight ON/OFF for distraction-free reading.");
+        r2x += cb_r.w + 5.0f;
+    }
+
+    // 2g3. Piano-Roll Grid Snap Select (Off | 1/4 | 1/8 | 1/16) — zero arrow cyclers!
+    {
+        static const float SNAP_VALS[4] = {0.0f, 1.0f, 0.5f, 0.25f};
+        static const char* SNAP_SHORT[4] = {"Snap: Off", "Snap: 1/4", "Snap: 1/8", "Snap: 1/16"};
+        static const std::vector<SelectOption> SNAP_OPTS = {
+            {"Off",  "Free micro-timing"},
+            {"1/4",  "Quarter beat"},
+            {"1/8",  "Eighth note"},
+            {"1/16", "Sixteenth note"}
+        };
+        int sn_cur = 2;
+        if (vg.piano_roll_snap_beats <= 0.01f) sn_cur = 0;
+        else if (vg.piano_roll_snap_beats >= 0.75f) sn_cur = 1;
+        else if (vg.piano_roll_snap_beats >= 0.35f) sn_cur = 2;
+        else sn_cur = 3;
+        RectF sn_r{r2x, r2y, 88.0f, row_h};
+        draw_select("sel_sg_snap", sn_r,
+                    SNAP_SHORT[sn_cur], SNAP_OPTS, sn_cur,
+                    [this](int idx) {
+                        int si = std::clamp(idx, 0, 3);
+                        session_->vocal_guide.piano_roll_snap_beats = SNAP_VALS[si];
+                        sg_chart_dirty_ = true;
+                        set_status(std::string("Piano-Roll grid snap -> ") + SNAP_OPTS[si].label +
+                                   " (hold Alt while dragging for free micro-timing).");
+                    }, COL_CYAN, 200.0f);
+        register_tooltip("sg_snap", sn_r, "Piano-Roll Grid Snap",
+                         "Sets note start & edge resize grid snap. Hold Alt while dragging for free micro-timing.", "Alt+Drag");
+        r2x += 93.0f;
+    }
 
     // 2h. Clean "Setup v" Apple Select Dropdown (Audio Output, Capture Arm, Count-In, Latency Calib + Take Actions!)
     {
@@ -4129,9 +4580,7 @@ void WorkbenchUI::render_sing_guide(RectF area) {
             cal_sub = cb;
         }
         std::string act_dev = audio_ ? audio_->active_playback_device() : "Default";
-        if (open_select_id_ == "sel_sg_setup" && (cached_output_devices_.empty() || select_just_toggled_) && audio_) {
-            cached_output_devices_ = audio_->list_playback_devices();
-        }
+        // Note: cached_output_devices_ is refreshed BEFORE acquiring *sess_mutex_ in render_frame() (deadlock-free!)
 
         enum class SetupKind { Capture, CountIn, Calib, Replay, Star, Trash, Output };
         struct SetupEntry { SetupKind kind; std::string param; };
@@ -4183,7 +4632,7 @@ void WorkbenchUI::render_sing_guide(RectF area) {
             push_output_entry(d, short_d, "Audio");
         }
 
-        RectF setup_r{r2x, r2y, 82.0f, row_h};
+        RectF setup_r{r2x, r2y, 74.0f, row_h};
         draw_select("sel_sg_setup", setup_r, rec_now ? "Rec" : "Setup",
                     setup_opts, active_out_idx,
                     [this, setup_entries, latest_take_idx](int idx) {
@@ -4421,8 +4870,10 @@ void WorkbenchUI::render_sing_guide(RectF area) {
             stroke_rounded_rect(card.x + 14.0f, card.y + 8.0f, sec_w, 20.0f, 5.0f, {COL_CYAN.r, COL_CYAN.g, COL_CYAN.b, 0.55f}, 1.0f);
             draw_text(sec_b, card.x + 23.0f, card.y + 10.5f, COL_CYAN, true, true);
 
-            // Immediate Breath/Ready Lead-In badge right next to Section badge during inter-phrase rests
-            if (phrase_sel.in_breath_leadin) {
+            const bool cue_ball_on = vg.show_lyric_bounce;
+
+            // Immediate Breath/Ready Lead-In badge right next to Section badge during inter-phrase rests (Cue Ball ON only)
+            if (cue_ball_on && phrase_sel.in_breath_leadin) {
                 char br_b[64];
                 std::snprintf(br_b, sizeof(br_b), "BREATHE · IN %.1f BEATS", std::max(0.1, phrase_sel.beats_until_start));
                 float br_x = card.x + 14.0f + sec_w + 8.0f;
@@ -4509,51 +4960,61 @@ void WorkbenchUI::render_sing_guide(RectF area) {
             if (!words.empty()) {
                 float sp_w = measure_text_w_font(cur_font, cur_pfx, " ");
                 float wx = phrase_x;
-                for (size_t wi = 0; wi < words.size(); ++wi) {
-                    const auto& w = words[wi];
-                    float ww = measure_text_w_font(cur_font, cur_pfx, w.display_word);
-                    for (size_t si = 0; si < w.syl_indices.size(); ++si) {
-                        int g_idx = w.syl_indices[si];
-                        const auto& sy = cur_phrase->syllables[static_cast<size_t>(g_idx)];
-                        size_t off = w.char_ranges[si].first;
-                        size_t len = w.char_ranges[si].second;
-                        // Kerning-accurate X inside the intact word (ZERO mid-word gap!)
-                        float sx0 = wx + (off > 0 ? measure_text_w_font(cur_font, cur_pfx, w.display_word.substr(0, off)) : 0.0f);
-                        float sx1 = wx + measure_text_w_font(cur_font, cur_pfx, w.display_word.substr(0, off + len));
-                        std::string seg = w.display_word.substr(off, len);
-
-                        double s0 = sy.p_center_beat;
-                        double s1 = sy.p_center_beat + std::max(0.10, sy.duration_beats);
-                        bool active = (now_beat >= s0 && now_beat <= s1);
-                        bool sung = (now_beat > s1);
-                        bool ready_first = (phrase_sel.in_breath_leadin && wi == 0 && si == 0);
-
-                        if (active) {
-                            fill_rounded_rect(sx0 - 3.0f, phrase_y - 1.0f, std::max(10.0f, sx1 - sx0 + 6.0f), phrase_h,
-                                              7.0f, {0.10f, 0.88f, 0.76f, 0.18f});
-                            stroke_rounded_rect(sx0 - 3.0f, phrase_y - 1.0f, std::max(10.0f, sx1 - sx0 + 6.0f), phrase_h,
-                                                7.0f, {0.16f, 0.96f, 0.84f, 0.42f}, 1.0f);
-                        } else if (ready_first) {
-                            fill_rounded_rect(sx0 - 3.0f, phrase_y - 1.0f, std::max(10.0f, sx1 - sx0 + 6.0f), phrase_h,
-                                              7.0f, {0.14f, 0.89f, 0.64f, 0.10f});
-                            stroke_rounded_rect(sx0 - 3.0f, phrase_y - 1.0f, std::max(10.0f, sx1 - sx0 + 6.0f), phrase_h,
-                                                7.0f, {0.14f, 0.89f, 0.64f, 0.36f}, 1.0f);
-                        }
-                        Color4 tc = active ? Color4{0.18f, 0.99f, 0.86f, 1.0f}
-                                           : (sung ? Color4{0.46f, 0.56f, 0.68f, 0.86f}
-                                                   : Color4{0.96f, 0.98f, 1.00f, 1.0f});
-                        draw_text_font(cur_font, cur_pfx, seg, sx0, phrase_y, tc);
-
-                        anchors.push_back({g_idx, (sx0 + sx1) * 0.5f, sx0, sx1, s0, std::max(0.10, sy.duration_beats)});
+                if (!cue_ball_on) {
+                    // Cue Ball OFF: crisp, uniform, high-contrast bright white static lyrics (ZERO bounce/dimming!)
+                    for (size_t wi = 0; wi < words.size(); ++wi) {
+                        const auto& w = words[wi];
+                        float ww = measure_text_w_font(cur_font, cur_pfx, w.display_word);
+                        draw_text_font(cur_font, cur_pfx, w.display_word, wx, phrase_y, {0.97f, 0.99f, 1.00f, 1.0f});
+                        wx += ww + sp_w;
                     }
-                    wx += ww + sp_w;
+                } else {
+                    for (size_t wi = 0; wi < words.size(); ++wi) {
+                        const auto& w = words[wi];
+                        float ww = measure_text_w_font(cur_font, cur_pfx, w.display_word);
+                        for (size_t si = 0; si < w.syl_indices.size(); ++si) {
+                            int g_idx = w.syl_indices[si];
+                            const auto& sy = cur_phrase->syllables[static_cast<size_t>(g_idx)];
+                            size_t off = w.char_ranges[si].first;
+                            size_t len = w.char_ranges[si].second;
+                            // Kerning-accurate X inside the intact word (ZERO mid-word gap!)
+                            float sx0 = wx + (off > 0 ? measure_text_w_font(cur_font, cur_pfx, w.display_word.substr(0, off)) : 0.0f);
+                            float sx1 = wx + measure_text_w_font(cur_font, cur_pfx, w.display_word.substr(0, off + len));
+                            std::string seg = w.display_word.substr(off, len);
+
+                            double s0 = sy.p_center_beat;
+                            double s1 = sy.p_center_beat + std::max(0.10, sy.duration_beats);
+                            bool active = (now_beat >= s0 && now_beat <= s1);
+                            bool sung = (now_beat > s1);
+                            bool ready_first = (phrase_sel.in_breath_leadin && wi == 0 && si == 0);
+
+                            if (active) {
+                                fill_rounded_rect(sx0 - 3.0f, phrase_y - 1.0f, std::max(10.0f, sx1 - sx0 + 6.0f), phrase_h,
+                                                  7.0f, {0.10f, 0.88f, 0.76f, 0.18f});
+                                stroke_rounded_rect(sx0 - 3.0f, phrase_y - 1.0f, std::max(10.0f, sx1 - sx0 + 6.0f), phrase_h,
+                                                    7.0f, {0.16f, 0.96f, 0.84f, 0.42f}, 1.0f);
+                            } else if (ready_first) {
+                                fill_rounded_rect(sx0 - 3.0f, phrase_y - 1.0f, std::max(10.0f, sx1 - sx0 + 6.0f), phrase_h,
+                                                  7.0f, {0.14f, 0.89f, 0.64f, 0.10f});
+                                stroke_rounded_rect(sx0 - 3.0f, phrase_y - 1.0f, std::max(10.0f, sx1 - sx0 + 6.0f), phrase_h,
+                                                    7.0f, {0.14f, 0.89f, 0.64f, 0.36f}, 1.0f);
+                            }
+                            Color4 tc = active ? Color4{0.18f, 0.99f, 0.86f, 1.0f}
+                                               : (sung ? Color4{0.46f, 0.56f, 0.68f, 0.86f}
+                                                       : Color4{0.96f, 0.98f, 1.00f, 1.0f});
+                            draw_text_font(cur_font, cur_pfx, seg, sx0, phrase_y, tc);
+
+                            anchors.push_back({g_idx, (sx0 + sx1) * 0.5f, sx0, sx1, s0, std::max(0.10, sy.duration_beats)});
+                        }
+                        wx += ww + sp_w;
+                    }
                 }
             } else {
-                draw_text_font(cur_font, cur_pfx, cur_phrase->lyric_display, phrase_x, phrase_y, COL_TEXT);
+                draw_text_font(cur_font, cur_pfx, cur_phrase->lyric_display, phrase_x, phrase_y, {0.97f, 0.99f, 1.00f, 1.0f});
             }
 
-            // Smooth 60fps Parabolic Bouncing Conductor Ball landing dead-on each syllable onset!
-            if (!anchors.empty()) {
+            // Smooth 60fps Parabolic Bouncing Conductor Ball (hidden completely when Cue Ball is OFF!)
+            if (cue_ball_on && !anchors.empty()) {
                 if (audio_ && audio_->is_actively_playing()) {
                     any_anim_active_ = true;
                 }
@@ -4687,13 +5148,20 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                                    target_lo + 14.0f, 84.0f);
         }
     }
-    if (sg_drag_phrase_idx_ < 0) {
+    if (sg_drag_mode_ == 0) {
         sing_min_midi_ += (target_lo - sing_min_midi_) * 0.08f;
         sing_max_midi_ += (target_hi - sing_max_midi_) * 0.08f;
     }
     auto sg_midi_to_y = [&](float m) -> float {
         float u = (m - sing_min_midi_) / std::max(1.0f, sing_max_midi_ - sing_min_midi_);
         return grid.y + grid.h * (1.0f - u);
+    };
+    auto sg_y_to_midi = [&](float y) -> float {
+        float u = 1.0f - (y - grid.y) / std::max(1.0f, grid.h);
+        return sing_min_midi_ + u * (sing_max_midi_ - sing_min_midi_);
+    };
+    auto x_to_beat = [&](float x) -> double {
+        return beat_left + (static_cast<double>(x - grid.x) / std::max(1.0, static_cast<double>(grid.w))) * win_beats;
     };
 
     push_clip(highway.x, highway.y, highway.w, highway.h);
@@ -4827,10 +5295,31 @@ void WorkbenchUI::render_sing_guide(RectF area) {
         }
     }
 
-    // Active Layer P-Center Target Pitch Capsules (with Click-Drag Pitch & Double-Click Inline Lyric Edit!)
+    // Active Layer Full Studio Piano-Roll Editor (Move Start+Pitch, Resize L/R Edges, Marquee, Add, Split, Context Menu, Undo!)
     float active_target_midi = 0.0f;
     bool active_target_vib = false;
     bool clicked_edit_box = false;
+    sg_hover_note_ = {};
+    sg_hover_edge_ = 0;
+    sg_hover_beat_ = x_to_beat(mouse_x_);
+
+    auto is_note_selected = [&](GuideNoteRef r) -> bool {
+        return std::find(sg_selected_notes_.begin(), sg_selected_notes_.end(), r) != sg_selected_notes_.end();
+    };
+    auto format_edit_tooltip = [](double start_b, float midi_p, double dur_b) -> std::string {
+        double sb = std::max(0.0, start_b);
+        int total_sixteenths = static_cast<int>(std::llround(sb * 4.0));
+        int bar = (total_sixteenths / 16) + 1;
+        int beat_in_bar = ((total_sixteenths % 16) / 4) + 1;
+        int sub = total_sixteenths % 4;
+        int mi = static_cast<int>(std::round(midi_p));
+        const char* warn = (mi >= 67) ? " · G4 CAP" : (mi >= 65 ? " · F4 CAP" : "");
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "Bar %d.%d.%d · %s%d · %.2fb%s",
+                      bar, beat_in_bar, sub, note_name_pc(mi), (mi / 12) - 1, dur_b, warn);
+        return std::string(buf);
+    };
+
     if (active_layer) {
         const bool is_whisper = (active_layer->delivery.find("whisper") != std::string::npos ||
                                  active_layer->delivery.find("spoken") != std::string::npos);
@@ -4838,20 +5327,231 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                                active_layer->delivery.find("pad") != std::string::npos);
         const bool is_sweep = (active_layer->delivery.find("sweep") != std::string::npos);
         const float px_per_st = grid.h / std::max(1.0f, sing_max_midi_ - sing_min_midi_);
+        const float px_per_beat = grid.w / static_cast<float>(std::max(0.25, win_beats));
         const float floor_m = static_cast<float>(session_->vocal_profile.floor_midi);
         const float hard_cap = static_cast<float>(session_->vocal_profile.hard_ceiling_midi);
+        const double eff_snap = alt_held_ ? 0.0 : static_cast<double>(vg.piano_roll_snap_beats);
+        const float cap_h = is_cloud ? 26.0f : (is_whisper ? 15.0f : 22.0f);
+
+        // Pass 0: Apply ongoing 60fps piano-roll drag cleanly from sg_drag_base_guide_ (zero cumulative drift!)
+        if (sg_drag_mode_ >= 1 && sg_drag_mode_ <= 3 && mouse_down_) {
+            if (const VocalLayer* base_l = sg_drag_base_guide_.active_layer()) {
+                *active_layer = *base_l;
+                if (sg_drag_mode_ == 1) {
+                    float dx_px = mouse_x_ - sg_drag_start_x_;
+                    float dy_px = sg_drag_start_y_ - mouse_y_;
+                    if (shift_held_) {
+                        if (sg_drag_axis_lock_ == 0 && (std::fabs(dx_px) >= 6.0f || std::fabs(dy_px) >= 6.0f)) {
+                            sg_drag_axis_lock_ = (std::fabs(dx_px) >= std::fabs(dy_px)) ? 1 : 2;
+                        }
+                        if (sg_drag_axis_lock_ == 1) dy_px = 0.0f;
+                        else if (sg_drag_axis_lock_ == 2) dx_px = 0.0f;
+                    } else {
+                        sg_drag_axis_lock_ = 0;
+                    }
+                    double db = static_cast<double>(dx_px) / std::max(1.0, static_cast<double>(px_per_beat));
+                    float dst = std::round(dy_px / std::max(4.0f, px_per_st));
+                    std::vector<GuideNoteRef> updated;
+                    bool moved = guide_move_notes(*active_layer, sg_drag_base_selected_, db, dst,
+                                                  eff_snap, floor_m, hard_cap, &updated);
+                    if (!updated.empty()) {
+                        sg_selected_notes_ = updated;
+                        sg_drag_anchor_ = updated.front();
+                    }
+                    if (moved) sg_drag_changed_ = true;
+                    desired_cursor_kind_ = 2;
+                } else if (sg_drag_mode_ == 2) {
+                    double target_start = sg_drag_orig_beat_ +
+                        static_cast<double>(mouse_x_ - sg_drag_start_x_) / std::max(1.0, static_cast<double>(px_per_beat));
+                    GuideNoteRef updated = sg_drag_anchor_;
+                    bool resized = guide_resize_note_left(*active_layer, sg_drag_anchor_, target_start, eff_snap, 0.125, &updated);
+                    sg_drag_anchor_ = updated;
+                    sg_selected_notes_ = {updated};
+                    if (resized) sg_drag_changed_ = true;
+                    desired_cursor_kind_ = 1;
+                } else if (sg_drag_mode_ == 3) {
+                    double target_end = (sg_drag_orig_beat_ + sg_drag_orig_dur_) +
+                        static_cast<double>(mouse_x_ - sg_drag_start_x_) / std::max(1.0, static_cast<double>(px_per_beat));
+                    if (guide_resize_note_right(*active_layer, sg_drag_anchor_, target_end, eff_snap, 0.125)) {
+                        sg_drag_changed_ = true;
+                    }
+                    desired_cursor_kind_ = 1;
+                }
+            }
+        } else if (sg_drag_mode_ == 4 && mouse_down_) {
+            sg_marquee_x1_ = std::clamp(mouse_x_, grid.x, grid.x + grid.w);
+            sg_marquee_y1_ = std::clamp(mouse_y_, grid.y, grid.y + grid.h);
+            RectF mq{
+                std::min(sg_marquee_x0_, sg_marquee_x1_),
+                std::min(sg_marquee_y0_, sg_marquee_y1_),
+                std::fabs(sg_marquee_x1_ - sg_marquee_x0_),
+                std::fabs(sg_marquee_y1_ - sg_marquee_y0_)
+            };
+            sg_selected_notes_ = sg_marquee_additive_ ? sg_marquee_base_selected_ : std::vector<GuideNoteRef>{};
+            for (int pi = 0; pi < static_cast<int>(active_layer->phrases.size()); ++pi) {
+                const auto& ph = active_layer->phrases[static_cast<size_t>(pi)];
+                for (int si = 0; si < static_cast<int>(ph.syllables.size()); ++si) {
+                    const auto& sy = ph.syllables[static_cast<size_t>(si)];
+                    float x0 = beat_to_x(sy.p_center_beat);
+                    float x1 = beat_to_x(sy.p_center_beat + std::max(0.125, sy.duration_beats));
+                    float cy = sg_midi_to_y((sy.midi_pitch > 12.0f) ? sy.midi_pitch : 57.0f);
+                    RectF cr{x0, cy - cap_h * 0.5f, std::max(12.0f, x1 - x0), cap_h};
+                    if (mq.intersects(cr)) {
+                        GuideNoteRef ref{pi, si};
+                        if (!is_note_selected(ref)) sg_selected_notes_.push_back(ref);
+                    }
+                }
+            }
+        }
+
+        // Pass 1: Hit-test hover note & edge handles before drawing
+        const bool can_interact_grid = !is_select_open() && !sg_ctx_menu_open_ && grid.contains(mouse_x_, mouse_y_);
+        if (can_interact_grid && sg_drag_mode_ == 0) {
+            for (int pi = static_cast<int>(active_layer->phrases.size()) - 1; pi >= 0 && sg_hover_note_.phrase_idx < 0; --pi) {
+                const auto& ph = active_layer->phrases[static_cast<size_t>(pi)];
+                for (int si = static_cast<int>(ph.syllables.size()) - 1; si >= 0; --si) {
+                    const auto& sy = ph.syllables[static_cast<size_t>(si)];
+                    double s0 = sy.p_center_beat;
+                    double s1 = sy.p_center_beat + std::max(0.125, sy.duration_beats);
+                    if (s1 < beat_left - 0.5 || s0 > beat_right + 0.5) continue;
+                    float x0 = beat_to_x(s0);
+                    float x1 = beat_to_x(s1);
+                    float cap_w = std::max(12.0f, x1 - x0);
+                    float cy = sg_midi_to_y((sy.midi_pitch > 12.0f) ? sy.midi_pitch : 57.0f);
+                    RectF cr{x0, cy - cap_h * 0.5f, cap_w, cap_h};
+                    if (cr.contains(mouse_x_, mouse_y_)) {
+                        sg_hover_note_ = {pi, si};
+                        float edge_w = std::min(7.0f, cap_w * 0.28f);
+                        if (mouse_x_ <= cr.x + edge_w) {
+                            sg_hover_edge_ = 2; // left edge resize
+                            desired_cursor_kind_ = 1;
+                        } else if (mouse_x_ >= cr.x + cr.w - edge_w) {
+                            sg_hover_edge_ = 3; // right edge resize
+                            desired_cursor_kind_ = 1;
+                        } else {
+                            sg_hover_edge_ = 1; // body move
+                            desired_cursor_kind_ = 2;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Handle right-click on note -> open floating Piano-Roll Context Menu
+        if (can_interact_grid && mouse_right_pressed_ && sg_hover_note_.phrase_idx >= 0) {
+            sg_ctx_menu_open_ = true;
+            sg_ctx_x_ = mouse_x_;
+            sg_ctx_y_ = mouse_y_;
+            sg_ctx_note_ = sg_hover_note_;
+            sg_ctx_beat_ = x_to_beat(mouse_x_);
+            if (!is_note_selected(sg_hover_note_)) {
+                sg_selected_notes_ = {sg_hover_note_};
+            }
+        }
+
+        // Handle mouse press / double-click on note vs empty grid!
+        if (can_interact_grid && sg_drag_mode_ == 0 && (mouse_just_pressed_ || mouse_double_clicked_)) {
+            if (sg_hover_note_.phrase_idx >= 0) {
+                auto& hph = active_layer->phrases[static_cast<size_t>(sg_hover_note_.phrase_idx)];
+                auto& hsy = hph.syllables[static_cast<size_t>(sg_hover_note_.syl_idx)];
+                float hx0 = beat_to_x(hsy.p_center_beat);
+                float hx1 = beat_to_x(hsy.p_center_beat + std::max(0.125, hsy.duration_beats));
+                float hcy = sg_midi_to_y((hsy.midi_pitch > 12.0f) ? hsy.midi_pitch : 57.0f);
+                RectF hcr{hx0, hcy - cap_h * 0.5f, std::max(12.0f, hx1 - hx0), cap_h};
+                if (mouse_double_clicked_) {
+                    sg_edit_lyric_active_ = true;
+                    sg_edit_phrase_idx_ = sg_hover_note_.phrase_idx;
+                    sg_edit_syl_idx_ = sg_hover_note_.syl_idx;
+                    sg_edit_buf_ = hsy.text;
+                    sg_edit_rect_ = {hcr.x, hcr.y - 2.0f, std::max(hcr.w, 114.0f), hcr.h + 4.0f};
+                    sg_selected_notes_ = {sg_hover_note_};
+                    if (window_) SDL_StartTextInput(window_);
+                    clicked_edit_box = true;
+                } else if (mouse_just_pressed_ && !sg_edit_lyric_active_) {
+                    sg_show_demo_tooltip_ = false;
+                    if (shift_held_ && sg_hover_edge_ == 1) {
+                        auto it = std::find(sg_selected_notes_.begin(), sg_selected_notes_.end(), sg_hover_note_);
+                        if (it != sg_selected_notes_.end()) sg_selected_notes_.erase(it);
+                        else sg_selected_notes_.push_back(sg_hover_note_);
+                    } else if (!is_note_selected(sg_hover_note_) || sg_hover_edge_ != 1) {
+                        sg_selected_notes_ = {sg_hover_note_};
+                    }
+                    // Put clicked note first in sg_drag_base_selected_ so snap anchors to the dragged note!
+                    std::vector<GuideNoteRef> ordered = {sg_hover_note_};
+                    for (const auto& r : sg_selected_notes_) {
+                        if (!(r == sg_hover_note_)) ordered.push_back(r);
+                    }
+                    sg_selected_notes_ = ordered;
+                    sg_drag_mode_ = (sg_hover_edge_ == 2) ? 2 : ((sg_hover_edge_ == 3) ? 3 : 1);
+                    sg_drag_anchor_ = sg_hover_note_;
+                    sg_drag_start_x_ = mouse_x_;
+                    sg_drag_start_y_ = mouse_y_;
+                    sg_drag_orig_beat_ = hsy.p_center_beat;
+                    sg_drag_orig_dur_ = std::max(0.125, hsy.duration_beats);
+                    sg_drag_orig_midi_ = (hsy.midi_pitch > 12.0f) ? hsy.midi_pitch : 57.0f;
+                    sg_drag_axis_lock_ = 0;
+                    sg_drag_changed_ = false;
+                    sg_drag_base_guide_ = session_->vocal_guide;
+                    sg_drag_base_selected_ = sg_selected_notes_;
+                }
+            } else if (mouse_double_clicked_ && !sg_edit_lyric_active_) {
+                // Double-click empty piano-roll grid -> insert new editable note & start inline lyric typing!
+                double click_b = std::max(0.0, x_to_beat(mouse_x_));
+                float click_m = std::clamp(std::round(sg_y_to_midi(mouse_y_)), floor_m, hard_cap);
+                double def_dur = (vg.piano_roll_snap_beats >= 0.5f) ? static_cast<double>(vg.piano_roll_snap_beats) : 0.5;
+                sg_undo_stack_.push(session_->vocal_guide);
+                GuideNoteRef added = guide_add_note(*active_layer, click_b, def_dur, click_m, "la", eff_snap);
+                if (added.phrase_idx >= 0) {
+                    sg_selected_notes_ = {added};
+                    sg_edit_lyric_active_ = true;
+                    sg_edit_phrase_idx_ = added.phrase_idx;
+                    sg_edit_syl_idx_ = added.syl_idx;
+                    sg_edit_buf_ = "la";
+                    const auto& nsy = active_layer->phrases[static_cast<size_t>(added.phrase_idx)]
+                                          .syllables[static_cast<size_t>(added.syl_idx)];
+                    float nx0 = beat_to_x(nsy.p_center_beat);
+                    float ncy = sg_midi_to_y(nsy.midi_pitch);
+                    sg_edit_rect_ = {nx0, ncy - cap_h * 0.5f - 2.0f, 114.0f, cap_h + 4.0f};
+                    if (window_) SDL_StartTextInput(window_);
+                    clicked_edit_box = true;
+                    sg_chart_dirty_ = true;
+                    set_status("Inserted new note — type lyric & press Enter (Tab for next note, Ctrl+Z to undo).");
+                }
+            } else if (mouse_just_pressed_ && !sg_edit_lyric_active_) {
+                // Begin marquee box selection on empty grid
+                sg_show_demo_tooltip_ = false;
+                sg_drag_mode_ = 4;
+                sg_marquee_x0_ = mouse_x_;
+                sg_marquee_y0_ = mouse_y_;
+                sg_marquee_x1_ = mouse_x_;
+                sg_marquee_y1_ = mouse_y_;
+                sg_marquee_additive_ = shift_held_;
+                sg_marquee_base_selected_ = sg_selected_notes_;
+                if (!shift_held_) sg_selected_notes_.clear();
+            }
+        }
 
         std::vector<SheetLyricLabelInput> below_label_inputs;
         std::vector<Color4> below_label_accents;
         below_label_inputs.reserve(48);
         below_label_accents.reserve(48);
 
+        struct FloatingTooltip {
+            bool active = false;
+            float x = 0.0f;
+            float y = 0.0f;
+            Color4 col = COL_CYAN;
+            std::string text;
+        };
+        FloatingTooltip tooltip{};
+
         for (int pi = 0; pi < static_cast<int>(active_layer->phrases.size()); ++pi) {
             auto& ph = active_layer->phrases[static_cast<size_t>(pi)];
             for (int si = 0; si < static_cast<int>(ph.syllables.size()); ++si) {
                 auto& sy = ph.syllables[static_cast<size_t>(si)];
                 double s0 = sy.p_center_beat;
-                double s1 = sy.p_center_beat + std::max(0.08, sy.duration_beats);
+                double s1 = sy.p_center_beat + std::max(0.125, sy.duration_beats);
                 if (s1 < beat_left - 0.5 || s0 > beat_right + 0.5) continue;
 
                 bool is_now = (now_beat >= s0 && now_beat <= s1);
@@ -4862,51 +5562,23 @@ void WorkbenchUI::render_sing_guide(RectF area) {
 
                 float x0 = beat_to_x(s0);
                 float x1 = beat_to_x(s1);
-                float cap_w = std::max(10.0f, x1 - x0);
+                float cap_w = std::max(12.0f, x1 - x0);
                 float midi_draw = (sy.midi_pitch > 12.0f) ? sy.midi_pitch : 57.0f;
                 float cy = sg_midi_to_y(midi_draw);
-                float cap_h = is_cloud ? 26.0f : (is_whisper ? 15.0f : 20.0f);
                 RectF cap_rect{x0, cy - cap_h * 0.5f, cap_w, cap_h};
 
-                bool is_dragging_this = (sg_drag_phrase_idx_ == pi && sg_drag_syl_idx_ == si);
-                bool is_editing_this = (sg_edit_lyric_active_ && sg_edit_phrase_idx_ == pi && sg_edit_syl_idx_ == si);
+                const GuideNoteRef this_ref{pi, si};
+                const bool is_selected = is_note_selected(this_ref);
+                const bool is_hovered = (sg_hover_note_ == this_ref);
+                const bool is_dragging_this = (sg_drag_mode_ >= 1 && sg_drag_mode_ <= 3 &&
+                                               (sg_drag_anchor_ == this_ref || (sg_drag_mode_ == 1 && is_selected)));
+                const bool is_editing_this = (sg_edit_lyric_active_ && sg_edit_phrase_idx_ == pi && sg_edit_syl_idx_ == si);
 
-                // Interaction: Double-Click -> Inline Lyric Edit; Click-Drag -> Vertical Semitone Shift
-                if (!is_select_open() && grid.contains(mouse_x_, mouse_y_)) {
-                    if (cap_rect.contains(mouse_x_, mouse_y_) && mouse_double_clicked_) {
-                        sg_drag_phrase_idx_ = -1;
-                        sg_drag_syl_idx_ = -1;
-                        sg_edit_lyric_active_ = true;
-                        sg_edit_phrase_idx_ = pi;
-                        sg_edit_syl_idx_ = si;
-                        sg_edit_buf_ = sy.text;
-                        sg_edit_rect_ = {cap_rect.x, cap_rect.y - 2.0f, std::max(cap_rect.w, 108.0f), cap_rect.h + 4.0f};
-                        if (window_) SDL_StartTextInput(window_);
-                        is_editing_this = true;
-                        clicked_edit_box = true;
-                    } else if (cap_rect.contains(mouse_x_, mouse_y_) && mouse_just_pressed_ && !sg_edit_lyric_active_) {
-                        sg_drag_phrase_idx_ = pi;
-                        sg_drag_syl_idx_ = si;
-                        sg_drag_start_y_ = mouse_y_;
-                        sg_drag_orig_midi_ = midi_draw;
-                        is_dragging_this = true;
-                    }
-                }
-                if (is_dragging_this && mouse_down_) {
-                    float d_st = std::round((sg_drag_start_y_ - mouse_y_) / std::max(4.0f, px_per_st));
-                    float nm = std::clamp(sg_drag_orig_midi_ + d_st, floor_m, hard_cap);
-                    if (std::fabs(nm - sy.midi_pitch) > 0.01f) {
-                        sy.midi_pitch = nm;
-                        midi_draw = nm;
-                        cy = sg_midi_to_y(midi_draw);
-                        cap_rect.y = cy - cap_h * 0.5f;
-                    }
-                }
                 if (is_editing_this && mouse_just_pressed_ && sg_edit_rect_.contains(mouse_x_, mouse_y_)) {
                     clicked_edit_box = true;
                 }
 
-                // Clean Pre-Onset Consonant Lead-In Tick (`pre_beat_offset_ms`) — NO raw ARPAbet text clutter!
+                // Clean Pre-Onset Consonant Lead-In Tick (`pre_beat_offset_ms`)
                 if (sy.pre_beat_offset_ms > 5.0f) {
                     double lead_beats = (static_cast<double>(sy.pre_beat_offset_ms) * 0.001) / spb;
                     float lx0 = beat_to_x(s0 - lead_beats);
@@ -4919,7 +5591,7 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                               : (sy.midi_pitch >= 64.5f) ? COL_AMBER
                               : is_cloud ? COL_VIOLET
                               : is_whisper ? COL_SLATE : COL_CYAN;
-                float alpha = (is_now || is_dragging_this) ? 0.90f : (is_cloud ? 0.36f : 0.66f);
+                float alpha = (is_now || is_dragging_this || is_selected) ? 0.90f : (is_cloud ? 0.36f : 0.68f);
 
                 if (is_sweep) {
                     glLineWidth(4.0f);
@@ -4931,32 +5603,45 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                     }
                     glEnd();
                 } else {
-                    if (is_dragging_this && sy.midi_pitch >= 64.5f) {
-                        // Flash amber/coral ceiling halo while dragging near F4/G4
-                        Color4 hc = (sy.midi_pitch >= 66.5f) ? COL_ROSE : COL_AMBER;
-                        fill_rounded_rect(cap_rect.x - 4.0f, cap_rect.y - 4.0f, cap_rect.w + 8.0f, cap_rect.h + 8.0f,
-                                          9.0f, {hc.r, hc.g, hc.b, 0.28f});
+                    if (is_selected || is_dragging_this) {
+                        Color4 hc = (sy.midi_pitch >= 66.5f) ? COL_ROSE
+                                  : (sy.midi_pitch >= 64.5f) ? COL_AMBER : COL_CYAN;
+                        fill_rounded_rect(cap_rect.x - 3.0f, cap_rect.y - 3.0f, cap_rect.w + 6.0f, cap_rect.h + 6.0f,
+                                          8.5f, {hc.r, hc.g, hc.b, is_dragging_this ? 0.28f : 0.18f});
                     }
-                    fill_rounded_rect(cap_rect.x, cap_rect.y, cap_rect.w, cap_rect.h, is_cloud ? 10.0f : 6.5f,
-                                      {base_c.r * 0.42f, base_c.g * 0.42f, base_c.b * 0.42f, alpha});
-                    stroke_rect(cap_rect.x, cap_rect.y, cap_rect.w, cap_rect.h,
-                                (is_now || is_dragging_this) ? COL_TEXT : base_c,
-                                (is_now || is_dragging_this) ? 2.2f : 1.35f);
+                    Color4 fill_c = is_selected
+                        ? Color4{base_c.r * 0.56f, base_c.g * 0.56f, base_c.b * 0.56f, alpha}
+                        : Color4{base_c.r * 0.42f, base_c.g * 0.42f, base_c.b * 0.42f, alpha};
+                    fill_rounded_rect(cap_rect.x, cap_rect.y, cap_rect.w, cap_rect.h, is_cloud ? 10.0f : 6.0f, fill_c);
+                    stroke_rounded_rect(cap_rect.x, cap_rect.y, cap_rect.w, cap_rect.h, is_cloud ? 10.0f : 6.0f,
+                                        (is_now || is_dragging_this || is_selected) ? COL_TEXT : base_c,
+                                        (is_now || is_dragging_this || is_selected) ? 2.0f : 1.3f);
 
-                    if (sy.vibrato_target && cap_w > 18.0f) {
+                    // Crisp Left & Right Resize Edge Handles (bright glow when hovered/resizing, subtle grip when selected!)
+                    bool left_hot = (is_hovered && sg_hover_edge_ == 2) || (sg_drag_mode_ == 2 && sg_drag_anchor_ == this_ref);
+                    bool right_hot = (is_hovered && sg_hover_edge_ == 3) || (sg_drag_mode_ == 3 && sg_drag_anchor_ == this_ref);
+                    if (cap_rect.w >= 16.0f && (is_selected || is_hovered || left_hot || right_hot)) {
+                        Color4 lc = left_hot ? COL_TEXT : Color4{base_c.r, base_c.g, base_c.b, is_selected ? 0.85f : 0.45f};
+                        Color4 rc = right_hot ? COL_TEXT : Color4{base_c.r, base_c.g, base_c.b, is_selected ? 0.85f : 0.45f};
+                        fill_rounded_rect(cap_rect.x + 2.0f, cap_rect.y + 3.5f, left_hot ? 3.5f : 2.2f, cap_rect.h - 7.0f, 1.5f, lc);
+                        fill_rounded_rect(cap_rect.x + cap_rect.w - (right_hot ? 5.5f : 4.2f), cap_rect.y + 3.5f,
+                                          right_hot ? 3.5f : 2.2f, cap_rect.h - 7.0f, 1.5f, rc);
+                    }
+
+                    if (sy.vibrato_target && cap_w > 22.0f) {
                         glLineWidth(1.5f);
                         glColor4f(COL_TEXT.r, COL_TEXT.g, COL_TEXT.b, 0.55f);
                         glBegin(GL_LINE_STRIP);
                         int steps = std::min(40, static_cast<int>(cap_w / 3.5f));
                         for (int k = 0; k <= steps; ++k) {
                             float u = static_cast<float>(k) / static_cast<float>(std::max(1, steps));
-                            glVertex2f(x0 + 3.0f + u * (cap_w - 6.0f), cy + std::sin(u * 18.0f) * 3.5f);
+                            glVertex2f(x0 + 5.0f + u * (cap_w - 10.0f), cy + std::sin(u * 18.0f) * 3.5f);
                         }
                         glEnd();
                     }
                 }
 
-                // Queue FULL UNTRUNCATED sheet-music lyric label BELOW the note bar (NO cramped text inside!)
+                // Queue FULL UNTRUNCATED sheet-music lyric label BELOW the note bar (or inline edit box!)
                 if (is_editing_this) {
                     sg_edit_rect_ = {cap_rect.x, cap_rect.y - 2.0f, std::max(cap_rect.w, 114.0f), cap_rect.h + 4.0f};
                     fill_rounded_rect(sg_edit_rect_.x, sg_edit_rect_.y, sg_edit_rect_.w, sg_edit_rect_.h, 5.0f, {0.05f, 0.09f, 0.14f, 0.98f});
@@ -4968,7 +5653,7 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                 } else if (!sy.text.empty() && (cap_rect.x + cap_rect.w) > grid.x + 2.0f && cap_rect.x < (grid.x + grid.w - 2.0f)) {
                     std::string pill_lbl = format_pitch_pill_syllable(ph, static_cast<size_t>(si));
                     if (!pill_lbl.empty()) {
-                        bool is_bold_lbl = (sy.stress == 1 || is_now);
+                        bool is_bold_lbl = (sy.stress == 1 || is_now || is_selected);
                         SheetLyricLabelInput li;
                         li.phrase_idx = pi;
                         li.syl_idx = si;
@@ -4979,23 +5664,26 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                         li.note_bottom_y = cap_rect.y + cap_rect.h;
                         li.text_w = measure_text_w(li.text, true, is_bold_lbl);
                         li.text_h = 15.0f;
-                        li.stressed = (sy.stress == 1);
+                        li.stressed = (sy.stress == 1 || is_selected);
                         li.active = is_now;
                         below_label_inputs.push_back(std::move(li));
                         below_label_accents.push_back(base_c);
                     }
                 }
 
-                if (is_dragging_this) {
+                // Queue Live Floating Edit Tooltip (`Bar 9.3.0 · D3 · 1.25b`) for dragged anchor or demo selection!
+                bool show_tip = (sg_drag_mode_ >= 1 && sg_drag_mode_ <= 3 && sg_drag_anchor_ == this_ref) ||
+                                (sg_show_demo_tooltip_ && !sg_selected_notes_.empty() && sg_selected_notes_.front() == this_ref);
+                if (show_tip) {
                     int mi = static_cast<int>(std::round(sy.midi_pitch));
-                    char db[40];
-                    const char* warn = (mi >= 67) ? " G4 CAP" : (mi >= 65 ? " F4 CAP" : "");
-                    std::snprintf(db, sizeof(db), "%s%d%s", note_name_pc(mi), (mi / 12) - 1, warn);
-                    float dw = measure_text_w(db, true, true) + 12.0f;
-                    Color4 dc = (mi >= 67) ? COL_ROSE : (mi >= 65 ? COL_AMBER : COL_CYAN);
-                    fill_rounded_rect(x0, cap_rect.y - 22.0f, dw, 18.0f, 4.0f, {0.06f, 0.08f, 0.12f, 0.95f});
-                    stroke_rect(x0, cap_rect.y - 22.0f, dw, 18.0f, dc, 1.2f);
-                    draw_text(db, x0 + 6.0f, cap_rect.y - 20.0f, dc, true, true);
+                    tooltip.active = true;
+                    tooltip.x = cap_rect.x;
+                    tooltip.y = cap_rect.y - 26.0f;
+                    tooltip.col = (mi >= 67) ? COL_ROSE : (mi >= 65 ? COL_AMBER : COL_CYAN);
+                    tooltip.text = format_edit_tooltip(sy.p_center_beat, sy.midi_pitch, sy.duration_beats);
+                    if (sg_selected_notes_.size() > 1) {
+                        tooltip.text += " · " + std::to_string(sg_selected_notes_.size()) + " sel";
+                    }
                 }
 
                 if (sy.breath_after_beats >= 0.25f) {
@@ -5012,13 +5700,24 @@ void WorkbenchUI::render_sing_guide(RectF area) {
             }
         }
 
+        // Draw translucent cyan Marquee Selection Box if dragging on empty grid
+        if (sg_drag_mode_ == 4) {
+            float mx = std::min(sg_marquee_x0_, sg_marquee_x1_);
+            float my = std::min(sg_marquee_y0_, sg_marquee_y1_);
+            float mw = std::fabs(sg_marquee_x1_ - sg_marquee_x0_);
+            float mh = std::fabs(sg_marquee_y1_ - sg_marquee_y0_);
+            if (mw > 3.0f || mh > 3.0f) {
+                fill_rounded_rect(mx, my, mw, mh, 4.0f, {COL_CYAN.r, COL_CYAN.g, COL_CYAN.b, 0.14f});
+                stroke_rounded_rect(mx, my, mw, mh, 4.0f, {COL_CYAN.r, COL_CYAN.g, COL_CYAN.b, 0.85f}, 1.35f);
+            }
+        }
+
         // Pass 2: Render Sheet-Music Below-Note Lyric Labels (ZERO ".." truncation + Smart Anti-Overlap Stagger!)
         if (!below_label_inputs.empty()) {
             auto placements = layout_sheet_music_lyric_labels(
                 below_label_inputs, grid.x, grid.x + grid.w, grid.y, grid.y + grid.h,
                 18.0f, 4.5f, 3.0f);
 
-            // Lookup accent color by (phrase_idx, syl_idx)
             auto accent_for = [&](int pi, int si) -> Color4 {
                 for (size_t k = 0; k < below_label_inputs.size(); ++k) {
                     if (below_label_inputs[k].phrase_idx == pi && below_label_inputs[k].syl_idx == si) {
@@ -5028,7 +5727,6 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                 return COL_CYAN;
             };
 
-            // 2a. Crisp 1px vertical leader ticks FIRST (so leaders never paint over adjacent lyric text)
             for (const auto& p : placements) {
                 if (!p.needs_leader) continue;
                 Color4 ac = p.active ? COL_EMERALD : accent_for(p.phrase_idx, p.syl_idx);
@@ -5042,7 +5740,6 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                 }
             }
 
-            // 2b. Subtle dark backing pills + FULL UNTRUNCATED syllable text
             for (const auto& p : placements) {
                 Color4 ac = accent_for(p.phrase_idx, p.syl_idx);
                 Color4 bg = p.active ? Color4{0.05f, 0.19f, 0.21f, 0.95f}
@@ -5056,19 +5753,19 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                 stroke_rounded_rect(p.pill_x, p.pill_y, p.pill_w, p.pill_h, 4.0f, bd, p.active ? 1.25f : 0.9f);
                 draw_text(p.text, p.text_x, p.text_y, tc, true, p.stressed || p.active);
 
-                // Double-clicking the below-note lyric pill also triggers inline lyric edit!
                 RectF lbl_r{p.pill_x, p.pill_y, p.pill_w, p.pill_h};
-                if (!is_select_open() && !sg_edit_lyric_active_ && mouse_double_clicked_ && lbl_r.contains(mouse_x_, mouse_y_)) {
+                if (!is_select_open() && !sg_ctx_menu_open_ && !sg_edit_lyric_active_ &&
+                    mouse_double_clicked_ && lbl_r.contains(mouse_x_, mouse_y_)) {
                     if (p.phrase_idx >= 0 && p.phrase_idx < static_cast<int>(active_layer->phrases.size())) {
                         const auto& eph = active_layer->phrases[static_cast<size_t>(p.phrase_idx)];
                         if (p.syl_idx >= 0 && p.syl_idx < static_cast<int>(eph.syllables.size())) {
-                            sg_drag_phrase_idx_ = -1;
-                            sg_drag_syl_idx_ = -1;
+                            sg_drag_mode_ = 0;
                             sg_edit_lyric_active_ = true;
                             sg_edit_phrase_idx_ = p.phrase_idx;
                             sg_edit_syl_idx_ = p.syl_idx;
                             sg_edit_buf_ = eph.syllables[static_cast<size_t>(p.syl_idx)].text;
-                            sg_edit_rect_ = {p.pill_x, p.pill_y - 2.0f, std::max(p.pill_w, 108.0f), p.pill_h + 6.0f};
+                            sg_edit_rect_ = {p.pill_x, p.pill_y - 2.0f, std::max(p.pill_w, 114.0f), p.pill_h + 6.0f};
+                            sg_selected_notes_ = {{p.phrase_idx, p.syl_idx}};
                             if (window_) SDL_StartTextInput(window_);
                             clicked_edit_box = true;
                         }
@@ -5076,9 +5773,20 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                 }
             }
         }
+
+        // Render Live Floating Edit Tooltip cleanly on top of notes & lyric pills
+        if (tooltip.active) {
+            float tw = measure_text_w(tooltip.text, true, true) + 16.0f;
+            float tx = std::clamp(tooltip.x, grid.x + 6.0f, std::max(grid.x + 6.0f, grid.x + grid.w - tw - 6.0f));
+            float ty = std::clamp(tooltip.y, grid.y + 24.0f, grid.y + grid.h - 28.0f);
+            draw_shadow_rect(tx, ty, tw, 22.0f, 6.0f, 6.0f, 0.40f);
+            fill_rounded_rect(tx, ty, tw, 22.0f, 6.0f, {0.06f, 0.085f, 0.13f, 0.97f});
+            stroke_rounded_rect(tx, ty, tw, 22.0f, 6.0f, tooltip.col, 1.35f);
+            draw_text(tooltip.text, tx + 8.0f, ty + 4.0f, tooltip.col, true, true);
+        }
     }
     if (sg_edit_lyric_active_ && mouse_just_pressed_ && !clicked_edit_box) {
-        commit_sg_lyric_edit_locked();
+        commit_sg_lyric_edit_locked(false);
     }
 
     // Vertical Glowing Playhead at 25% X
@@ -5607,6 +6315,13 @@ void WorkbenchUI::render_frame() {
         view_end_samp_ = view_start_samp_ + span;
     }
 
+    // Refresh playback device list strictly BEFORE acquiring *sess_mutex_ (zero SDL/PipeWire lock inversion!)
+    if (open_select_id_ == "sel_sg_setup" && (cached_output_devices_.empty() || select_just_toggled_) && audio_) {
+        cached_output_devices_ = audio_->list_playback_devices();
+    }
+    desired_cursor_kind_ = 0;
+    has_frame_tooltip_ = false;
+
     glClearColor(COL_BG.r, COL_BG.g, COL_BG.b, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     begin_2d();
@@ -5619,10 +6334,10 @@ void WorkbenchUI::render_frame() {
                               static_cast<float>(win_h_) - TOP_BAR_H - BOTTOM_BAR_H};
             render_sing_guide(full_canvas);
         } else {
-            if (sg_edit_lyric_active_) commit_sg_lyric_edit_locked();
+            if (sg_edit_lyric_active_) commit_sg_lyric_edit_locked(false);
             output_picker_open_ = false;
-            sg_drag_phrase_idx_ = -1;
-            sg_drag_syl_idx_ = -1;
+            sg_ctx_menu_open_ = false;
+            sg_drag_mode_ = 0;
             render_sidebar();
             float ruler_x = SIDEBAR_W;
             if (session_->view_mode == ViewMode::PitchBlobs) {
@@ -5647,8 +6362,11 @@ void WorkbenchUI::render_frame() {
         }
         render_bottom_bar();
 
-        // Top-most floating Select dropdown menu (rendered outside ALL scissor clips!)
+        // Top-most floating Select dropdown menu, Context Menus & Hover Tooltips (rendered outside ALL scissor clips!)
         render_active_select_overlay();
+        render_sg_context_menu();
+        render_pb_context_menu();
+        render_hover_tooltip();
 
         // Drag-and-drop highlight overlay
         if (drag_drop_hover_) {
@@ -5661,13 +6379,92 @@ void WorkbenchUI::render_frame() {
     }
 
     last_render_cpu_ms_ = static_cast<double>(SDL_GetTicksNS() - t_start_ns) * 1e-6;
+    update_cursor_kind(desired_cursor_kind_);
     SDL_GL_SwapWindow(window_);
 
-    // Execute deferred heavy actions cleanly outside GL draw
+    // Execute deferred heavy/OS/locking actions strictly OUTSIDE *sess_mutex_ & GL draw!
     if (!pending_action_.empty()) {
         std::string act = pending_action_;
         pending_action_.clear();
-        if (act == "pull_bitwig") {
+        if (act == "open_backing_dialog") {
+            std::string proj_dir;
+            {
+                std::lock_guard<std::mutex> lk(*sess_mutex_);
+                proj_dir = session_->project_dir;
+            }
+            const char* def_loc = proj_dir.empty() ? nullptr : proj_dir.c_str();
+            SDL_ShowOpenFileDialog(on_backing_dialog_cb, this, window_, BACKING_FILE_FILTERS, 2, def_loc, false);
+            set_status("Select a Backing Instrumental WAV (or Alt+drop any audio file onto the window).");
+        } else if (act == "a2m_pull_keep_lyrics" || act == "a2m_pull_hum") {
+            const bool keep_lyrics = (act == "a2m_pull_keep_lyrics");
+            std::lock_guard<std::mutex> lk(*sess_mutex_);
+            auto pr = pull_takes_from_bitwig(*session_, true);
+            if (pr.ok) migrate_vault_takes_to_project(*session_);
+            int pick = -1;
+            for (int ti = static_cast<int>(session_->takes.size()) - 1; ti >= 0; --ti) {
+                if (!session_->takes[static_cast<size_t>(ti)].raw_audio.empty() &&
+                    !session_->takes[static_cast<size_t>(ti)].trashed) {
+                    pick = ti;
+                    break;
+                }
+            }
+            if (pick >= 0) {
+                apply_sg_from_take_locked(pick, keep_lyrics);
+            } else {
+                set_status(pr.message.empty() ? "No vocal take found in Bitwig or session to convert." : pr.message);
+            }
+        } else if (act == "a2m_current_take") {
+            std::lock_guard<std::mutex> lk(*sess_mutex_);
+            int pick = session_->selected_take_idx;
+            if (pick < 0 || pick >= static_cast<int>(session_->takes.size()) ||
+                session_->takes[static_cast<size_t>(pick)].raw_audio.empty()) {
+                pick = -1;
+                for (int ti = static_cast<int>(session_->takes.size()) - 1; ti >= 0; --ti) {
+                    if (!session_->takes[static_cast<size_t>(ti)].raw_audio.empty() &&
+                        !session_->takes[static_cast<size_t>(ti)].trashed) {
+                        pick = ti;
+                        break;
+                    }
+                }
+            }
+            if (pick >= 0) {
+                const VocalLayer* lead = session_->vocal_guide.find_layer(session_->vocal_guide.active_variation_id, "lead");
+                bool has_lyrics = (lead && !lead->phrases.empty());
+                apply_sg_from_take_locked(pick, has_lyrics);
+            } else {
+                set_status("Record or pull a vocal take first to convert it into an editable Guide.");
+            }
+        } else if (act == "a2m_restart_blank") {
+            std::lock_guard<std::mutex> lk(*sess_mutex_);
+            sg_undo_stack_.push(session_->vocal_guide);
+            VocalVariation* var = session_->vocal_guide.active_variation();
+            if (!var) {
+                VocalVariation nv;
+                nv.id = "var_a";
+                nv.name = "Custom Lead";
+                nv.source = "user:piano_roll";
+                VocalLayer nl;
+                nl.id = "lead"; nl.role = "lead"; nl.name = "Main Lead";
+                nv.layers.push_back(std::move(nl));
+                session_->vocal_guide.variations.push_back(std::move(nv));
+                session_->vocal_guide.active_variation_id = "var_a";
+                var = session_->vocal_guide.active_variation();
+            }
+            VocalLayer* lead = nullptr;
+            for (auto& l : var->layers) if (l.id == "lead") { lead = &l; break; }
+            if (!lead) {
+                VocalLayer nl;
+                nl.id = "lead"; nl.role = "lead"; nl.name = "Main Lead";
+                var->layers.insert(var->layers.begin(), std::move(nl));
+                lead = &var->layers.front();
+            }
+            lead->phrases.clear();
+            session_->vocal_guide.active_layer_id = "lead";
+            active_comp_layer_ = "lead";
+            sg_selected_notes_.clear();
+            sg_chart_dirty_ = true;
+            set_status("Cleared Lead to blank canvas — double-click grid to draw notes or hum a take (Ctrl+Z to undo).");
+        } else if (act == "pull_bitwig") {
             std::lock_guard<std::mutex> lk(*sess_mutex_);
             auto r = pull_takes_from_bitwig(*session_, true);
             if (r.ok) migrate_vault_takes_to_project(*session_);
@@ -5821,10 +6618,16 @@ void WorkbenchUI::render_frame() {
         } else if (act == "snap_to_guide") {
             std::lock_guard<std::mutex> lk(*sess_mutex_);
             int ti = session_->selected_take_idx >= 0 ? session_->selected_take_idx : 0;
-            if (snap_to_vocal_guide(*session_, ti, 80.0f, 50.0f, 85.0f)) {
-                set_status("Snapped " + session_->takes[ti].name + " to Vocal Guide (80% pitch, 85% natural vibrato).");
-            } else {
-                set_status("Snap to Vocal Guide needs a VocalGuide melody chart & vocal blobs.");
+            if (ti >= 0 && ti < static_cast<int>(session_->takes.size())) {
+                int sc = count_selected_blobs(session_->takes[static_cast<size_t>(ti)]);
+                push_undo_snapshot(ti);
+                if (snap_to_vocal_guide(*session_, ti, 85.0f, 60.0f, 85.0f, sc > 0)) {
+                    set_status(std::string("Snapped ") +
+                               (sc > 0 ? (std::to_string(sc) + " selected note(s)") : session_->takes[static_cast<size_t>(ti)].name) +
+                               " to Vocal Guide (85% lock, 60% drift smooth, 85% natural vibrato).");
+                } else {
+                    set_status("Snap to Vocal Guide needs a VocalGuide melody chart & vocal blobs.");
+                }
             }
         } else if (act == "auto_comp_guide") {
             std::lock_guard<std::mutex> lk(*sess_mutex_);
@@ -5870,6 +6673,16 @@ void WorkbenchUI::render_frame() {
         }
     }
 
+    if (pending_blob_preview_take_ >= 0 && pending_blob_preview_idx_ >= 0) {
+        int p_ti = pending_blob_preview_take_;
+        int p_bi = pending_blob_preview_idx_;
+        pending_blob_preview_take_ = -1;
+        pending_blob_preview_idx_ = -1;
+        if (audio_) {
+            audio_->trigger_blob_preview(p_ti, p_bi);
+        }
+    }
+
     if (needs_re_render_take_) {
         needs_re_render_take_ = false;
         std::lock_guard<std::mutex> lk(*sess_mutex_);
@@ -5878,6 +6691,11 @@ void WorkbenchUI::render_frame() {
         if (re_render_take_idx_ >= 0 && re_render_take_idx_ < static_cast<int>(session_->takes.size())) {
             render_take(session_->takes[re_render_take_idx_], g, session_->key_root_pc, session_->scale_kind);
         }
+    }
+
+    if (sg_prefs_dirty_save_) {
+        sg_prefs_dirty_save_ = false;
+        if (audio_) audio_->save_audio_calibration();
     }
 
     if (sg_chart_dirty_) {
@@ -5926,6 +6744,328 @@ void WorkbenchUI::set_open_select(const std::string& id) {
     open_select_id_ = id;
     select_open_anim_ = id.empty() ? 0.0f : (snap_animations_ ? 1.0f : 0.0f);
     select_scroll_y_ = 0.0f;
+}
+
+void WorkbenchUI::set_demo_sg_selection(int count) {
+    sg_selected_notes_.clear();
+    sg_show_demo_tooltip_ = false;
+    if (!session_ || count <= 0) return;
+    const VocalLayer* l = session_->vocal_guide.active_layer();
+    if (!l) return;
+    for (int pi = 0; pi < static_cast<int>(l->phrases.size()) && static_cast<int>(sg_selected_notes_.size()) < count; ++pi) {
+        for (int si = 0; si < static_cast<int>(l->phrases[static_cast<size_t>(pi)].syllables.size()) &&
+                         static_cast<int>(sg_selected_notes_.size()) < count; ++si) {
+            sg_selected_notes_.push_back({pi, si});
+        }
+    }
+    if (!sg_selected_notes_.empty()) {
+        sg_show_demo_tooltip_ = true;
+    }
+}
+
+void WorkbenchUI::update_cursor_kind(int kind) {
+    if (kind == current_cursor_kind_) return;
+    current_cursor_kind_ = kind;
+    SDL_Cursor* c = (kind == 1) ? cursor_ew_resize_ : ((kind == 2) ? cursor_move_ : cursor_default_);
+    if (c) SDL_SetCursor(c);
+}
+
+void WorkbenchUI::apply_sg_from_take_locked(int take_idx, bool keep_lyrics) {
+    if (!session_ || take_idx < 0 || take_idx >= static_cast<int>(session_->takes.size())) return;
+    const auto& tk = session_->takes[static_cast<size_t>(take_idx)];
+    if (tk.raw_audio.empty()) {
+        set_status("Selected take has no audio buffer to transcribe.");
+        return;
+    }
+    AudioToGuideOptions opts;
+    opts.start_beat = session_->timeline_start_beat;
+    opts.bpm = std::max(40.0, session_->bpm);
+    opts.key_root_pc = session_->key_root_pc;
+    opts.scale_kind = session_->scale_kind;
+    opts.snap_to_scale = sg_a2m_snap_scale_;
+    opts.map_existing_lyrics = keep_lyrics;
+
+    const VocalLayer* existing_lead = keep_lyrics
+        ? session_->vocal_guide.find_layer(session_->vocal_guide.active_variation_id, "lead")
+        : nullptr;
+
+    AudioToGuideResult res = convert_audio_to_vocal_guide_layer(tk.raw_audio, opts, existing_lead);
+    if (!res.ok) {
+        set_status(res.message);
+        return;
+    }
+
+    sg_undo_stack_.push(session_->vocal_guide);
+    VocalVariation* var = session_->vocal_guide.active_variation();
+    if (!var) {
+        VocalVariation nv;
+        nv.id = "var_a";
+        nv.name = "From Take";
+        nv.source = "audio:a2m";
+        session_->vocal_guide.variations.push_back(std::move(nv));
+        session_->vocal_guide.active_variation_id = "var_a";
+        var = session_->vocal_guide.active_variation();
+    }
+    bool replaced = false;
+    for (auto& l : var->layers) {
+        if (l.id == "lead") {
+            l = std::move(res.layer);
+            replaced = true;
+            break;
+        }
+    }
+    if (!replaced) {
+        var->layers.insert(var->layers.begin(), std::move(res.layer));
+    }
+    session_->vocal_guide.active_layer_id = "lead";
+    active_comp_layer_ = "lead";
+    sg_selected_notes_.clear();
+    sg_chart_dirty_ = true;
+    set_status(res.message + " (Ctrl+Z to undo)");
+}
+
+void WorkbenchUI::render_sg_context_menu() {
+    if (!sg_ctx_menu_open_ || !session_) return;
+    VocalLayer* layer = session_->vocal_guide.active_layer();
+    if (!layer) {
+        sg_ctx_menu_open_ = false;
+        return;
+    }
+
+    static const char* ITEMS[4] = {"Split Here", "Delete Note", "Snap to Key", "Duplicate"};
+    static const char* SUBS[4]  = {"S", "Del", "Scale", "After"};
+    const float menu_w = 188.0f;
+    const float item_h = 28.0f;
+    const float pad_v = 6.0f;
+    const float menu_h = 4.0f * item_h + pad_v * 2.0f;
+    float mx = std::clamp(sg_ctx_x_, 8.0f, std::max(8.0f, static_cast<float>(win_w_) - menu_w - 8.0f));
+    float my = std::clamp(sg_ctx_y_, 8.0f, std::max(8.0f, static_cast<float>(win_h_) - menu_h - 8.0f));
+    RectF mr{mx, my, menu_w, menu_h};
+
+    draw_shadow_rect(mr.x, mr.y, mr.w, mr.h, 9.0f, 12.0f, 0.48f);
+    fill_rounded_rect_grad(mr.x, mr.y, mr.w, mr.h, 9.0f, COL_POPOVER, lift_col(COL_POPOVER, -0.02f));
+    stroke_rounded_rect(mr.x, mr.y, mr.w, mr.h, 9.0f, {COL_CYAN.r * 0.65f + 0.16f, COL_CYAN.g * 0.65f + 0.18f, COL_CYAN.b * 0.65f + 0.22f, 0.92f}, 1.2f);
+
+    int chosen = -1;
+    for (int i = 0; i < 4; ++i) {
+        RectF ir{mr.x + 5.0f, mr.y + pad_v + static_cast<float>(i) * item_h, mr.w - 10.0f, item_h - 2.0f};
+        bool hov = ir.contains(mouse_x_, mouse_y_);
+        if (hov) {
+            Color4 hb = (i == 1) ? Color4{0.34f, 0.10f, 0.15f, 0.92f} : Color4{0.16f, 0.22f, 0.30f, 0.92f};
+            fill_rounded_rect(ir.x, ir.y, ir.w, ir.h, 6.0f, hb);
+        }
+        Color4 tc = (i == 1 && hov) ? COL_ROSE : (hov ? COL_TEXT : COL_TEXT_SUB);
+        draw_text(ITEMS[i], ir.x + 10.0f, ir.y + 6.0f, tc, true, hov);
+        float sw = measure_text_w(SUBS[i], true, false);
+        draw_text(SUBS[i], ir.x + ir.w - sw - 8.0f, ir.y + 6.0f, COL_TEXT_DIM, true, false);
+        if (hov && mouse_just_pressed_) chosen = i;
+    }
+
+    if (chosen >= 0) {
+        sg_ctx_menu_open_ = false;
+        std::vector<GuideNoteRef> targets = sg_selected_notes_;
+        if (targets.empty() && sg_ctx_note_.phrase_idx >= 0) targets.push_back(sg_ctx_note_);
+
+        if (chosen == 0 && sg_ctx_note_.phrase_idx >= 0) {
+            VocalGuide snap = session_->vocal_guide;
+            GuideNoteRef second{};
+            if (guide_split_note(*layer, sg_ctx_note_, sg_ctx_beat_, 0.125, &second)) {
+                sg_undo_stack_.push(snap);
+                sg_selected_notes_ = {sg_ctx_note_, second};
+                sg_chart_dirty_ = true;
+                set_status("Split note into two syllables (Ctrl+Z to undo).");
+            }
+        } else if (chosen == 1 && !targets.empty()) {
+            sg_undo_stack_.push(session_->vocal_guide);
+            int n_del = guide_delete_notes(*layer, targets);
+            sg_selected_notes_.clear();
+            if (n_del > 0) {
+                sg_chart_dirty_ = true;
+                set_status("Deleted " + std::to_string(n_del) + " note(s) (Ctrl+Z to undo).");
+            }
+        } else if (chosen == 2 && !targets.empty()) {
+            VocalGuide snap = session_->vocal_guide;
+            if (guide_snap_notes_to_key(*layer, targets, session_->key_root_pc, session_->scale_kind)) {
+                sg_undo_stack_.push(snap);
+                sg_chart_dirty_ = true;
+                set_status("Snapped " + std::to_string(targets.size()) + " note(s) to project key.");
+            }
+        } else if (chosen == 3 && sg_ctx_note_.phrase_idx >= 0) {
+            VocalGuide snap = session_->vocal_guide;
+            GuideNoteRef dup = guide_duplicate_note(*layer, sg_ctx_note_);
+            if (dup.phrase_idx >= 0) {
+                sg_undo_stack_.push(snap);
+                sg_selected_notes_ = {dup};
+                sg_chart_dirty_ = true;
+                set_status("Duplicated note cleanly after original (Ctrl+Z to undo).");
+            }
+        }
+    } else if (mouse_just_pressed_ && !mr.contains(mouse_x_, mouse_y_)) {
+        sg_ctx_menu_open_ = false;
+    }
+}
+
+void WorkbenchUI::render_pb_context_menu() {
+    if (!pb_ctx_menu_open_ || !session_) return;
+    if (session_->selected_take_idx < 0 || session_->selected_take_idx >= static_cast<int>(session_->takes.size())) {
+        pb_ctx_menu_open_ = false;
+        return;
+    }
+    auto& tk = session_->takes[static_cast<size_t>(session_->selected_take_idx)];
+
+    static const char* ITEMS[6] = {
+        "Split Note Here",
+        "Snap to Guide",
+        "Snap to Key",
+        "Smooth Drift (80%)",
+        "Merge with Next",
+        "Reset Note"
+    };
+    static const char* SUBS[6] = {"S", "Guide", "Scale", "<2.6Hz", "M", "0"};
+    const float menu_w = 204.0f;
+    const float item_h = 28.0f;
+    const float pad_v = 6.0f;
+    const float menu_h = 6.0f * item_h + pad_v * 2.0f;
+    float mx = std::clamp(pb_ctx_x_, 8.0f, std::max(8.0f, static_cast<float>(win_w_) - menu_w - 8.0f));
+    float my = std::clamp(pb_ctx_y_, 8.0f, std::max(8.0f, static_cast<float>(win_h_) - menu_h - 8.0f));
+    RectF mr{mx, my, menu_w, menu_h};
+
+    draw_shadow_rect(mr.x, mr.y, mr.w, mr.h, 9.0f, 12.0f, 0.48f);
+    fill_rounded_rect_grad(mr.x, mr.y, mr.w, mr.h, 9.0f, COL_POPOVER, lift_col(COL_POPOVER, -0.02f));
+    stroke_rounded_rect(mr.x, mr.y, mr.w, mr.h, 9.0f, {COL_VIOLET.r * 0.65f + 0.16f, COL_VIOLET.g * 0.65f + 0.18f, COL_VIOLET.b * 0.65f + 0.22f, 0.92f}, 1.2f);
+
+    int chosen = -1;
+    for (int i = 0; i < 6; ++i) {
+        RectF ir{mr.x + 5.0f, mr.y + pad_v + static_cast<float>(i) * item_h, mr.w - 10.0f, item_h - 2.0f};
+        bool hov = ir.contains(mouse_x_, mouse_y_);
+        if (hov) {
+            Color4 hb = (i == 5) ? Color4{0.34f, 0.10f, 0.15f, 0.92f} : Color4{0.18f, 0.20f, 0.32f, 0.92f};
+            fill_rounded_rect(ir.x, ir.y, ir.w, ir.h, 6.0f, hb);
+        }
+        Color4 tc = (i == 5 && hov) ? COL_ROSE : (hov ? COL_TEXT : COL_TEXT_SUB);
+        draw_text(ITEMS[i], ir.x + 10.0f, ir.y + 6.0f, tc, true, hov);
+        float sw = measure_text_w(SUBS[i], true, false);
+        draw_text(SUBS[i], ir.x + ir.w - sw - 8.0f, ir.y + 6.0f, COL_TEXT_DIM, true, false);
+        if (hov && mouse_just_pressed_) chosen = i;
+    }
+
+    if (chosen >= 0) {
+        pb_ctx_menu_open_ = false;
+        bool edited = false;
+        if (chosen == 0 && pb_ctx_blob_idx_ >= 0 && pb_ctx_blob_idx_ < static_cast<int>(tk.blobs.size())) {
+            push_undo_snapshot();
+            int f = pb_ctx_frame_;
+            const auto& cb = tk.blobs[static_cast<size_t>(pb_ctx_blob_idx_)];
+            if (f <= cb.start_frame + 5 || f >= cb.end_frame - 5) f = (cb.start_frame + cb.end_frame) / 2;
+            if (split_blob_at_frame(tk, f)) {
+                edited = true;
+                set_status("Split sung note into two independent editable segments (Ctrl+Z to undo).");
+            }
+        } else if (chosen == 1) {
+            pending_action_ = "snap_to_guide";
+        } else if (chosen == 2) {
+            push_undo_snapshot();
+            for (auto& b : tk.blobs) {
+                if (!b.selected) continue;
+                float tgt = nearest_scale_midi(b.orig_midi + b.pitch_offset_st, session_->key_root_pc, session_->scale_kind);
+                b.pitch_offset_st = std::clamp(tgt - b.orig_midi, -24.0f, 24.0f);
+                b.pitch_snap_pct = 100.0f;
+                b.custom_pitch_params = true;
+                edited = true;
+            }
+        } else if (chosen == 3) {
+            push_undo_snapshot();
+            for (auto& b : tk.blobs) {
+                if (!b.selected) continue;
+                b.custom_pitch_params = true;
+                b.drift_smooth_pct = 80.0f;
+                edited = true;
+            }
+        } else if (chosen == 4 && pb_ctx_blob_idx_ >= 0) {
+            push_undo_snapshot();
+            if (merge_blob_with_next(tk, pb_ctx_blob_idx_)) {
+                edited = true;
+                set_status("Merged note with next neighbor (Ctrl+Z to undo).");
+            }
+        } else if (chosen == 5) {
+            push_undo_snapshot();
+            for (auto& b : tk.blobs) {
+                if (!b.selected) continue;
+                b.pitch_offset_st = 0.0f;
+                b.pitch_snap_pct = 0.0f;
+                b.drift_smooth_pct = 0.0f;
+                b.vibrato_scale_pct = 100.0f;
+                b.vib_add_depth_c = 0.0f;
+                b.formant_shift_st = 0.0f;
+                b.gain_db = 0.0f;
+                b.custom_pitch_params = false;
+                edited = true;
+            }
+        }
+        if (edited) {
+            compute_edited_pitch_contour(tk, nullptr, session_->key_root_pc, session_->scale_kind);
+            re_render_take_idx_ = session_->selected_take_idx;
+            needs_re_render_take_ = true;
+        }
+    } else if (mouse_just_pressed_ && !mr.contains(mouse_x_, mouse_y_)) {
+        pb_ctx_menu_open_ = false;
+    }
+}
+
+void WorkbenchUI::register_tooltip(const std::string& id, RectF anchor, const std::string& title,
+                                   const std::string& desc, const std::string& shortcut) {
+    if (has_frame_tooltip_ || is_select_open() || sg_ctx_menu_open_ || pb_ctx_menu_open_ || mouse_down_) return;
+    if (!anchor.contains(mouse_x_, mouse_y_)) return;
+    has_frame_tooltip_ = true;
+    frame_tooltip_ = {id, anchor, title, desc, shortcut};
+}
+
+void WorkbenchUI::render_hover_tooltip() {
+    if (!has_frame_tooltip_ || is_select_open() || sg_ctx_menu_open_ || pb_ctx_menu_open_ || mouse_down_) {
+        active_tooltip_id_.clear();
+        return;
+    }
+    const uint64_t now_ms = SDL_GetTicks();
+    if (frame_tooltip_.id != active_tooltip_id_) {
+        active_tooltip_id_ = frame_tooltip_.id;
+        tooltip_hover_start_ms_ = now_ms;
+        return;
+    }
+    constexpr uint64_t DWELL_MS = 350u;
+    if (now_ms < tooltip_hover_start_ms_ + DWELL_MS) return;
+
+    float fade = snap_animations_
+        ? 1.0f
+        : std::clamp(static_cast<float>(now_ms - (tooltip_hover_start_ms_ + DWELL_MS)) / 120.0f, 0.0f, 1.0f);
+    if (fade < 0.99f) any_anim_active_ = true;
+
+    const float title_w = measure_text_w(frame_tooltip_.title, true, true);
+    const float sc_w = frame_tooltip_.shortcut.empty() ? 0.0f : (measure_text_w(frame_tooltip_.shortcut, true, true) + 14.0f);
+    const float desc_w = measure_text_w(frame_tooltip_.desc, true, false);
+    const float pad_x = 10.0f;
+    const float card_w = std::clamp(std::max(title_w + sc_w + (sc_w > 0 ? 10.0f : 0.0f), desc_w) + pad_x * 2.0f, 160.0f, 360.0f);
+    const float card_h = 44.0f;
+
+    float tx = std::clamp(frame_tooltip_.anchor.x, 8.0f, std::max(8.0f, static_cast<float>(win_w_) - card_w - 8.0f));
+    float below_y = frame_tooltip_.anchor.y + frame_tooltip_.anchor.h + 7.0f;
+    float above_y = frame_tooltip_.anchor.y - card_h - 7.0f;
+    float ty = (below_y + card_h <= static_cast<float>(win_h_) - 8.0f) ? below_y : std::max(8.0f, above_y);
+
+    draw_shadow_rect(tx, ty, card_w, card_h, 8.0f, 10.0f, 0.44f * fade);
+    fill_rounded_rect_grad(tx, ty, card_w, card_h, 8.0f,
+                           {0.082f, 0.098f, 0.138f, 0.97f * fade},
+                           {0.062f, 0.074f, 0.106f, 0.97f * fade});
+    stroke_rounded_rect(tx, ty, card_w, card_h, 8.0f, {0.28f, 0.36f, 0.50f, 0.88f * fade}, 1.1f);
+
+    draw_text(frame_tooltip_.title, tx + pad_x, ty + 6.0f, {COL_TEXT.r, COL_TEXT.g, COL_TEXT.b, fade}, true, true);
+    if (!frame_tooltip_.shortcut.empty()) {
+        float kx = tx + card_w - pad_x - sc_w;
+        fill_rounded_rect(kx, ty + 5.0f, sc_w, 16.0f, 4.0f, {0.14f, 0.19f, 0.28f, 0.95f * fade});
+        stroke_rounded_rect(kx, ty + 5.0f, sc_w, 16.0f, 4.0f, {COL_CYAN.r, COL_CYAN.g, COL_CYAN.b, 0.55f * fade}, 1.0f);
+        draw_text(frame_tooltip_.shortcut, kx + 7.0f, ty + 6.0f, {COL_CYAN.r, COL_CYAN.g, COL_CYAN.b, fade}, true, true);
+    }
+    draw_text(truncate_to_width(frame_tooltip_.desc, card_w - pad_x * 2.0f, true, false),
+              tx + pad_x, ty + 24.0f, {COL_TEXT_SUB.r, COL_TEXT_SUB.g, COL_TEXT_SUB.b, fade}, true, false);
 }
 
 } // namespace nova_align

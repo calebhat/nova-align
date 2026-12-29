@@ -2045,12 +2045,20 @@ void compute_edited_pitch_contour(Take& take, const Take* guide, int32_t root_pc
         int len = e - s;
         if (len <= 0) continue;
 
-        float snap_pct = std::clamp(std::max(blob.pitch_snap_pct, take.pitch_correct_pct), 0.0f, 100.0f) * 0.01f;
-        float drift_pct = std::clamp(std::max(blob.drift_smooth_pct, take.pitch_drift_pct), 0.0f, 100.0f) * 0.01f;
-        float vib_scale = std::clamp((blob.vibrato_scale_pct / 100.0f) * (take.vibrato_scale_pct / 100.0f), 0.0f, 2.5f);
-        float vib_add_c = std::max(blob.vib_add_depth_c, take.vib_add_depth_c);
-        float vib_rate = (blob.vib_add_depth_c > 0.1f) ? blob.vib_add_rate_hz : take.vib_add_rate_hz;
-        float vib_delay_s = ((blob.vib_add_depth_c > 0.1f) ? blob.vib_add_delay_ms : take.vib_add_delay_ms) * 0.001f;
+        // Bidirectional per-blob vs take-wide parameter resolution:
+        // When custom_pitch_params==true (per-blob / selection edit), use blob.* directly (0..100% / 0..200% bidirectional!).
+        float snap_pct = blob.custom_pitch_params
+            ? std::clamp(blob.pitch_snap_pct, 0.0f, 100.0f) * 0.01f
+            : std::clamp(std::max(blob.pitch_snap_pct, take.pitch_correct_pct), 0.0f, 100.0f) * 0.01f;
+        float drift_pct = blob.custom_pitch_params
+            ? std::clamp(blob.drift_smooth_pct, 0.0f, 100.0f) * 0.01f
+            : std::clamp(std::max(blob.drift_smooth_pct, take.pitch_drift_pct), 0.0f, 100.0f) * 0.01f;
+        float vib_scale = blob.custom_pitch_params
+            ? std::clamp(blob.vibrato_scale_pct / 100.0f, 0.0f, 2.5f)
+            : std::clamp((blob.vibrato_scale_pct / 100.0f) * (take.vibrato_scale_pct / 100.0f), 0.0f, 2.5f);
+        float vib_add_c = blob.custom_pitch_params ? blob.vib_add_depth_c : std::max(blob.vib_add_depth_c, take.vib_add_depth_c);
+        float vib_rate = (blob.vib_add_depth_c > 0.1f || blob.custom_pitch_params) ? blob.vib_add_rate_hz : take.vib_add_rate_hz;
+        float vib_delay_s = ((blob.vib_add_depth_c > 0.1f || blob.custom_pitch_params) ? blob.vib_add_delay_ms : take.vib_add_delay_ms) * 0.001f;
 
         // Target center pitch: optionally snap to key/scale, apply harmony mode, plus user manual blob drag
         float base_center = blob.orig_midi;
@@ -2063,9 +2071,100 @@ void compute_edited_pitch_contour(Take& take, const Take* guide, int32_t root_pc
         }
         target_center += blob.pitch_offset_st + detune_st;
 
-        // Linear drift slope in semitones per frame
-        float mid_t = static_cast<float>(len - 1) * 0.5f;
-        float slope_st = (blob.drift_cents * 0.01f) / std::max(1.0f, static_cast<float>(len));
+        // Zero-phase 2nd-order Butterworth filtfilt @ fc = 2.6 Hz (fs = 200 Hz, -24 dB/oct, exact 0-deg phase!):
+        // Decomposes p(t) = center + slow_drift(<2.6 Hz) + vibrato(4.5-8 Hz) with reflected edge padding!
+        std::vector<float> dev(static_cast<size_t>(len), 0.0f);
+        int first_v = -1, last_v_idx = -1;
+        for (int k = 0; k < len; ++k) {
+            float o = take.smooth_midi[static_cast<size_t>(s + k)];
+            if (o > 24.0f) {
+                dev[static_cast<size_t>(k)] = o - blob.orig_midi;
+                if (first_v < 0) first_v = k;
+                if (last_v_idx >= 0 && k > last_v_idx + 1) {
+                    float v0 = dev[static_cast<size_t>(last_v_idx)];
+                    float v1 = dev[static_cast<size_t>(k)];
+                    for (int j = last_v_idx + 1; j < k; ++j) {
+                        float u = static_cast<float>(j - last_v_idx) / static_cast<float>(k - last_v_idx);
+                        dev[static_cast<size_t>(j)] = v0 + (v1 - v0) * u;
+                    }
+                }
+                last_v_idx = k;
+            }
+        }
+        if (first_v > 0) {
+            for (int k = 0; k < first_v; ++k) dev[static_cast<size_t>(k)] = dev[static_cast<size_t>(first_v)];
+        }
+        if (last_v_idx >= 0 && last_v_idx + 1 < len) {
+            for (int k = last_v_idx + 1; k < len; ++k) dev[static_cast<size_t>(k)] = dev[static_cast<size_t>(last_v_idx)];
+        }
+
+        std::vector<float> slow_drift(static_cast<size_t>(len), 0.0f);
+        if (len >= 24 && first_v >= 0) {
+            const float K = std::tan(PI_F * 2.6f * HOP_SEC);
+            constexpr float Q = 0.70710678f;
+            const float norm = 1.0f / (1.0f + K / Q + K * K);
+            const float b0 = K * K * norm;
+            const float b1 = 2.0f * b0;
+            const float b2 = b0;
+            const float a1 = 2.0f * (K * K - 1.0f) * norm;
+            const float a2 = (1.0f - K / Q + K * K) * norm;
+
+            const int pad = std::min(len - 1, 40);
+            const int plen = len + 2 * pad;
+            std::vector<float> buf(static_cast<size_t>(plen), 0.0f);
+            for (int i = 0; i < pad; ++i) {
+                buf[static_cast<size_t>(i)] = 2.0f * dev[0] - dev[static_cast<size_t>(pad - i)];
+            }
+            for (int i = 0; i < len; ++i) {
+                buf[static_cast<size_t>(pad + i)] = dev[static_cast<size_t>(i)];
+            }
+            for (int i = 0; i < pad; ++i) {
+                buf[static_cast<size_t>(pad + len + i)] = 2.0f * dev[static_cast<size_t>(len - 1)] - dev[static_cast<size_t>(len - 2 - i)];
+            }
+
+            std::vector<float> fwd(static_cast<size_t>(plen), 0.0f);
+            float dc0 = buf[0];
+            float z1 = dc0 * (1.0f - b0);
+            float z2 = dc0 * (b2 - a2);
+            for (int i = 0; i < plen; ++i) {
+                float x = buf[static_cast<size_t>(i)];
+                float y = b0 * x + z1;
+                z1 = b1 * x - a1 * y + z2;
+                z2 = b2 * x - a2 * y;
+                fwd[static_cast<size_t>(i)] = y;
+            }
+            float dc1 = fwd[static_cast<size_t>(plen - 1)];
+            z1 = dc1 * (1.0f - b0);
+            z2 = dc1 * (b2 - a2);
+            for (int i = plen - 1; i >= 0; --i) {
+                float x = fwd[static_cast<size_t>(i)];
+                float y = b0 * x + z1;
+                z1 = b1 * x - a1 * y + z2;
+                z2 = b2 * x - a2 * y;
+                if (i >= pad && i < pad + len) {
+                    slow_drift[static_cast<size_t>(i - pad)] = y;
+                }
+            }
+        } else {
+            float mid_t = static_cast<float>(len - 1) * 0.5f;
+            float slope_st = (blob.drift_cents * 0.01f) / std::max(1.0f, static_cast<float>(len));
+            for (int k = 0; k < len; ++k) {
+                slow_drift[static_cast<size_t>(k)] = slope_st * (static_cast<float>(k) - mid_t);
+            }
+        }
+
+        std::vector<float> mod_raw(static_cast<size_t>(len), 0.0f);
+        for (int k = 0; k < len; ++k) {
+            mod_raw[static_cast<size_t>(k)] = dev[static_cast<size_t>(k)] - slow_drift[static_cast<size_t>(k)];
+        }
+        std::vector<float> mod_use = mod_raw;
+        if (vib_scale > 1.2f && len >= 3) {
+            for (int k = 1; k + 1 < len; ++k) {
+                mod_use[static_cast<size_t>(k)] = 0.25f * mod_raw[static_cast<size_t>(k - 1)]
+                                                + 0.50f * mod_raw[static_cast<size_t>(k)]
+                                                + 0.25f * mod_raw[static_cast<size_t>(k + 1)];
+            }
+        }
 
         for (int k = 0; k < len; ++k) {
             int f = s + k;
@@ -2082,13 +2181,9 @@ void compute_edited_pitch_contour(Take& take, const Take* guide, int32_t root_pc
                 continue;
             }
 
-            // Decompose frame pitch into: center + linear_drift + vibrato_residual
-            float t = static_cast<float>(k) - mid_t;
-            float drift_part = slope_st * t;
-            float vib_part = (orig - blob.orig_midi) - drift_part;
-
-            float new_drift = drift_part * (1.0f - drift_pct);
-            float new_vib = vib_part * vib_scale;
+            // Decompose frame pitch into: target_center + slow_drift(<2.6Hz) + vibrato(4.5-8Hz)
+            float new_drift = slow_drift[static_cast<size_t>(k)] * (1.0f - drift_pct);
+            float new_vib = mod_use[static_cast<size_t>(k)] * vib_scale;
 
             // Add smooth organic vibrato bloom if requested!
             if (vib_add_c > 0.05f) {
@@ -2220,127 +2315,177 @@ void render_take(Take& take, const Take* guide, int32_t root_pc, int32_t scale_k
         }
     }
 
-    if (needs_pitch_or_gain) {
+    if (needs_pitch_or_gain && !take.blobs.empty()) {
         const int xfade = 192; // 4 ms click-free boundary crossfade
-        for (const auto& blob : take.blobs) {
-            int s_samp = std::max(0, blob.start_frame * HOP_SAMPLES);
-            int e_samp = std::min(static_cast<int>(take.raw_audio.size()), blob.end_frame * HOP_SAMPLES + FFT_SIZE / 2);
+        // Group consecutive touching/split blobs (gap <= 2 frames = 10 ms) into ONE contiguous
+        // TD-PSOLA synthesis span so split boundaries keep 100% glottal-pulse phase continuity (ZERO clicks!)
+        size_t bi = 0;
+        while (bi < take.blobs.size()) {
+            size_t span_b0 = bi;
+            size_t span_b1 = bi;
+            while (span_b1 + 1 < take.blobs.size() &&
+                   take.blobs[span_b1 + 1].start_frame <= take.blobs[span_b1].end_frame + 2) {
+                ++span_b1;
+            }
+
+            int span_sf = take.blobs[span_b0].start_frame;
+            int span_ef = take.blobs[span_b1].end_frame;
+            int s_samp = std::max(0, span_sf * HOP_SAMPLES);
+            int e_samp = std::min(static_cast<int>(take.raw_audio.size()), span_ef * HOP_SAMPLES + FFT_SIZE / 2);
             int rlen = e_samp - s_samp;
-            if (rlen < 64) continue;
 
-            // Check if pitch actually differs across this blob + compute mean shift for Auto Formant Naturalizer!
-            float max_st_diff = 0.0f;
-            double shift_sum = 0.0;
-            int shift_cnt = 0;
-            for (int f = blob.start_frame; f < blob.end_frame && f < take.num_frames; ++f) {
-                if (take.smooth_midi[f] > 0.0f && take.edited_midi[f] > 0.0f) {
-                    float d = take.edited_midi[f] - take.smooth_midi[f];
-                    max_st_diff = std::max(max_st_diff, std::abs(d));
-                    shift_sum += d;
-                    ++shift_cnt;
+            if (rlen >= 64) {
+                float max_st_diff = 0.0f;
+                double shift_sum = 0.0;
+                int shift_cnt = 0;
+                for (int f = span_sf; f < span_ef && f < take.num_frames; ++f) {
+                    if (take.smooth_midi[static_cast<size_t>(f)] > 0.0f && take.edited_midi[static_cast<size_t>(f)] > 0.0f) {
+                        float d = take.edited_midi[static_cast<size_t>(f)] - take.smooth_midi[static_cast<size_t>(f)];
+                        max_st_diff = std::max(max_st_diff, std::abs(d));
+                        shift_sum += d;
+                        ++shift_cnt;
+                    }
                 }
-            }
-            float mean_shift_st = (shift_cnt > 0) ? static_cast<float>(shift_sum / shift_cnt) : 0.0f;
-            float f_shift = blob.formant_shift_st + take.formant_shift_st;
-            // Feature 4: Auto Formant Naturalizer on Big Harmonies (>= 5 semitones)
-            if (take.auto_formant_harmony && std::abs(mean_shift_st) >= 5.0f) {
-                float sign = (mean_shift_st >= 0.0f) ? 1.0f : -1.0f;
-                f_shift += sign * std::clamp((std::abs(mean_shift_st) - 4.0f) * 0.22f, 0.0f, 2.2f);
-            }
-            float g_lin = db_to_lin(blob.gain_db);
+                float mean_shift_st = (shift_cnt > 0) ? static_cast<float>(shift_sum / shift_cnt) : 0.0f;
 
-            if (max_st_diff > 0.015f || std::abs(f_shift) > 0.05f) {
-                std::vector<float> resyn;
-                // Keep TD-PSOLA grains clean at 0 st formant stretch, then apply Phase 1 Cepstral Formant Shifter!
-                if (max_st_diff > 0.015f) {
-                    apply_td_psola_region(
-                        take.raw_audio.data() + s_samp,
-                        rlen,
-                        take.smooth_midi,
-                        take.edited_midi,
-                        blob.start_frame,
-                        0.0f,
-                        resyn
+                double f_shift_sum = 0.0;
+                double f_len_sum = 0.0;
+                bool any_gain_change = false;
+                for (size_t k = span_b0; k <= span_b1; ++k) {
+                    const auto& kb = take.blobs[k];
+                    double wlen = static_cast<double>(std::max(1, kb.end_frame - kb.start_frame));
+                    float kf = kb.custom_pitch_params ? kb.formant_shift_st : (kb.formant_shift_st + take.formant_shift_st);
+                    f_shift_sum += kf * wlen;
+                    f_len_sum += wlen;
+                    if (std::abs(kb.gain_db) > 0.05f) any_gain_change = true;
+                }
+                float f_shift = (f_len_sum > 0.0) ? static_cast<float>(f_shift_sum / f_len_sum) : take.formant_shift_st;
+                if (take.auto_formant_harmony && std::abs(mean_shift_st) >= 3.5f) {
+                    float sign = (mean_shift_st >= 0.0f) ? 1.0f : -1.0f;
+                    f_shift += sign * std::clamp((std::abs(mean_shift_st) - 3.5f) * 0.18f, 0.0f, 2.0f);
+                }
+
+                std::vector<float> gain_env(static_cast<size_t>(rlen), 1.0f);
+                if (any_gain_change) {
+                    for (size_t k = span_b0; k <= span_b1; ++k) {
+                        const auto& kb = take.blobs[k];
+                        float gl = db_to_lin(kb.gain_db);
+                        int ls0 = std::clamp(kb.start_frame * HOP_SAMPLES - s_samp, 0, rlen);
+                        int ls1 = (k == span_b1) ? rlen : std::clamp(kb.end_frame * HOP_SAMPLES - s_samp, ls0, rlen);
+                        for (int i = ls0; i < ls1; ++i) gain_env[static_cast<size_t>(i)] = gl;
+                    }
+                    if (span_b1 > span_b0) {
+                        std::vector<float> sm = gain_env;
+                        const int hw = 180;
+                        double acc = 0.0;
+                        int cnt = 0;
+                        for (int i = 0; i < std::min(rlen, hw); ++i) { acc += gain_env[static_cast<size_t>(i)]; ++cnt; }
+                        for (int i = 0; i < rlen; ++i) {
+                            if (i + hw < rlen) { acc += gain_env[static_cast<size_t>(i + hw)]; ++cnt; }
+                            if (i - hw - 1 >= 0) { acc -= gain_env[static_cast<size_t>(i - hw - 1)]; --cnt; }
+                            sm[static_cast<size_t>(i)] = static_cast<float>(acc / std::max(1, cnt));
+                        }
+                        gain_env = std::move(sm);
+                    }
+                }
+
+                if (max_st_diff > 0.015f || std::abs(f_shift) > 0.05f) {
+                    std::vector<float> resyn;
+                    if (max_st_diff > 0.015f) {
+                        apply_td_psola_region(
+                            take.raw_audio.data() + s_samp,
+                            rlen,
+                            take.smooth_midi,
+                            take.edited_midi,
+                            span_sf,
+                            0.0f,
+                            resyn
+                        );
+                    } else {
+                        resyn.assign(take.raw_audio.data() + s_samp, take.raw_audio.data() + s_samp + rlen);
+                    }
+
+                    if (std::abs(f_shift) > 0.05f) {
+                        vocal_dsp::apply_cepstral_formant_shift(
+                            resyn, f_shift, take.edited_midi, span_sf, HOP_SAMPLES, SAMPLE_RATE, g_fftw_plan_mutex
+                        );
+                    }
+
+                    if (rlen > xfade * 3) {
+                        vocal_dsp::apply_commit_phase_alignment(
+                            pitched_audio.data() + s_samp, resyn,
+                            xfade / 2, rlen - xfade / 2, xfade / 2, 300
+                        );
+                    }
+
+                    // Strict unvoiced sibilance & breath protection mask (+ intra-blob HF/voicing gate!)
+                    std::vector<float> noise_mask = vocal_dsp::build_noise_protection_mask(
+                        take.zones, span_sf, span_ef, HOP_SAMPLES, rlen, xfade,
+                        &take.voiced_conf, &take.hf_ratio
                     );
-                } else {
-                    resyn.assign(take.raw_audio.data() + s_samp, take.raw_audio.data() + s_samp + rlen);
-                }
 
-                // Phase 1 Upgrade: Pitch-adaptive cepstral spectral-envelope formant shift (exact bypass at 0 st)
-                if (std::abs(f_shift) > 0.05f) {
-                    vocal_dsp::apply_cepstral_formant_shift(
-                        resyn, f_shift, take.edited_midi, blob.start_frame, HOP_SAMPLES, SAMPLE_RATE, g_fftw_plan_mutex
-                    );
-                }
-
-                // Phase 1 Upgrade: Commit-edge phase alignment prevents level dips / combing at splice edges!
-                if (rlen > xfade * 3) {
-                    vocal_dsp::apply_commit_phase_alignment(
-                        pitched_audio.data() + s_samp, resyn,
-                        xfade / 2, rlen - xfade / 2, xfade / 2, 300
-                    );
-                }
-
-                // Phase 1 Upgrade: Interior-faded sibilance/breath protection keeps noise frames 100% original!
-                std::vector<float> noise_mask = vocal_dsp::build_noise_protection_mask(
-                    take.zones, blob.start_frame, blob.end_frame, HOP_SAMPLES, rlen, xfade
-                );
-
-                for (int i = 0; i < rlen; ++i) {
-                    float w = 1.0f;
-                    if (i < xfade) w = 0.5f * (1.0f - std::cos(PI_F * i / static_cast<float>(xfade)));
-                    if (i >= rlen - xfade) w = std::min(w, 0.5f * (1.0f - std::cos(PI_F * (rlen - 1 - i) / static_cast<float>(xfade))));
-                    float eff_w = w * noise_mask[static_cast<size_t>(i)];
-                    float dry = pitched_audio[s_samp + i];
-                    float orig_scaled = dry * (1.0f + w * (g_lin - 1.0f));
-                    pitched_audio[s_samp + i] = orig_scaled * (1.0f - eff_w) + (resyn[i] * g_lin) * eff_w;
-                }
-            } else if (std::abs(blob.gain_db) > 0.05f) {
-                for (int i = 0; i < rlen; ++i) {
-                    float w = 1.0f;
-                    if (i < xfade) w = 0.5f * (1.0f - std::cos(PI_F * i / static_cast<float>(xfade)));
-                    if (i >= rlen - xfade) w = std::min(w, 0.5f * (1.0f - std::cos(PI_F * (rlen - 1 - i) / static_cast<float>(xfade))));
-                    pitched_audio[s_samp + i] *= (1.0f + w * (g_lin - 1.0f));
+                    for (int i = 0; i < rlen; ++i) {
+                        float w = 1.0f;
+                        if (i < xfade) w = 0.5f * (1.0f - std::cos(PI_F * i / static_cast<float>(xfade)));
+                        if (i >= rlen - xfade) w = std::min(w, 0.5f * (1.0f - std::cos(PI_F * (rlen - 1 - i) / static_cast<float>(xfade))));
+                        float eff_w = w * noise_mask[static_cast<size_t>(i)];
+                        float g_lin = gain_env[static_cast<size_t>(i)];
+                        float dry = pitched_audio[s_samp + i];
+                        float orig_scaled = dry * (1.0f + w * (g_lin - 1.0f));
+                        pitched_audio[s_samp + i] = orig_scaled * (1.0f - eff_w) + (resyn[i] * g_lin) * eff_w;
+                    }
+                } else if (any_gain_change) {
+                    for (int i = 0; i < rlen; ++i) {
+                        float w = 1.0f;
+                        if (i < xfade) w = 0.5f * (1.0f - std::cos(PI_F * i / static_cast<float>(xfade)));
+                        if (i >= rlen - xfade) w = std::min(w, 0.5f * (1.0f - std::cos(PI_F * (rlen - 1 - i) / static_cast<float>(xfade))));
+                        float g_lin = gain_env[static_cast<size_t>(i)];
+                        pitched_audio[s_samp + i] *= (1.0f + w * (g_lin - 1.0f));
+                    }
                 }
             }
 
             // Phase 4 Upgrade: Vowel-Preserving BlobTimeMap when user trims blob start/end edges!
-            if (std::abs(blob.time_start_offset_ms) > 1.0f || std::abs(blob.time_end_offset_ms) > 1.0f) {
-                int src_f0 = (blob.onset_start_frame >= 0) ? blob.onset_start_frame : blob.start_frame;
-                int src_f1 = (blob.coda_end_frame > blob.end_frame) ? blob.coda_end_frame : blob.end_frame;
-                int d_start_f = static_cast<int>(std::lround(blob.time_start_offset_ms / (HOP_SEC * 1000.0f)));
-                int d_end_f = static_cast<int>(std::lround(blob.time_end_offset_ms / (HOP_SEC * 1000.0f)));
-                int dst_f0 = std::clamp(src_f0 + d_start_f, 0, std::max(0, take.num_frames - 4));
-                int dst_f1 = std::clamp(src_f1 + d_end_f, dst_f0 + 4, take.num_frames);
+            for (size_t k = span_b0; k <= span_b1; ++k) {
+                const auto& blob = take.blobs[k];
+                if (std::abs(blob.time_start_offset_ms) > 1.0f || std::abs(blob.time_end_offset_ms) > 1.0f) {
+                    int src_f0 = (blob.onset_start_frame >= 0) ? blob.onset_start_frame : blob.start_frame;
+                    int src_f1 = (blob.coda_end_frame > blob.end_frame) ? blob.coda_end_frame : blob.end_frame;
+                    int d_start_f = static_cast<int>(std::lround(blob.time_start_offset_ms / (HOP_SEC * 1000.0f)));
+                    int d_end_f = static_cast<int>(std::lround(blob.time_end_offset_ms / (HOP_SEC * 1000.0f)));
+                    int dst_f0 = std::clamp(src_f0 + d_start_f, 0, std::max(0, take.num_frames - 4));
+                    int dst_f1 = std::clamp(src_f1 + d_end_f, dst_f0 + 4, take.num_frames);
 
-                auto tmap = vocal_dsp::BlobTimeMap::build(
-                    take.zones, src_f0, src_f1,
-                    static_cast<double>(dst_f0), static_cast<double>(dst_f1), 0.30
-                );
-                int dst_s0 = std::max(0, dst_f0 * HOP_SAMPLES);
-                int dst_s1 = std::min(static_cast<int>(pitched_audio.size()), dst_f1 * HOP_SAMPLES + FFT_SIZE / 2);
-                int dst_len = dst_s1 - dst_s0;
-                if (dst_len >= 128 && !tmap.segments().empty()) {
-                    std::vector<float> local_map(static_cast<size_t>(take.num_frames));
-                    for (int f = 0; f < take.num_frames; ++f) local_map[static_cast<size_t>(f)] = static_cast<float>(f);
-                    for (int f = dst_f0; f < dst_f1 && f < take.num_frames; ++f) {
-                        local_map[static_cast<size_t>(f)] = static_cast<float>(tmap.source_at(static_cast<double>(f) + 0.5) - 0.5);
-                    }
-                    std::vector<float> warped;
-                    synthesize_wsola_warped(
-                        pitched_audio.data(), static_cast<int>(pitched_audio.size()),
-                        local_map, dst_s0, dst_s1, take.track_mode == TrackMode::BassMono, warped
+                    auto tmap = vocal_dsp::BlobTimeMap::build(
+                        take.zones, src_f0, src_f1,
+                        static_cast<double>(dst_f0), static_cast<double>(dst_f1), 0.30
                     );
-                    if (static_cast<int>(warped.size()) == dst_len) {
-                        for (int i = 0; i < dst_len; ++i) {
-                            float w = 1.0f;
-                            if (i < xfade) w = 0.5f * (1.0f - std::cos(PI_F * i / static_cast<float>(xfade)));
-                            if (i >= dst_len - xfade) w = std::min(w, 0.5f * (1.0f - std::cos(PI_F * (dst_len - 1 - i) / static_cast<float>(xfade))));
-                            pitched_audio[dst_s0 + i] = pitched_audio[dst_s0 + i] * (1.0f - w) + warped[i] * w;
+                    int dst_s0 = std::max(0, dst_f0 * HOP_SAMPLES);
+                    int dst_s1 = std::min(static_cast<int>(pitched_audio.size()), dst_f1 * HOP_SAMPLES + FFT_SIZE / 2);
+                    int dst_len = dst_s1 - dst_s0;
+                    if (dst_len >= 128 && !tmap.segments().empty()) {
+                        std::vector<float> local_map(static_cast<size_t>(take.num_frames));
+                        for (int f = 0; f < take.num_frames; ++f) local_map[static_cast<size_t>(f)] = static_cast<float>(f);
+                        for (int f = dst_f0; f < dst_f1 && f < take.num_frames; ++f) {
+                            local_map[static_cast<size_t>(f)] = static_cast<float>(tmap.source_at(static_cast<double>(f) + 0.5) - 0.5);
+                        }
+                        std::vector<float> warped;
+                        synthesize_wsola_warped(
+                            pitched_audio.data(), static_cast<int>(pitched_audio.size()),
+                            local_map, dst_s0, dst_s1, take.track_mode == TrackMode::BassMono, warped
+                        );
+                        if (static_cast<int>(warped.size()) == dst_len) {
+                            for (int i = 0; i < dst_len; ++i) {
+                                float w = 1.0f;
+                                if (i < xfade) w = 0.5f * (1.0f - std::cos(PI_F * i / static_cast<float>(xfade)));
+                                if (i >= dst_len - xfade) w = std::min(w, 0.5f * (1.0f - std::cos(PI_F * (dst_len - 1 - i) / static_cast<float>(xfade))));
+                                pitched_audio[dst_s0 + i] = pitched_audio[dst_s0 + i] * (1.0f - w) + warped[i] * w;
+                            }
                         }
                     }
                 }
             }
+            bi = span_b1 + 1;
         }
     }
 
@@ -3116,12 +3261,37 @@ int duplicate_take_as_harmony(Session& session, int source_idx, int32_t harmony_
 }
 
 bool split_blob_at_frame(Take& take, int frame) {
+    auto recompute_half_stats = [&](PitchBlob& pb) {
+        int s = std::clamp(pb.start_frame, 0, take.num_frames);
+        int e = std::clamp(pb.end_frame, s, take.num_frames);
+        std::vector<float> vals;
+        vals.reserve(static_cast<size_t>(std::max(1, e - s)));
+        for (int f = s; f < e; ++f) {
+            if (f < static_cast<int>(take.smooth_midi.size()) && take.smooth_midi[static_cast<size_t>(f)] > 24.0f) {
+                vals.push_back(take.smooth_midi[static_cast<size_t>(f)]);
+            }
+        }
+        if (!vals.empty()) {
+            std::sort(vals.begin(), vals.end());
+            pb.orig_midi = vals[vals.size() / 2];
+            int n = static_cast<int>(vals.size());
+            if (n >= 6) {
+                float m0 = take.smooth_midi[static_cast<size_t>(s + (e - s) / 6)];
+                float m1 = take.smooth_midi[static_cast<size_t>(std::max(s, e - 1 - (e - s) / 6))];
+                if (m0 > 24.0f && m1 > 24.0f) pb.drift_cents = (m1 - m0) * 100.0f;
+            }
+        }
+    };
     for (size_t i = 0; i < take.blobs.size(); ++i) {
         auto& b = take.blobs[i];
         if (frame > b.start_frame + 4 && frame < b.end_frame - 4) {
             PitchBlob right = b;
             b.end_frame = frame;
+            b.coda_end_frame = frame;
             right.start_frame = frame;
+            right.onset_start_frame = frame;
+            recompute_half_stats(b);
+            recompute_half_stats(right);
             take.blobs.insert(take.blobs.begin() + static_cast<ptrdiff_t>(i + 1), right);
             take.dirty_render = true;
             return true;
@@ -3760,6 +3930,8 @@ void write_vocal_guide_json_into(std::ostringstream& os, const VocalGuide& vg) {
        << ",\"zoom_bars\":" << vg.zoom_bars
        << ",\"tolerance_cents\":" << vg.tolerance_cents
        << ",\"hear_lead_on_harmony\":" << (vg.hear_lead_on_harmony ? "true" : "false")
+       << ",\"show_lyric_bounce\":" << (vg.show_lyric_bounce ? "true" : "false")
+       << ",\"piano_roll_snap_beats\":" << vg.piano_roll_snap_beats
        << ",\"default_mic_coaching\":";
     write_mic_coaching_json(os, vg.default_mic_coaching);
     os << ",\"variations\":[";
@@ -3855,6 +4027,12 @@ void parse_vocal_guide_json_from(const JsonVal* obj, VocalGuide& vg) {
     vg.guide_gain_db = std::clamp(static_cast<float>(obj->num("guide_gain_db", vg.guide_gain_db)), -24.0f, 12.0f);
     vg.zoom_bars = std::clamp(static_cast<float>(obj->num("zoom_bars", vg.zoom_bars)), 1.5f, 12.0f);
     vg.tolerance_cents = static_cast<float>(obj->num("tolerance_cents", vg.tolerance_cents));
+    if (const JsonVal* slb = obj->get("show_lyric_bounce"); slb && slb->type == JsonVal::Bool) {
+        vg.show_lyric_bounce = slb->bval;
+    }
+    if (const JsonVal* psb = obj->get("piano_roll_snap_beats"); psb && psb->type == JsonVal::Number) {
+        vg.piano_roll_snap_beats = std::clamp(static_cast<float>(psb->nval), 0.0f, 2.0f);
+    }
     if (const JsonVal* hl = obj->get("hear_lead_on_harmony"); hl && hl->type == JsonVal::Bool) {
         if (!has_gsm) {
             vg.set_hear_lead_enabled(hl->bval);
@@ -4675,7 +4853,7 @@ void auto_comp_layer_guide_aware(Session& session, const std::string& layer_id) 
     render_layer_comp(session, lid);
 }
 
-bool snap_to_vocal_guide(Session& session, int take_idx, float amount_pct, float drift_pct, float preserve_vibrato_pct) {
+bool snap_to_vocal_guide(Session& session, int take_idx, float amount_pct, float drift_pct, float preserve_vibrato_pct, bool only_selected) {
     if (take_idx < 0 || take_idx >= static_cast<int>(session.takes.size())) return false;
     Take& tk = session.takes[static_cast<size_t>(take_idx)];
     const VocalLayer* vlayer = session.vocal_guide.find_layer(tk.variation_id, tk.layer_id);
@@ -4686,6 +4864,11 @@ bool snap_to_vocal_guide(Session& session, int take_idx, float amount_pct, float
     const float amt = std::clamp(amount_pct, 0.0f, 100.0f) * 0.01f;
     const float drf = std::clamp(drift_pct, 0.0f, 100.0f);
     const float vib = std::clamp(preserve_vibrato_pct, 0.0f, 200.0f);
+
+    bool has_sel = false;
+    if (only_selected) {
+        for (const auto& b : tk.blobs) if (b.selected) { has_sel = true; break; }
+    }
 
     // Flatten target syllables with beat spans
     struct SylSpan { double b0; double b1; float midi; bool vib_target; };
@@ -4701,6 +4884,7 @@ bool snap_to_vocal_guide(Session& session, int take_idx, float amount_pct, float
 
     int snapped_blobs = 0;
     for (auto& b : tk.blobs) {
+        if (only_selected && has_sel && !b.selected) continue;
         double b0 = session.timeline_start_beat + (static_cast<double>(b.start_frame) * HOP_SEC) / spb;
         double b1 = session.timeline_start_beat + (static_cast<double>(b.end_frame) * HOP_SEC) / spb;
         double bmid = 0.5 * (b0 + b1);
@@ -4727,6 +4911,8 @@ bool snap_to_vocal_guide(Session& session, int take_idx, float amount_pct, float
                 b.pitch_snap_pct = 0.0f; // Exact melody target takes precedence over generic scale snap
                 b.drift_smooth_pct = drf;
                 b.vibrato_scale_pct = sy.vib_target ? std::max(vib, 85.0f) : vib;
+                b.transition_pct = std::max(b.transition_pct, 35.0f);
+                b.custom_pitch_params = true;
                 ++snapped_blobs;
             }
         }
@@ -5091,6 +5277,7 @@ std::string serialize_session_v3_json(const Session& session, bool sparse_for_cl
     ofs << "  \"practice_speed\": " << session.practice_speed << ",\n";
     ofs << "  \"guide_gain_db\": " << session.vocal_guide.guide_gain_db << ",\n";
     ofs << "  \"zoom_bars\": " << session.vocal_guide.zoom_bars << ",\n";
+    ofs << "  \"show_lyric_bounce\": " << (session.vocal_guide.show_lyric_bounce ? "true" : "false") << ",\n";
     ofs << "  \"preferred_output_device\": \"" << json_escape(session.preferred_output_device) << "\",\n";
     ofs << "  \"bpm\": " << session.bpm << ",\n";
     ofs << "  \"time_sig\": [" << session.time_sig_num << ", " << session.time_sig_denom << "],\n";
@@ -5373,6 +5560,9 @@ bool deserialize_session_json_str(Session& session, const std::string& body, boo
     }
     if (root.get("zoom_bars")) {
         session.vocal_guide.zoom_bars = std::clamp(static_cast<float>(root.num("zoom_bars", session.vocal_guide.zoom_bars)), 1.5f, 12.0f);
+    }
+    if (const JsonVal* slb = root.get("show_lyric_bounce"); slb && slb->type == JsonVal::Bool) {
+        session.vocal_guide.show_lyric_bounce = slb->bval;
     }
     session.bpm = root.num("bpm", session.bpm > 20.0 ? session.bpm : 128.0);
     if (const JsonVal* ts = root.get("time_sig"); ts && ts->type == JsonVal::Array && ts->arr.size() >= 2) {
@@ -5750,7 +5940,11 @@ bool save_session_json(Session& session, const std::string& path, std::string* e
     }
     std::string body = serialize_session_v3_json(session, false);
     ofs.write(body.data(), static_cast<std::streamsize>(body.size()));
-    return ofs.good();
+    bool ok = ofs.good();
+    if (ok) {
+        export_user_phrasing_reference(session);
+    }
+    return ok;
 }
 
 bool save_session_json(const Session& session, const std::string& path, std::string* err) {
@@ -6572,6 +6766,1166 @@ std::vector<SheetLyricLabelPlacement> layout_sheet_music_lyric_labels(
     }
 
     return placed;
+}
+
+// ---------------------------------------------------------------------------
+// SingGuide Interactive Piano-Roll Editor Operations & 64-Step Undo/Redo Stack
+// ---------------------------------------------------------------------------
+void GuideUndoStack::push(const VocalGuide& current) {
+    undo_states.push_back(current);
+    if (undo_states.size() > max_steps) {
+        undo_states.erase(undo_states.begin());
+    }
+    redo_states.clear();
+}
+
+bool GuideUndoStack::undo(VocalGuide& guide) {
+    if (undo_states.empty()) return false;
+    redo_states.push_back(guide);
+    if (redo_states.size() > max_steps) {
+        redo_states.erase(redo_states.begin());
+    }
+    guide = std::move(undo_states.back());
+    undo_states.pop_back();
+    return true;
+}
+
+bool GuideUndoStack::redo(VocalGuide& guide) {
+    if (redo_states.empty()) return false;
+    undo_states.push_back(guide);
+    if (undo_states.size() > max_steps) {
+        undo_states.erase(undo_states.begin());
+    }
+    guide = std::move(redo_states.back());
+    redo_states.pop_back();
+    return true;
+}
+
+void GuideUndoStack::clear() {
+    undo_states.clear();
+    redo_states.clear();
+}
+
+double snap_beat_value(double beat, double snap_beats) {
+    double b = std::max(0.0, beat);
+    if (snap_beats <= 1e-6) return b;
+    double snapped = std::round(b / snap_beats) * snap_beats;
+    return std::max(0.0, snapped);
+}
+
+void rebuild_phrase_metadata(VocalPhrase& phrase) {
+    if (phrase.syllables.empty()) {
+        phrase.lyric_display.clear();
+        return;
+    }
+    std::stable_sort(phrase.syllables.begin(), phrase.syllables.end(),
+                     [](const VocalSyllable& a, const VocalSyllable& b) {
+                         return a.p_center_beat < b.p_center_beat;
+                     });
+    double min_b = phrase.syllables.front().p_center_beat;
+    double max_e = min_b;
+    for (const auto& sy : phrase.syllables) {
+        min_b = std::min(min_b, sy.p_center_beat);
+        max_e = std::max(max_e, sy.p_center_beat + std::max(0.125, sy.duration_beats));
+    }
+    phrase.bar = std::max(1, 1 + static_cast<int>(std::floor(std::max(0.0, min_b) / 4.0)));
+    double bar_start_b = static_cast<double>(phrase.bar - 1) * 4.0;
+    phrase.bars = std::max(1, static_cast<int>(std::ceil(std::max(0.25, max_e - bar_start_b) / 4.0)));
+
+    auto words = assemble_choir_phrase_words(phrase);
+    std::string disp;
+    for (size_t wi = 0; wi < words.size(); ++wi) {
+        if (wi > 0) disp.push_back(' ');
+        disp += words[wi].display_word;
+    }
+    phrase.lyric_display = std::move(disp);
+}
+
+void normalize_layer_phrases_after_edit(VocalLayer& layer) {
+    layer.phrases.erase(
+        std::remove_if(layer.phrases.begin(), layer.phrases.end(),
+                       [](const VocalPhrase& ph) { return ph.syllables.empty(); }),
+        layer.phrases.end());
+    for (auto& ph : layer.phrases) {
+        rebuild_phrase_metadata(ph);
+    }
+    std::stable_sort(layer.phrases.begin(), layer.phrases.end(),
+                     [](const VocalPhrase& a, const VocalPhrase& b) {
+                         double ba = a.syllables.empty() ? static_cast<double>((a.bar - 1) * 4) : a.syllables.front().p_center_beat;
+                         double bb = b.syllables.empty() ? static_cast<double>((b.bar - 1) * 4) : b.syllables.front().p_center_beat;
+                         return ba < bb;
+                     });
+}
+
+bool guide_move_notes(VocalLayer& layer,
+                      const std::vector<GuideNoteRef>& refs,
+                      double delta_beats,
+                      float delta_semitones,
+                      double snap_beats,
+                      float min_midi,
+                      float max_midi,
+                      std::vector<GuideNoteRef>* out_updated_refs) {
+    if (refs.empty()) return false;
+
+    // Deduplicate & validate refs
+    std::vector<GuideNoteRef> valid;
+    for (const auto& r : refs) {
+        if (r.phrase_idx < 0 || r.phrase_idx >= static_cast<int>(layer.phrases.size())) continue;
+        const auto& ph = layer.phrases[static_cast<size_t>(r.phrase_idx)];
+        if (r.syl_idx < 0 || r.syl_idx >= static_cast<int>(ph.syllables.size())) continue;
+        if (std::find(valid.begin(), valid.end(), r) == valid.end()) valid.push_back(r);
+    }
+    if (valid.empty()) return false;
+
+    // Snap delta_beats relative to the first (anchor) note while clamping so NO note goes negative!
+    const auto& anchor_sy = layer.phrases[static_cast<size_t>(valid.front().phrase_idx)]
+                                .syllables[static_cast<size_t>(valid.front().syl_idx)];
+    double eff_db = delta_beats;
+    if (snap_beats > 1e-6 && std::fabs(delta_beats) > 1e-9) {
+        double target_anchor = snap_beat_value(anchor_sy.p_center_beat + delta_beats, snap_beats);
+        eff_db = target_anchor - anchor_sy.p_center_beat;
+    }
+    double min_start = 1e18;
+    for (const auto& r : valid) {
+        min_start = std::min(min_start, layer.phrases[static_cast<size_t>(r.phrase_idx)]
+                                            .syllables[static_cast<size_t>(r.syl_idx)].p_center_beat);
+    }
+    if (min_start + eff_db < 0.0) {
+        eff_db = -min_start;
+    }
+
+    float eff_dst = std::round(delta_semitones);
+    if (std::fabs(eff_db) < 1e-7 && std::fabs(eff_dst) < 1e-5f) {
+        if (out_updated_refs) *out_updated_refs = valid;
+        return false;
+    }
+
+    // Tag moved syllables with temporary unique IDs via pointer/order tracking so we can recover post-sort refs
+    struct TrackTag {
+        int phrase_idx = -1;
+        uint64_t token = 0;
+    };
+    std::vector<std::vector<uint64_t>> tokens(layer.phrases.size());
+    uint64_t next_tok = 1;
+    std::vector<uint64_t> selected_tokens;
+    selected_tokens.reserve(valid.size());
+    for (size_t pi = 0; pi < layer.phrases.size(); ++pi) {
+        tokens[pi].resize(layer.phrases[pi].syllables.size(), 0);
+    }
+    for (const auto& r : valid) {
+        uint64_t tok = next_tok++;
+        tokens[static_cast<size_t>(r.phrase_idx)][static_cast<size_t>(r.syl_idx)] = tok;
+        selected_tokens.push_back(tok);
+        auto& sy = layer.phrases[static_cast<size_t>(r.phrase_idx)].syllables[static_cast<size_t>(r.syl_idx)];
+        sy.p_center_beat = std::max(0.0, sy.p_center_beat + eff_db);
+        if (sy.midi_pitch > 12.0f) {
+            sy.midi_pitch = std::clamp(std::round(sy.midi_pitch + eff_dst), min_midi, max_midi);
+        }
+    }
+
+    // Re-sort syllables within each phrase while preserving token map
+    for (size_t pi = 0; pi < layer.phrases.size(); ++pi) {
+        auto& ph = layer.phrases[pi];
+        if (ph.syllables.empty()) continue;
+        std::vector<size_t> order(ph.syllables.size());
+        std::iota(order.begin(), order.end(), 0);
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return ph.syllables[a].p_center_beat < ph.syllables[b].p_center_beat;
+        });
+        std::vector<VocalSyllable> sorted_syls;
+        std::vector<uint64_t> sorted_toks;
+        sorted_syls.reserve(order.size());
+        sorted_toks.reserve(order.size());
+        for (size_t idx : order) {
+            sorted_syls.push_back(std::move(ph.syllables[idx]));
+            sorted_toks.push_back(tokens[pi][idx]);
+        }
+        ph.syllables = std::move(sorted_syls);
+        tokens[pi] = std::move(sorted_toks);
+        rebuild_phrase_metadata(ph);
+    }
+
+    // Sort phrases by first syllable beat while tracking token rows
+    std::vector<size_t> porder(layer.phrases.size());
+    std::iota(porder.begin(), porder.end(), 0);
+    std::stable_sort(porder.begin(), porder.end(), [&](size_t a, size_t b) {
+        double ba = layer.phrases[a].syllables.empty() ? static_cast<double>((layer.phrases[a].bar - 1) * 4)
+                                                       : layer.phrases[a].syllables.front().p_center_beat;
+        double bb = layer.phrases[b].syllables.empty() ? static_cast<double>((layer.phrases[b].bar - 1) * 4)
+                                                       : layer.phrases[b].syllables.front().p_center_beat;
+        return ba < bb;
+    });
+    std::vector<VocalPhrase> sorted_phrases;
+    std::vector<std::vector<uint64_t>> sorted_tokens;
+    sorted_phrases.reserve(porder.size());
+    sorted_tokens.reserve(porder.size());
+    for (size_t idx : porder) {
+        sorted_phrases.push_back(std::move(layer.phrases[idx]));
+        sorted_tokens.push_back(std::move(tokens[idx]));
+    }
+    layer.phrases = std::move(sorted_phrases);
+
+    if (out_updated_refs) {
+        out_updated_refs->clear();
+        for (uint64_t tok : selected_tokens) {
+            for (size_t pi = 0; pi < sorted_tokens.size(); ++pi) {
+                for (size_t si = 0; si < sorted_tokens[pi].size(); ++si) {
+                    if (sorted_tokens[pi][si] == tok) {
+                        out_updated_refs->push_back({static_cast<int>(pi), static_cast<int>(si)});
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool guide_resize_note_left(VocalLayer& layer,
+                            GuideNoteRef ref,
+                            double new_start_beat,
+                            double snap_beats,
+                            double min_dur_beats,
+                            GuideNoteRef* out_updated_ref) {
+    if (ref.phrase_idx < 0 || ref.phrase_idx >= static_cast<int>(layer.phrases.size())) return false;
+    auto& ph = layer.phrases[static_cast<size_t>(ref.phrase_idx)];
+    if (ref.syl_idx < 0 || ref.syl_idx >= static_cast<int>(ph.syllables.size())) return false;
+
+    auto& sy = ph.syllables[static_cast<size_t>(ref.syl_idx)];
+    const double min_d = std::max(0.0625, min_dur_beats);
+    const double fixed_end = sy.p_center_beat + std::max(min_d, sy.duration_beats);
+    double cand_start = snap_beat_value(new_start_beat, snap_beats);
+    cand_start = std::clamp(cand_start, 0.0, std::max(0.0, fixed_end - min_d));
+    double new_dur = std::max(min_d, fixed_end - cand_start);
+    if (std::fabs(cand_start - sy.p_center_beat) < 1e-7 && std::fabs(new_dur - sy.duration_beats) < 1e-7) {
+        if (out_updated_ref) *out_updated_ref = ref;
+        return false;
+    }
+
+    // Track this syllable across sort
+    std::vector<uint8_t> mark(ph.syllables.size(), 0);
+    mark[static_cast<size_t>(ref.syl_idx)] = 1;
+    sy.p_center_beat = cand_start;
+    sy.duration_beats = new_dur;
+
+    std::vector<size_t> order(ph.syllables.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return ph.syllables[a].p_center_beat < ph.syllables[b].p_center_beat;
+    });
+    std::vector<VocalSyllable> sorted_syls;
+    sorted_syls.reserve(order.size());
+    int new_si = ref.syl_idx;
+    for (size_t k = 0; k < order.size(); ++k) {
+        if (mark[order[k]]) new_si = static_cast<int>(k);
+        sorted_syls.push_back(std::move(ph.syllables[order[k]]));
+    }
+    ph.syllables = std::move(sorted_syls);
+    rebuild_phrase_metadata(ph);
+    if (out_updated_ref) *out_updated_ref = {ref.phrase_idx, new_si};
+    return true;
+}
+
+bool guide_resize_note_right(VocalLayer& layer,
+                             GuideNoteRef ref,
+                             double new_end_beat,
+                             double snap_beats,
+                             double min_dur_beats) {
+    if (ref.phrase_idx < 0 || ref.phrase_idx >= static_cast<int>(layer.phrases.size())) return false;
+    auto& ph = layer.phrases[static_cast<size_t>(ref.phrase_idx)];
+    if (ref.syl_idx < 0 || ref.syl_idx >= static_cast<int>(ph.syllables.size())) return false;
+
+    auto& sy = ph.syllables[static_cast<size_t>(ref.syl_idx)];
+    const double min_d = std::max(0.0625, min_dur_beats);
+    double cand_end = snap_beat_value(new_end_beat, snap_beats);
+    double new_dur = std::max(min_d, cand_end - sy.p_center_beat);
+    if (std::fabs(new_dur - sy.duration_beats) < 1e-7) return false;
+
+    sy.duration_beats = new_dur;
+    rebuild_phrase_metadata(ph);
+    return true;
+}
+
+GuideNoteRef guide_add_note(VocalLayer& layer,
+                            double start_beat,
+                            double duration_beats,
+                            float midi_pitch,
+                            const std::string& text,
+                            double snap_beats) {
+    double s_beat = snap_beat_value(start_beat, snap_beats);
+    double dur = std::max(0.125, duration_beats);
+    float pitch = std::clamp(std::round(midi_pitch), 36.0f, 84.0f);
+
+    // Choose nearest phrase within <= 2.5 beats of [phrase_start, phrase_end], else create new phrase
+    int target_pi = -1;
+    double best_dist = 2.51;
+    for (int pi = 0; pi < static_cast<int>(layer.phrases.size()); ++pi) {
+        const auto& ph = layer.phrases[static_cast<size_t>(pi)];
+        if (ph.syllables.empty()) {
+            double pb = static_cast<double>(std::max(0, ph.bar - 1) * 4);
+            double d = std::fabs(s_beat - pb);
+            if (d < best_dist) { best_dist = d; target_pi = pi; }
+            continue;
+        }
+        double p0 = ph.syllables.front().p_center_beat;
+        double p1 = ph.syllables.back().p_center_beat + std::max(0.125, ph.syllables.back().duration_beats);
+        double d = 0.0;
+        if (s_beat < p0) d = p0 - s_beat;
+        else if (s_beat > p1) d = s_beat - p1;
+        if (d < best_dist) { best_dist = d; target_pi = pi; }
+    }
+
+    if (target_pi < 0) {
+        VocalPhrase nph;
+        nph.id = "ph_" + std::to_string(layer.phrases.size() + 1);
+        nph.section = layer.phrases.empty() ? "verse" : layer.phrases.back().section;
+        nph.bar = std::max(1, 1 + static_cast<int>(std::floor(s_beat / 4.0)));
+        nph.bars = std::max(1, static_cast<int>(std::ceil(dur / 4.0)));
+        layer.phrases.push_back(std::move(nph));
+        target_pi = static_cast<int>(layer.phrases.size()) - 1;
+    }
+
+    auto& ph = layer.phrases[static_cast<size_t>(target_pi)];
+    int max_widx = -1;
+    for (const auto& s : ph.syllables) max_widx = std::max(max_widx, s.word_idx);
+
+    VocalSyllable ns;
+    ns.text = text.empty() ? "la" : text;
+    ns.word_idx = max_widx + 1;
+    ns.syl_idx = 0;
+    ns.p_center_beat = s_beat;
+    ns.duration_beats = dur;
+    ns.midi_pitch = pitch;
+    ns.stress = 1;
+    ns.pre_beat_offset_ms = compute_pre_beat_offset_ms_for_text(ns.text, &ns.onset_c);
+
+    // Track exact newly added syllable across phrase & syllable sorting
+    const int sentinel_widx = ns.word_idx;
+    ph.syllables.push_back(std::move(ns));
+    normalize_layer_phrases_after_edit(layer);
+
+    for (int pi = 0; pi < static_cast<int>(layer.phrases.size()); ++pi) {
+        const auto& cph = layer.phrases[static_cast<size_t>(pi)];
+        for (int si = 0; si < static_cast<int>(cph.syllables.size()); ++si) {
+            const auto& csy = cph.syllables[static_cast<size_t>(si)];
+            if (csy.word_idx == sentinel_widx &&
+                std::fabs(csy.p_center_beat - s_beat) < 1e-6 &&
+                std::fabs(csy.midi_pitch - pitch) < 1e-3f) {
+                return {pi, si};
+            }
+        }
+    }
+    return {std::min(target_pi, static_cast<int>(layer.phrases.size()) - 1), 0};
+}
+
+bool guide_split_note(VocalLayer& layer,
+                      GuideNoteRef ref,
+                      double split_beat,
+                      double min_dur_beats,
+                      GuideNoteRef* out_second_ref) {
+    if (ref.phrase_idx < 0 || ref.phrase_idx >= static_cast<int>(layer.phrases.size())) return false;
+    auto& ph = layer.phrases[static_cast<size_t>(ref.phrase_idx)];
+    if (ref.syl_idx < 0 || ref.syl_idx >= static_cast<int>(ph.syllables.size())) return false;
+
+    const double min_d = std::max(0.0625, min_dur_beats);
+    auto orig = ph.syllables[static_cast<size_t>(ref.syl_idx)];
+    if (orig.duration_beats < min_d * 2.0 - 1e-6) return false;
+
+    double s0 = orig.p_center_beat;
+    double s1 = s0 + orig.duration_beats;
+    double mid = split_beat;
+    if (mid <= s0 + min_d || mid >= s1 - min_d) {
+        mid = s0 + orig.duration_beats * 0.5;
+    }
+
+    VocalSyllable left = orig;
+    VocalSyllable right = orig;
+    left.duration_beats = mid - s0;
+    right.p_center_beat = mid;
+    right.duration_beats = s1 - mid;
+
+    // Split multi-syllable word cleanly if possible; otherwise sustain continuation
+    auto parts = split_english_word_syllables(orig.text, 2);
+    if (parts.size() >= 2 && !parts[0].empty() && !parts[1].empty() && parts[0] != orig.text) {
+        left.text = parts[0];
+        right.text = parts[1];
+        right.word_idx = left.word_idx;
+        right.syl_idx = left.syl_idx + 1;
+    } else {
+        int max_widx = orig.word_idx;
+        for (const auto& s : ph.syllables) max_widx = std::max(max_widx, s.word_idx);
+        right.word_idx = max_widx + 1;
+        right.syl_idx = 0;
+        right.text = orig.text.empty() ? "la" : orig.text;
+    }
+    left.pre_beat_offset_ms = compute_pre_beat_offset_ms_for_text(left.text, &left.onset_c);
+    right.pre_beat_offset_ms = compute_pre_beat_offset_ms_for_text(right.text, &right.onset_c);
+    left.breath_after_beats = 0.0f;
+
+    ph.syllables[static_cast<size_t>(ref.syl_idx)] = std::move(left);
+    ph.syllables.insert(ph.syllables.begin() + ref.syl_idx + 1, std::move(right));
+    rebuild_phrase_metadata(ph);
+    if (out_second_ref) {
+        *out_second_ref = {ref.phrase_idx, ref.syl_idx + 1};
+    }
+    return true;
+}
+
+int guide_delete_notes(VocalLayer& layer, const std::vector<GuideNoteRef>& refs) {
+    if (refs.empty()) return 0;
+    std::vector<GuideNoteRef> sorted = refs;
+    std::sort(sorted.begin(), sorted.end());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+
+    int deleted = 0;
+    for (auto it = sorted.rbegin(); it != sorted.rend(); ++it) {
+        if (it->phrase_idx < 0 || it->phrase_idx >= static_cast<int>(layer.phrases.size())) continue;
+        auto& ph = layer.phrases[static_cast<size_t>(it->phrase_idx)];
+        if (it->syl_idx < 0 || it->syl_idx >= static_cast<int>(ph.syllables.size())) continue;
+        ph.syllables.erase(ph.syllables.begin() + it->syl_idx);
+        ++deleted;
+    }
+    if (deleted > 0) {
+        normalize_layer_phrases_after_edit(layer);
+    }
+    return deleted;
+}
+
+bool guide_snap_notes_to_key(VocalLayer& layer,
+                             const std::vector<GuideNoteRef>& refs,
+                             int32_t root_pc,
+                             int32_t scale_kind) {
+    bool changed = false;
+    for (const auto& r : refs) {
+        if (r.phrase_idx < 0 || r.phrase_idx >= static_cast<int>(layer.phrases.size())) continue;
+        auto& ph = layer.phrases[static_cast<size_t>(r.phrase_idx)];
+        if (r.syl_idx < 0 || r.syl_idx >= static_cast<int>(ph.syllables.size())) continue;
+        auto& sy = ph.syllables[static_cast<size_t>(r.syl_idx)];
+        if (sy.midi_pitch <= 12.0f) continue;
+        float snapped = nova_align_snap_midi(sy.midi_pitch, root_pc, scale_kind);
+        if (std::fabs(snapped - sy.midi_pitch) > 1e-3f) {
+            sy.midi_pitch = snapped;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+GuideNoteRef guide_duplicate_note(VocalLayer& layer, GuideNoteRef ref) {
+    if (ref.phrase_idx < 0 || ref.phrase_idx >= static_cast<int>(layer.phrases.size())) return {-1, -1};
+    const auto& ph = layer.phrases[static_cast<size_t>(ref.phrase_idx)];
+    if (ref.syl_idx < 0 || ref.syl_idx >= static_cast<int>(ph.syllables.size())) return {-1, -1};
+    const auto src = ph.syllables[static_cast<size_t>(ref.syl_idx)];
+    double new_start = src.p_center_beat + std::max(0.125, src.duration_beats);
+    return guide_add_note(layer, new_start, std::max(0.125, src.duration_beats), src.midi_pitch, src.text, 0.0);
+}
+
+// ---------------------------------------------------------------------------
+// Studio-Grade Vocal / Hum Audio-to-MIDI Guide Layer Converter
+// ---------------------------------------------------------------------------
+AudioToGuideResult convert_audio_to_vocal_guide_layer(
+    const std::vector<float>& mono_48k,
+    const AudioToGuideOptions& opts,
+    const VocalLayer* existing_lyrics_source) {
+    AudioToGuideResult res;
+    res.layer.id = "lead";
+    res.layer.role = "lead";
+    res.layer.name = "Main Lead";
+    res.layer.delivery = "sung_chest_mix";
+
+    if (static_cast<int>(mono_48k.size()) < FFT_SIZE * 2) {
+        res.ok = false;
+        res.message = "Audio take is too short for vocal pitch transcription.";
+        return res;
+    }
+
+    // 1. Run high-accuracy 5 ms hop F0 (SwiftF0 ONNX or pYIN Viterbi) + RMS + Mel-Flux analysis
+    Take tmp;
+    tmp.raw_audio = mono_48k;
+    tmp.track_mode = TrackMode::VocalMono;
+    tmp.pitch_backend = PitchBackend::Auto;
+    analyze_take(tmp, opts.key_root_pc, opts.scale_kind);
+
+    const int n_frames = tmp.num_frames;
+    if (n_frames < 12) {
+        res.ok = false;
+        res.message = "No pitched vocal frames found in audio.";
+        return res;
+    }
+
+    // 2. Dynamic voicing mask + short unvoiced consonant dip bridging (< max_unvoiced_bridge_ms)
+    float peak_db = -90.0f;
+    for (float r : tmp.rms_db) peak_db = std::max(peak_db, r);
+    const float noise_db = lin_to_db(std::max(1e-5f, tmp.noise_floor_rms));
+    const float rms_thresh = std::clamp(std::max(noise_db + 10.0f, peak_db - 36.0f), -56.0f, -18.0f);
+
+    std::vector<uint8_t> voiced(static_cast<size_t>(n_frames), 0);
+    std::vector<float> f0_midi(static_cast<size_t>(n_frames), 0.0f);
+    for (int f = 0; f < n_frames; ++f) {
+        float m = tmp.raw_midi[static_cast<size_t>(f)];
+        if (m >= 33.0f && m <= 86.0f &&
+            tmp.rms_db[static_cast<size_t>(f)] >= rms_thresh &&
+            tmp.voiced_conf[static_cast<size_t>(f)] >= 0.28f) {
+            voiced[static_cast<size_t>(f)] = 1;
+            f0_midi[static_cast<size_t>(f)] = m;
+        }
+    }
+
+    const int max_bridge_frames = std::max(1, static_cast<int>(std::floor(opts.max_unvoiced_bridge_ms / (HOP_SEC * 1000.0))));
+    for (int f = 1; f < n_frames - 1; ++f) {
+        if (voiced[static_cast<size_t>(f)]) continue;
+        if (!voiced[static_cast<size_t>(f - 1)]) continue;
+        int g_end = f;
+        while (g_end < n_frames && !voiced[static_cast<size_t>(g_end)]) ++g_end;
+        int gap_len = g_end - f;
+        if (g_end < n_frames && gap_len <= max_bridge_frames) {
+            float m0 = f0_midi[static_cast<size_t>(f - 1)];
+            float m1 = f0_midi[static_cast<size_t>(g_end)];
+            float min_gap_rms = 0.0f;
+            for (int k = f; k < g_end; ++k) {
+                min_gap_rms = (k == f) ? tmp.rms_db[static_cast<size_t>(k)]
+                                       : std::min(min_gap_rms, tmp.rms_db[static_cast<size_t>(k)]);
+            }
+            float edge_rms = 0.5f * (tmp.rms_db[static_cast<size_t>(f - 1)] + tmp.rms_db[static_cast<size_t>(g_end)]);
+            // Bridge consonant dips (< 45 ms) only when pitch is continuous and not a deep breath silence
+            if (std::fabs(m1 - m0) < 1.5f && (edge_rms - min_gap_rms) < 22.0f) {
+                for (int k = f; k < g_end; ++k) {
+                    float u = static_cast<float>(k - f + 1) / static_cast<float>(gap_len + 1);
+                    voiced[static_cast<size_t>(k)] = 1;
+                    f0_midi[static_cast<size_t>(k)] = m0 + (m1 - m0) * u;
+                }
+            }
+        }
+        f = g_end;
+    }
+
+    // 3. 9-frame (45 ms) median-filtered pitch curve (kills 1-2 frame octave/transition glitches)
+    auto median_of_vec = [](std::vector<float>& v) -> float {
+        if (v.empty()) return 0.0f;
+        std::sort(v.begin(), v.end());
+        size_t mid = v.size() / 2;
+        return (v.size() & 1u) ? v[mid] : 0.5f * (v[mid - 1] + v[mid]);
+    };
+
+    std::vector<float> med_midi(static_cast<size_t>(n_frames), 0.0f);
+    std::vector<float> win_buf;
+    win_buf.reserve(16);
+    for (int f = 0; f < n_frames; ++f) {
+        if (!voiced[static_cast<size_t>(f)]) continue;
+        win_buf.clear();
+        for (int k = std::max(0, f - 4); k <= std::min(n_frames - 1, f + 4); ++k) {
+            if (voiced[static_cast<size_t>(k)]) win_buf.push_back(f0_midi[static_cast<size_t>(k)]);
+        }
+        med_midi[static_cast<size_t>(f)] = median_of_vec(win_buf);
+    }
+
+    // 4. Musical Note Segmentation: voicing onsets + sustained pitch jumps (>= 0.85st held >= 70ms) + energy-dip re-attacks
+    const int min_note_frames = std::max(4, static_cast<int>(std::round(opts.min_note_ms / (HOP_SEC * 1000.0))));
+    const int hold_frames = std::max(4, static_cast<int>(std::ceil(opts.pitch_jump_hold_ms / (HOP_SEC * 1000.0))));
+
+    struct RawSeg {
+        int f0 = 0;
+        int f1 = 0; // exclusive
+        float core_midi = 60.0f;
+        float pitch_std = 0.0f;
+        bool had_energy_split = false;
+    };
+    std::vector<RawSeg> raw_segs;
+
+    auto compute_trimmed_pitch = [&](int s0, int s1, float* out_std) -> float {
+        int len = s1 - s0;
+        if (len <= 0) return 0.0f;
+        int trim = static_cast<int>(std::floor(static_cast<double>(len) * 0.15));
+        if (len - 2 * trim < 3) trim = std::max(0, (len - 3) / 2);
+        std::vector<float> vals;
+        vals.reserve(static_cast<size_t>(std::max(1, len - 2 * trim)));
+        for (int k = s0 + trim; k < s1 - trim; ++k) {
+            if (voiced[static_cast<size_t>(k)] && f0_midi[static_cast<size_t>(k)] > 24.0f) {
+                vals.push_back(f0_midi[static_cast<size_t>(k)]);
+            }
+        }
+        if (vals.empty()) {
+            for (int k = s0; k < s1; ++k) {
+                if (f0_midi[static_cast<size_t>(k)] > 24.0f) vals.push_back(f0_midi[static_cast<size_t>(k)]);
+            }
+        }
+        if (vals.empty()) return 0.0f;
+        std::sort(vals.begin(), vals.end());
+        // Interquartile mean (25th..75th percentile): immune to outliers AND averages symmetric 5 Hz vibrato!
+        size_t i0 = vals.size() / 4;
+        size_t i1 = std::max(i0 + 1, (vals.size() * 3 + 3) / 4);
+        double sum = 0.0;
+        for (size_t i = i0; i < i1; ++i) sum += vals[i];
+        float mean_iqr = static_cast<float>(sum / static_cast<double>(i1 - i0));
+        if (out_std) {
+            double vsum = 0.0;
+            for (float v : vals) {
+                double d = static_cast<double>(v - mean_iqr);
+                vsum += d * d;
+            }
+            *out_std = static_cast<float>(std::sqrt(vsum / static_cast<double>(vals.size())));
+        }
+        return mean_iqr;
+    };
+
+    int f = 0;
+    while (f < n_frames) {
+        while (f < n_frames && !voiced[static_cast<size_t>(f)]) ++f;
+        if (f >= n_frames) break;
+        int span_start = f;
+        while (f < n_frames && voiced[static_cast<size_t>(f)]) ++f;
+        int span_end = f;
+
+        // Sub-segment continuous voiced span [span_start, span_end)
+        int cur_start = span_start;
+        float running_peak_rms = tmp.rms_db[static_cast<size_t>(cur_start)];
+        float valley_min_rms = running_peak_rms;
+        int valley_len = 0;
+        bool in_valley = false;
+
+        for (int k = cur_start; k < span_end; ++k) {
+            float rdb = tmp.rms_db[static_cast<size_t>(k)];
+            int cur_len = k - cur_start;
+            int rem_len = span_end - k;
+
+            if (cur_len >= min_note_frames && rem_len >= min_note_frames) {
+                // Check A: Sustained pitch jump (>= opts.pitch_jump_semitones held >= opts.pitch_jump_hold_ms)
+                int back_lo = std::max(cur_start, k - 40);
+                float cur_med = compute_trimmed_pitch(back_lo, k, nullptr);
+
+                int ahead_hi = std::min(span_end, k + hold_frames);
+                if (ahead_hi - k >= std::min(hold_frames, min_note_frames)) {
+                    std::vector<float> ahead_v;
+                    ahead_v.reserve(static_cast<size_t>(ahead_hi - k));
+                    for (int j = k; j < ahead_hi; ++j) ahead_v.push_back(f0_midi[static_cast<size_t>(j)]);
+                    float ahead_med = median_of_vec(ahead_v);
+                    if (std::fabs(ahead_med - cur_med) >= opts.pitch_jump_semitones) {
+                        // Ensure current frame has crossed halfway toward the new pitch (sharp boundary!)
+                        float d_to_ahead = std::fabs(med_midi[static_cast<size_t>(k)] - ahead_med);
+                        float d_to_cur = std::fabs(med_midi[static_cast<size_t>(k)] - cur_med);
+                        if (d_to_ahead <= d_to_cur) {
+                            RawSeg seg;
+                            seg.f0 = cur_start;
+                            seg.f1 = k;
+                            seg.core_midi = compute_trimmed_pitch(seg.f0, seg.f1, &seg.pitch_std);
+                            raw_segs.push_back(seg);
+                            cur_start = k;
+                            running_peak_rms = rdb;
+                            valley_min_rms = rdb;
+                            valley_len = 0;
+                            in_valley = false;
+                            continue;
+                        }
+                    }
+                }
+
+                // Check B: Energy-dip re-attack (repeated same-pitch syllables articulated with consonant/breath dip)
+                if (!in_valley) {
+                    running_peak_rms = std::max(running_peak_rms, rdb);
+                    if (rdb <= running_peak_rms - 9.5f) {
+                        in_valley = true;
+                        valley_min_rms = rdb;
+                        valley_len = 1;
+                    }
+                } else {
+                    valley_min_rms = std::min(valley_min_rms, rdb);
+                    if (rdb <= running_peak_rms - 6.0f) {
+                        ++valley_len;
+                    } else if (valley_len >= 3 && (rdb - valley_min_rms) >= 7.0f) {
+                        // Re-attack rising out of energy valley!
+                        RawSeg seg;
+                        seg.f0 = cur_start;
+                        seg.f1 = k;
+                        seg.core_midi = compute_trimmed_pitch(seg.f0, seg.f1, &seg.pitch_std);
+                        raw_segs.push_back(seg);
+                        cur_start = k;
+                        running_peak_rms = rdb;
+                        valley_min_rms = rdb;
+                        valley_len = 0;
+                        in_valley = false;
+                        // Mark next segment as energy-split so merge pass preserves same-pitch re-articulation
+                        if (!raw_segs.empty()) raw_segs.back().had_energy_split = true;
+                        continue;
+                    }
+                }
+            } else {
+                running_peak_rms = std::max(running_peak_rms, rdb);
+            }
+        }
+
+        if (span_end > cur_start) {
+            RawSeg seg;
+            seg.f0 = cur_start;
+            seg.f1 = span_end;
+            seg.core_midi = compute_trimmed_pitch(seg.f0, seg.f1, &seg.pitch_std);
+            raw_segs.push_back(seg);
+        }
+    }
+
+    // 5. Merge/discard tiny glitch fragments (< min_note_ms) & coalesce same-pitch micro-splits
+    std::vector<RawSeg> clean_segs;
+    for (size_t i = 0; i < raw_segs.size(); ++i) {
+        auto seg = raw_segs[i];
+        int len = seg.f1 - seg.f0;
+        if (len < min_note_frames) {
+            if (!clean_segs.empty() && (seg.f0 - clean_segs.back().f1) <= 4 &&
+                std::fabs(seg.core_midi - clean_segs.back().core_midi) < 1.2f) {
+                clean_segs.back().f1 = seg.f1;
+                clean_segs.back().core_midi = compute_trimmed_pitch(clean_segs.back().f0, clean_segs.back().f1, &clean_segs.back().pitch_std);
+            }
+            continue;
+        }
+        if (!clean_segs.empty() && !clean_segs.back().had_energy_split &&
+            (seg.f0 - clean_segs.back().f1) <= 3 &&
+            std::fabs(seg.core_midi - clean_segs.back().core_midi) < 0.65f) {
+            clean_segs.back().f1 = seg.f1;
+            clean_segs.back().core_midi = compute_trimmed_pitch(clean_segs.back().f0, clean_segs.back().f1, &clean_segs.back().pitch_std);
+            continue;
+        }
+        clean_segs.push_back(seg);
+    }
+
+    if (clean_segs.empty()) {
+        res.ok = false;
+        res.message = "No sustained vocal notes (>= 80 ms) detected in audio.";
+        return res;
+    }
+
+    // 6. Convert clean segments to Musical Notes (exact beat timing + trimmed vibrato-averaged MIDI pitch)
+    const double bpm = std::max(40.0, opts.bpm);
+    const double spb = 60.0 / bpm;
+
+    struct DetNote {
+        double start_beat = 0.0;
+        double duration_beats = 0.5;
+        float midi_pitch = 60.0f;
+        bool vibrato = false;
+        double prev_gap_beats = 0.0;
+        bool has_cons_onset = false;
+        float mean_rms_norm = 0.5f;
+        bool is_phrase_start = false;
+    };
+    std::vector<DetNote> notes;
+    notes.reserve(clean_segs.size());
+    float max_note_rms_db = -90.0f;
+    std::vector<float> note_rms_dbs(clean_segs.size(), -40.0f);
+    for (size_t idx = 0; idx < clean_segs.size(); ++idx) {
+        const auto& seg = clean_segs[idx];
+        double rsum = 0.0;
+        int rcnt = 0;
+        for (int k = seg.f0; k < seg.f1 && k < n_frames; ++k) {
+            rsum += tmp.rms_db[static_cast<size_t>(k)];
+            ++rcnt;
+        }
+        note_rms_dbs[idx] = (rcnt > 0) ? static_cast<float>(rsum / rcnt) : -40.0f;
+        max_note_rms_db = std::max(max_note_rms_db, note_rms_dbs[idx]);
+    }
+    for (size_t idx = 0; idx < clean_segs.size(); ++idx) {
+        const auto& seg = clean_segs[idx];
+        double start_sec = (static_cast<double>(seg.f0) * HOP_SAMPLES + static_cast<double>(FFT_SIZE) * 0.5) / static_cast<double>(SAMPLE_RATE);
+        double end_sec = (static_cast<double>(seg.f1) * HOP_SAMPLES + static_cast<double>(FFT_SIZE) * 0.5) / static_cast<double>(SAMPLE_RATE);
+        double sb = std::max(0.0, opts.start_beat + start_sec / spb);
+        double eb = std::max(sb + 0.125, opts.start_beat + end_sec / spb);
+        float pitch = opts.snap_to_scale
+            ? nova_align_snap_midi(seg.core_midi, opts.key_root_pc, opts.scale_kind)
+            : std::round(seg.core_midi);
+        pitch = std::clamp(pitch, 36.0f, 84.0f);
+
+        DetNote dn;
+        dn.start_beat = sb;
+        dn.duration_beats = std::max(0.125, eb - sb);
+        dn.midi_pitch = pitch;
+        dn.vibrato = (dn.duration_beats >= 1.0 && seg.pitch_std >= 0.18f);
+        dn.prev_gap_beats = notes.empty() ? 99.0 : std::max(0.0, sb - (notes.back().start_beat + notes.back().duration_beats));
+        dn.is_phrase_start = notes.empty() || (dn.prev_gap_beats >= opts.phrase_gap_beats);
+        for (int k = std::max(0, seg.f0 - 6); k <= std::min(n_frames - 1, seg.f0); ++k) {
+            if (tmp.zones[static_cast<size_t>(k)] == ZONE_CONSONANT) { dn.has_cons_onset = true; break; }
+        }
+        dn.mean_rms_norm = std::clamp(1.0f - (max_note_rms_db - note_rms_dbs[idx]) / 24.0f, 0.0f, 1.0f);
+        notes.push_back(dn);
+    }
+
+    // 7. C++20 Monotone DP Lyric-to-Sung-Note Forced Alignment (Needleman-Wunsch with breath, consonant, stress & melisma costs!)
+    struct SrcSyl {
+        std::string text;
+        std::string section;
+        double orig_beat = 0.0;
+        float expected_midi = 0.0f;
+        int stress = 0;
+        bool has_cons_onset = false;
+        bool is_phrase_start = false;
+        std::string vowel;
+        std::string vowel_mod_hint;
+        int orig_word_idx = 0;
+        int orig_syl_idx = 0;
+        int orig_phrase_idx = 0;
+    };
+    std::vector<SrcSyl> src_syls;
+    if (opts.map_existing_lyrics && existing_lyrics_source) {
+        double prev_s_end = -1e9;
+        for (int pi = 0; pi < static_cast<int>(existing_lyrics_source->phrases.size()); ++pi) {
+            const auto& ph = existing_lyrics_source->phrases[static_cast<size_t>(pi)];
+            bool first_in_ph = true;
+            for (const auto& sy : ph.syllables) {
+                if (sy.text.empty()) continue;
+                SrcSyl ss;
+                ss.text = sy.text;
+                ss.section = ph.section;
+                ss.orig_beat = sy.p_center_beat;
+                ss.expected_midi = sy.midi_pitch;
+                ss.stress = sy.stress;
+                ss.has_cons_onset = (compute_pre_beat_offset_ms_for_text(sy.text) >= 35.0f);
+                ss.is_phrase_start = first_in_ph || ((sy.p_center_beat - prev_s_end) >= opts.phrase_gap_beats);
+                first_in_ph = false;
+                prev_s_end = sy.p_center_beat + std::max(0.125, sy.duration_beats);
+                ss.vowel = sy.vowel;
+                ss.vowel_mod_hint = sy.vowel_mod_hint;
+                ss.orig_word_idx = sy.word_idx;
+                ss.orig_syl_idx = sy.syl_idx;
+                ss.orig_phrase_idx = pi;
+                src_syls.push_back(std::move(ss));
+            }
+        }
+    }
+
+    // Solve optimal monotone alignment: aligned_syl[ni] >= 0 maps note ni to src_syls[idx]; -1 = melisma "-"; -2 = insertion/unmapped
+    std::vector<int> aligned_syl(notes.size(), -2);
+    if (!src_syls.empty()) {
+        const size_t M = notes.size();
+        const size_t K = src_syls.size();
+
+        std::vector<double> n_starts, s_starts;
+        for (const auto& n : notes) if (n.is_phrase_start) n_starts.push_back(n.start_beat);
+        for (const auto& s : src_syls) if (s.is_phrase_start) s_starts.push_back(s.orig_beat);
+        double delta_b = 0.0;
+        if (!n_starts.empty() && !s_starts.empty()) {
+            std::vector<double> diffs;
+            size_t cnt = std::min(n_starts.size(), s_starts.size());
+            for (size_t i = 0; i < cnt; ++i) diffs.push_back(n_starts[i] - s_starts[i]);
+            std::sort(diffs.begin(), diffs.end());
+            delta_b = std::clamp(diffs[diffs.size() / 2], -4.0, 4.0);
+        }
+
+        constexpr float INF_C = 1e9f;
+        const size_t cols = K + 1;
+        std::vector<float> dp((M + 1) * cols, INF_C);
+        std::vector<uint8_t> bt((M + 1) * cols, 0);
+
+        dp[0] = 0.0f;
+        for (size_t j = 1; j <= K; ++j) {
+            dp[j] = src_syls[j - 1].is_phrase_start
+                ? (0.03f * static_cast<float>(src_syls[j - 1].orig_phrase_idx))
+                : (0.25f * static_cast<float>(j));
+            bt[j] = 4;
+        }
+        for (size_t i = 1; i <= M; ++i) {
+            dp[i * cols + 0] = dp[(i - 1) * cols + 0] + 1.25f;
+            bt[i * cols + 0] = 3;
+        }
+
+        for (size_t i = 1; i <= M; ++i) {
+            const auto& N = notes[i - 1];
+            for (size_t j = 1; j <= K; ++j) {
+                const auto& S = src_syls[j - 1];
+                float best = INF_C;
+                uint8_t best_op = 1;
+
+                // 1) 1-to-1 Match (i-1, j-1) -> (i, j)
+                {
+                    float w_ph = (N.is_phrase_start == S.is_phrase_start) ? 0.0f : 1.35f;
+                    float pre_ms = compute_pre_beat_offset_ms_for_text(S.text);
+                    float w_cons = (N.has_cons_onset && S.has_cons_onset) ? -0.35f
+                                 : ((!N.has_cons_onset && pre_ms >= 60.0f) ? 0.45f : 0.0f);
+                    float target_dur_norm = (S.stress == 1) ? 1.1f : 0.55f;
+                    float dur_norm = std::clamp(static_cast<float>(N.duration_beats / 0.65), 0.0f, 1.5f);
+                    float w_str = 0.65f * std::fabs(dur_norm - target_dur_norm)
+                                + 0.30f * ((S.stress == 1) ? (1.0f - N.mean_rms_norm) : 0.0f);
+                    float w_time = 0.45f * static_cast<float>(std::min(4.0, std::fabs(N.start_beat - (S.orig_beat + delta_b)) / 1.5));
+                    float w_dir = 0.0f;
+                    if (i > 1 && j > 1 && S.expected_midi > 12.0f && src_syls[j - 2].expected_midi > 12.0f) {
+                        float dn_m = N.midi_pitch - notes[i - 2].midi_pitch;
+                        float ds_m = S.expected_midi - src_syls[j - 2].expected_midi;
+                        if (dn_m * ds_m > 0.25f) w_dir = -0.12f;
+                    }
+                    float c = dp[(i - 1) * cols + (j - 1)] + std::max(0.0f, w_ph + w_cons + w_str + w_time + w_dir);
+                    if (c < best) { best = c; best_op = 1; }
+                }
+
+                // 2) Melisma / Slurred Continuation (i-1, j) -> (i, j)
+                {
+                    float c = dp[(i - 1) * cols + j] + 0.85f
+                            + (N.has_cons_onset ? 2.5f : 0.0f)
+                            + (N.is_phrase_start ? 3.0f : 0.0f)
+                            + ((N.prev_gap_beats > 0.35) ? 2.2f : 0.0f);
+                    if (c < best) { best = c; best_op = 2; }
+                }
+
+                // 3) Note Insertion / Pickup / Ad-Lib (i-1, j) -> (i, j)
+                {
+                    float c = dp[(i - 1) * cols + j] + ((N.is_phrase_start || i == M) ? 0.95f : 1.65f);
+                    if (c < best) { best = c; best_op = 3; }
+                }
+
+                // 4) Syllable Skip (i, j-1) -> (i, j)
+                {
+                    float c = dp[i * cols + (j - 1)] + ((S.stress == 0 && !S.is_phrase_start) ? 1.25f : 1.95f);
+                    if (c < best) { best = c; best_op = 4; }
+                }
+
+                dp[i * cols + j] = best;
+                bt[i * cols + j] = best_op;
+            }
+        }
+
+        size_t best_j = K;
+        float best_end = INF_C;
+        for (size_t j = 1; j <= K; ++j) {
+            if (dp[M * cols + j] < best_end) {
+                best_end = dp[M * cols + j];
+                best_j = j;
+            }
+        }
+        size_t ci = M, cj = best_j;
+        while (ci > 0) {
+            uint8_t op = bt[ci * cols + cj];
+            if (op == 1 && cj > 0) {
+                aligned_syl[ci - 1] = static_cast<int>(cj - 1);
+                --ci; --cj;
+            } else if (op == 2) {
+                aligned_syl[ci - 1] = -1;
+                --ci;
+            } else if (op == 4 && cj > 0) {
+                --cj;
+            } else {
+                aligned_syl[ci - 1] = -2;
+                --ci;
+            }
+        }
+    }
+
+    // 8. Group consecutive notes separated by >= phrase_gap_beats into clean VocalPhrases
+    VocalPhrase cur_ph;
+    cur_ph.id = "ph_1";
+    cur_ph.section = "verse";
+    for (int idx : aligned_syl) {
+        if (idx >= 0 && !src_syls[static_cast<size_t>(idx)].section.empty()) {
+            cur_ph.section = src_syls[static_cast<size_t>(idx)].section;
+            break;
+        }
+    }
+    int next_word_id = 0;
+    int prev_src_phrase = -1;
+    int prev_src_word = -1;
+    int mapped_word_id = -1;
+
+    for (size_t ni = 0; ni < notes.size(); ++ni) {
+        const auto& dn = notes[ni];
+        bool start_new_phrase = false;
+        double gap_b = 0.0;
+        if (!cur_ph.syllables.empty()) {
+            const auto& prev_sy = cur_ph.syllables.back();
+            double prev_end = prev_sy.p_center_beat + prev_sy.duration_beats;
+            gap_b = dn.start_beat - prev_end;
+            double ph_span = (dn.start_beat + dn.duration_beats) - cur_ph.syllables.front().p_center_beat;
+            if (gap_b >= opts.phrase_gap_beats || cur_ph.syllables.size() >= 16 || ph_span > 16.0) {
+                cur_ph.syllables.back().breath_after_beats = static_cast<float>(std::max(0.0, gap_b));
+                start_new_phrase = true;
+            }
+        }
+        if (start_new_phrase) {
+            rebuild_phrase_metadata(cur_ph);
+            res.layer.phrases.push_back(std::move(cur_ph));
+            cur_ph = VocalPhrase{};
+            cur_ph.id = "ph_" + std::to_string(res.layer.phrases.size() + 1);
+            cur_ph.section = "verse";
+            next_word_id = 0;
+            prev_src_phrase = -1;
+            prev_src_word = -1;
+            mapped_word_id = -1;
+        }
+
+        VocalSyllable sy;
+        sy.p_center_beat = dn.start_beat;
+        sy.duration_beats = dn.duration_beats;
+        sy.midi_pitch = dn.midi_pitch;
+        sy.vibrato_target = dn.vibrato;
+
+        int mapped_idx = aligned_syl[ni];
+        if (mapped_idx >= 0 && mapped_idx < static_cast<int>(src_syls.size())) {
+            const auto& ss = src_syls[static_cast<size_t>(mapped_idx)];
+            sy.text = ss.text;
+            sy.stress = ss.stress;
+            sy.vowel = ss.vowel;
+            sy.vowel_mod_hint = ss.vowel_mod_hint;
+            if (cur_ph.syllables.empty() && !ss.section.empty()) cur_ph.section = ss.section;
+            if (ss.orig_phrase_idx == prev_src_phrase && ss.orig_word_idx == prev_src_word && mapped_word_id >= 0) {
+                sy.word_idx = mapped_word_id;
+                sy.syl_idx = cur_ph.syllables.empty() ? 0 : (cur_ph.syllables.back().syl_idx + 1);
+            } else {
+                mapped_word_id = next_word_id++;
+                sy.word_idx = mapped_word_id;
+                sy.syl_idx = 0;
+            }
+            prev_src_phrase = ss.orig_phrase_idx;
+            prev_src_word = ss.orig_word_idx;
+            ++res.lyrics_mapped;
+        } else if (mapped_idx == -1 && !cur_ph.syllables.empty()) {
+            sy.text = "-";
+            sy.word_idx = cur_ph.syllables.back().word_idx;
+            sy.syl_idx = cur_ph.syllables.back().syl_idx + 1;
+            sy.stress = 0;
+        } else {
+            if (!opts.default_hum_label.empty()) {
+                sy.text = opts.default_hum_label;
+            } else {
+                int mi = static_cast<int>(std::round(dn.midi_pitch));
+                char nb[12];
+                std::snprintf(nb, sizeof(nb), "%s%d", note_name_pc(mi), (mi / 12) - 1);
+                sy.text = nb;
+            }
+            sy.word_idx = next_word_id++;
+            sy.syl_idx = 0;
+            sy.stress = (cur_ph.syllables.empty() ? 1 : 0);
+        }
+        sy.pre_beat_offset_ms = compute_pre_beat_offset_ms_for_text(sy.text, &sy.onset_c);
+        cur_ph.syllables.push_back(std::move(sy));
+    }
+
+    if (!cur_ph.syllables.empty()) {
+        rebuild_phrase_metadata(cur_ph);
+        res.layer.phrases.push_back(std::move(cur_ph));
+    }
+
+    res.ok = !res.layer.phrases.empty();
+    res.notes_detected = static_cast<int>(notes.size());
+    res.phrases_created = static_cast<int>(res.layer.phrases.size());
+    char mb[160];
+    if (res.lyrics_mapped > 0) {
+        std::snprintf(mb, sizeof(mb),
+                      "Audio -> Guide: %d notes across %d phrase(s) (%d lyrics mapped, %s).",
+                      res.notes_detected, res.phrases_created, res.lyrics_mapped,
+                      opts.snap_to_scale ? "key-snapped" : "chromatic");
+    } else {
+        std::snprintf(mb, sizeof(mb),
+                      "Audio -> Guide: %d hum/scratch notes across %d phrase(s) (%s).",
+                      res.notes_detected, res.phrases_created,
+                      opts.snap_to_scale ? "key-snapped" : "chromatic");
+    }
+    res.message = mb;
+    return res;
+}
+
+// ---------------------------------------------------------------------------
+// Generic Anonymized Phrasing-Reference Export (Zero PII, 100% OSS-safe!)
+// ---------------------------------------------------------------------------
+bool export_user_phrasing_reference(const Session& session, const std::string& out_path) {
+    const VocalLayer* layer = session.vocal_guide.find_layer(session.vocal_guide.active_variation_id, "lead");
+    if (!layer) layer = session.vocal_guide.active_layer();
+    if (!layer) return false;
+
+    std::vector<double> iois;
+    std::vector<double> durs;
+    std::vector<double> fill_ratios;
+    std::map<int, int> interval_hist;
+
+    struct FlatNote {
+        int phrase_idx = 0;
+        double start_beat = 0.0;
+        double duration_beats = 0.5;
+        float midi_pitch = 60.0f;
+        std::string text;
+    };
+    std::vector<FlatNote> flat_notes;
+
+    for (int pi = 0; pi < static_cast<int>(layer->phrases.size()); ++pi) {
+        const auto& ph = layer->phrases[static_cast<size_t>(pi)];
+        if (ph.syllables.empty()) continue;
+        double sum_dur = 0.0;
+        double p0 = ph.syllables.front().p_center_beat;
+        double p1 = p0;
+        for (size_t si = 0; si < ph.syllables.size(); ++si) {
+            const auto& sy = ph.syllables[si];
+            double d = std::max(0.125, sy.duration_beats);
+            durs.push_back(d);
+            sum_dur += d;
+            p0 = std::min(p0, sy.p_center_beat);
+            p1 = std::max(p1, sy.p_center_beat + d);
+            if (si > 0) {
+                double ioi = sy.p_center_beat - ph.syllables[si - 1].p_center_beat;
+                if (ioi > 0.01) iois.push_back(ioi);
+                if (sy.midi_pitch > 12.0f && ph.syllables[si - 1].midi_pitch > 12.0f) {
+                    int iv = static_cast<int>(std::round(sy.midi_pitch - ph.syllables[si - 1].midi_pitch));
+                    iv = std::clamp(iv, -24, 24);
+                    interval_hist[iv]++;
+                }
+            }
+            flat_notes.push_back({pi, sy.p_center_beat, d, sy.midi_pitch, sy.text});
+        }
+        double span = std::max(0.25, p1 - p0);
+        fill_ratios.push_back(std::clamp(sum_dur / span, 0.0, 2.0));
+    }
+    if (flat_notes.empty()) return false;
+
+    auto median_d = [](std::vector<double> v) -> double {
+        if (v.empty()) return 0.0;
+        std::sort(v.begin(), v.end());
+        size_t m = v.size() / 2;
+        return (v.size() & 1u) ? v[m] : 0.5 * (v[m - 1] + v[m]);
+    };
+
+    std::filesystem::path target;
+    if (!out_path.empty()) {
+        target = out_path;
+    } else {
+        const char* xdg = std::getenv("XDG_STATE_HOME");
+        const char* home = std::getenv("HOME");
+        std::filesystem::path state_root = (xdg && xdg[0] != '\0')
+            ? std::filesystem::path(xdg)
+            : ((home && home[0] != '\0') ? (std::filesystem::path(home) / ".local" / "state") : std::filesystem::path("/tmp"));
+        target = state_root / "nova-align" / "user-phrasing-ref.json";
+    }
+    std::error_code ec;
+    if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path(), ec);
+
+    std::ofstream ofs(target);
+    if (!ofs) return false;
+
+    std::string key_lbl = std::string(note_name_pc(session.key_root_pc)) + " " + scale_name(session.scale_kind);
+    ofs << std::fixed << std::setprecision(4)
+        << "{\n"
+        << "  \"schema\": \"nova.align.phrasing_ref.v1\",\n"
+        << "  \"key_root_pc\": " << session.key_root_pc << ",\n"
+        << "  \"scale_kind\": " << session.scale_kind << ",\n"
+        << "  \"key_label\": \"" << json_escape(key_lbl) << "\",\n"
+        << "  \"bpm\": " << session.bpm << ",\n"
+        << "  \"time_sig\": [" << session.time_sig_num << ", " << session.time_sig_denom << "],\n"
+        << "  \"note_count\": " << flat_notes.size() << ",\n"
+        << "  \"phrase_count\": " << fill_ratios.size() << ",\n"
+        << "  \"median_ioi_beats\": " << median_d(iois) << ",\n"
+        << "  \"median_duration_beats\": " << median_d(durs) << ",\n"
+        << "  \"phrase_fill_ratios\": [";
+    for (size_t i = 0; i < fill_ratios.size(); ++i) {
+        if (i > 0) ofs << ", ";
+        ofs << fill_ratios[i];
+    }
+    ofs << "],\n  \"interval_histogram\": {";
+    bool first_iv = true;
+    for (const auto& kv : interval_hist) {
+        if (!first_iv) ofs << ", ";
+        first_iv = false;
+        ofs << "\"" << kv.first << "\": " << kv.second;
+    }
+    ofs << "},\n  \"notes\": [\n";
+    for (size_t i = 0; i < flat_notes.size(); ++i) {
+        const auto& n = flat_notes[i];
+        ofs << "    {\"phrase_idx\": " << n.phrase_idx
+            << ", \"start_beat\": " << n.start_beat
+            << ", \"duration_beats\": " << n.duration_beats
+            << ", \"midi_pitch\": " << n.midi_pitch
+            << ", \"text\": \"" << json_escape(n.text) << "\"}"
+            << (i + 1 < flat_notes.size() ? "," : "") << "\n";
+    }
+    ofs << "  ]\n}\n";
+    return ofs.good();
 }
 
 } // namespace nova_align

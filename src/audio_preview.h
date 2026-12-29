@@ -75,6 +75,9 @@ public:
     void set_sing_zoom_bars(float bars, bool persist_config = false);
     float sing_zoom_bars() const { return sing_zoom_bars_.load(std::memory_order_relaxed); }
     bool has_sing_zoom_override() const { return sing_zoom_override_.load(std::memory_order_acquire); }
+    void set_show_lyric_bounce(bool show, bool persist_config = false);
+    bool show_lyric_bounce() const { return show_lyric_bounce_.load(std::memory_order_relaxed); }
+    bool has_show_lyric_bounce_override() const { return show_lyric_bounce_override_.load(std::memory_order_acquire); }
     void set_practice_speed(float speed);
     float practice_speed() const { return practice_speed_.load(std::memory_order_relaxed); }
     void set_pre_roll_click_enabled(bool enabled);
@@ -232,6 +235,8 @@ private:
     bool guide_ramp_initialized_ = false;
     std::atomic<float> sing_zoom_bars_{4.0f};
     std::atomic<bool> sing_zoom_override_{false};
+    std::atomic<bool> show_lyric_bounce_{true};
+    std::atomic<bool> show_lyric_bounce_override_{false};
     std::atomic<bool> host_stop_requested_{false};
     bool prev_bw_playing_ = false;
     bool prev_play_active_ = false;

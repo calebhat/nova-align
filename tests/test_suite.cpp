@@ -1449,11 +1449,12 @@ int main() {
                         pl->process(pl, &proc);
                         double max_err_mix = 0.0;
                         for (uint32_t i = 0; i < NF; ++i) {
-                            max_err_mix = std::max<double>(max_err_mix, std::fabs(outL[i] - (inL[i] + 0.30f)));
-                            max_err_mix = std::max<double>(max_err_mix, std::fabs(outR[i] - (inR[i] - 0.30f)));
+                            // Clean 100% replacement when streaming (zero dry+wet doubling!)
+                            max_err_mix = std::max<double>(max_err_mix, std::fabs(outL[i] - 0.30f));
+                            max_err_mix = std::max<double>(max_err_mix, std::fabs(outR[i] - (-0.30f)));
                         }
                         shm->app_streaming_to_clap.store(0u, std::memory_order_release);
-                        check_assert(max_err_mix < 1e-5, "CLAP process() SHM SPSC ring buffer audio mix");
+                        check_assert(max_err_mix < 1e-5, "CLAP process() SHM SPSC ring buffer clean replacement (zero dry+wet doubling)");
 
                         // State save/load round-trip
                         auto* st = static_cast<const qa_clap_state_t*>(pl->get_extension(pl, "clap.state"));
@@ -3662,6 +3663,509 @@ int main() {
                          restored_autoduck && pk_harm_restored > 0.15f &&
                          dropdown_off_sync && pk_dropdown_off == 0.0f && dropdown_always_on,
                          "Hear Lead 1-click toggle & Guide dropdown 1:1 sync silence guide_voice_+lead_ref_voice_ to exact 0.0f & restore prior mode",
+                         det.str());
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // GROUP 18: Cue Ball Toggle, Full Piano-Roll Editor, Vocal Audio-to-MIDI,
+    //           Phrasing-Ref Export & Concurrency Deadlock Regression
+    // -----------------------------------------------------------------------
+    std::cout << "\n[Group 18] Cue Ball Toggle, Piano-Roll Editor, Vocal Audio-to-MIDI & Deadlock Regression\n";
+    {
+        // 18.1 show_lyric_bounce Toggle Persistence (audio.json + Session JSON v3 + VocalGuide JSON)
+        {
+            std::string cfg_path = "/tmp/nova-align-qa-g18-cueball-" + std::to_string(getpid()) + ".json";
+            AudioPreviewEngine ae_save;
+            ae_save.set_show_lyric_bounce(false, false);
+            bool saved = ae_save.save_audio_calibration_to(cfg_path);
+
+            AudioPreviewEngine ae_load;
+            bool loaded = ae_load.load_audio_calibration_from(cfg_path);
+            std::error_code ec;
+            std::filesystem::remove(cfg_path, ec);
+
+            bool audio_ok = saved && loaded && ae_load.has_show_lyric_bounce_override() && !ae_load.show_lyric_bounce();
+
+            Session s_out;
+            s_out.vocal_guide.show_lyric_bounce = false;
+            s_out.vocal_guide.piano_roll_snap_beats = 0.25f;
+            VocalVariation v;
+            v.id = "v1"; v.name = "Cue Check";
+            s_out.vocal_guide.variations.push_back(v);
+            std::string js = serialize_session_v3_json(s_out, false);
+
+            Session s_in;
+            s_in.vocal_guide.show_lyric_bounce = true;
+            s_in.vocal_guide.piano_roll_snap_beats = 0.5f;
+            bool sess_ok = deserialize_session_json_str(s_in, js, true) &&
+                           !s_in.vocal_guide.show_lyric_bounce &&
+                           std::fabs(s_in.vocal_guide.piano_roll_snap_beats - 0.25f) < 1e-3f;
+
+            std::ostringstream det;
+            det << "audio_bounce=" << ae_load.show_lyric_bounce()
+                << " sess_bounce=" << s_in.vocal_guide.show_lyric_bounce
+                << " snap=" << s_in.vocal_guide.piano_roll_snap_beats;
+            check_assert(audio_ok && sess_ok,
+                         "show_lyric_bounce (OFF) & piano_roll_snap_beats persist in audio.json and Session JSON v3",
+                         det.str());
+        }
+
+        // 18.2 Full Piano-Roll Edit Ops + 64-Step Undo/Redo Round-Trip
+        {
+            VocalGuide vg;
+            vg.active_variation_id = "v1";
+            vg.active_layer_id = "lead";
+            VocalVariation var;
+            var.id = "v1";
+            VocalLayer lead;
+            lead.id = "lead"; lead.role = "lead"; lead.name = "Main Lead";
+            VocalPhrase ph;
+            ph.id = "p1"; ph.section = "verse"; ph.bar = 1; ph.bars = 2;
+            VocalSyllable s0; s0.text = "Hold"; s0.word_idx = 0; s0.p_center_beat = 1.0; s0.duration_beats = 1.0; s0.midi_pitch = 60.0f;
+            VocalSyllable s1; s1.text = "on";   s1.word_idx = 1; s1.p_center_beat = 2.5; s1.duration_beats = 1.0; s1.midi_pitch = 62.0f;
+            ph.syllables = {s0, s1};
+            rebuild_phrase_metadata(ph);
+            lead.phrases.push_back(ph);
+            var.layers.push_back(lead);
+            vg.variations.push_back(var);
+
+            GuideUndoStack undo_st;
+            auto* l = vg.active_layer();
+
+            // A) Move single note start+pitch (snapped to 0.5b)
+            undo_st.push(vg);
+            std::vector<GuideNoteRef> moved_refs;
+            bool mv_ok = guide_move_notes(*l, {{0, 0}}, 0.52, 2.0f, 0.5, 36.0f, 84.0f, &moved_refs);
+            bool after_mv = mv_ok && !moved_refs.empty() &&
+                            std::fabs(l->phrases[0].syllables[0].p_center_beat - 1.5) < 1e-4 &&
+                            std::fabs(l->phrases[0].syllables[0].midi_pitch - 62.0f) < 1e-3f;
+
+            // B) Resize left edge keeping end beat strictly fixed (1.5 + 1.0 = 2.5 -> new start 1.75 => dur 0.75!)
+            undo_st.push(vg);
+            GuideNoteRef left_ref{};
+            bool rl_ok = guide_resize_note_left(*l, {0, 0}, 1.75, 0.25, 0.125, &left_ref);
+            double end_after_rl = l->phrases[0].syllables[0].p_center_beat + l->phrases[0].syllables[0].duration_beats;
+            bool after_rl = rl_ok &&
+                            std::fabs(l->phrases[0].syllables[0].p_center_beat - 1.75) < 1e-4 &&
+                            std::fabs(l->phrases[0].syllables[0].duration_beats - 0.75) < 1e-4 &&
+                            std::fabs(end_after_rl - 2.5) < 1e-4;
+
+            // C) Resize right edge changing duration (1.75 -> end 3.25 => dur 1.5!)
+            undo_st.push(vg);
+            bool rr_ok = guide_resize_note_right(*l, {0, 0}, 3.25, 0.25, 0.125);
+            bool after_rr = rr_ok && std::fabs(l->phrases[0].syllables[0].duration_beats - 1.5) < 1e-4;
+
+            // D) Multi-select batch shift of BOTH notes (+1.0 beat, +3 semitones, snapped to 1/16)
+            undo_st.push(vg);
+            std::vector<GuideNoteRef> batch_out;
+            bool batch_ok = guide_move_notes(*l, {{0, 0}, {0, 1}}, 1.0, 3.0f, 0.25, 36.0f, 84.0f, &batch_out);
+            bool after_batch = batch_ok && batch_out.size() == 2 &&
+                               std::fabs(l->phrases[0].syllables[0].p_center_beat - 2.75) < 1e-4 &&
+                               std::fabs(l->phrases[0].syllables[1].p_center_beat - 3.5) < 1e-4 &&
+                               std::fabs(l->phrases[0].syllables[0].midi_pitch - 65.0f) < 1e-3f &&
+                               std::fabs(l->phrases[0].syllables[1].midi_pitch - 65.0f) < 1e-3f;
+
+            // E) Add note -> Split note -> Delete notes
+            undo_st.push(vg);
+            GuideNoteRef added = guide_add_note(*l, 5.0, 1.0, 64.0f, "shine", 0.5);
+            bool after_add = (added.phrase_idx == 0 && l->phrases[0].syllables.size() == 3);
+
+            undo_st.push(vg);
+            GuideNoteRef second{};
+            bool sp_ok = guide_split_note(*l, added, 5.5, 0.125, &second);
+            bool after_split = sp_ok && l->phrases[0].syllables.size() == 4 &&
+                               std::fabs(l->phrases[0].syllables[added.syl_idx].duration_beats - 0.5) < 1e-4 &&
+                               std::fabs(l->phrases[0].syllables[second.syl_idx].p_center_beat - 5.5) < 1e-4;
+
+            undo_st.push(vg);
+            int n_del = guide_delete_notes(*l, {added, second});
+            bool after_del = (n_del == 2 && l->phrases[0].syllables.size() == 2);
+
+            // F) Full Undo & Redo round-trip back to original state and forward again!
+            int undos = 0;
+            while (undo_st.undo(vg)) ++undos;
+            const auto* l_orig = vg.active_layer();
+            bool back_to_orig = (undos == 7 && l_orig && l_orig->phrases.size() == 1 &&
+                                 l_orig->phrases[0].syllables.size() == 2 &&
+                                 std::fabs(l_orig->phrases[0].syllables[0].p_center_beat - 1.0) < 1e-4 &&
+                                 std::fabs(l_orig->phrases[0].syllables[0].midi_pitch - 60.0f) < 1e-3f);
+            int redos = 0;
+            while (undo_st.redo(vg)) ++redos;
+            const auto* l_final = vg.active_layer();
+            bool back_to_final = (redos == 7 && l_final && l_final->phrases[0].syllables.size() == 2 &&
+                                  std::fabs(l_final->phrases[0].syllables[0].p_center_beat - 2.75) < 1e-4);
+
+            std::ostringstream det;
+            det << "mv=" << after_mv << " rl=" << after_rl << " rr=" << after_rr
+                << " batch=" << after_batch << " add=" << after_add << " split=" << after_split
+                << " del=" << after_del << " undo=" << back_to_orig << " redo=" << back_to_final;
+            check_assert(after_mv && after_rl && after_rr && after_batch &&
+                         after_add && after_split && after_del && back_to_orig && back_to_final,
+                         "Piano-Roll move/left-resize/right-resize/batch-shift/add/split/delete & 64-step Undo/Redo pass",
+                         det.str());
+        }
+
+        // 18.3 Vocal Audio-to-MIDI Converter (4-note melody with 5 Hz vibrato & breath pause + lyric mapping!)
+        {
+            const double bpm = 120.0; // 0.50 s per beat
+            const double spb = 60.0 / bpm;
+            const double total_beats = 8.5;
+            const int total_samps = static_cast<int>(std::ceil(total_beats * spb * SAMPLE_RATE));
+            std::vector<float> vocal(static_cast<size_t>(total_samps), 0.0f);
+
+            struct TargetNote { double b0, b1; float midi; const char* word; };
+            const TargetNote melody[4] = {
+                {1.00, 2.00, 62.0f, "We"},
+                {2.00, 3.00, 65.0f, "hold"},
+                {4.75, 5.75, 64.0f, "the"},
+                {5.75, 7.25, 62.0f, "light"}
+            };
+
+            double phase = 0.0;
+            for (const auto& n : melody) {
+                int s0 = static_cast<int>(std::llround(n.b0 * spb * SAMPLE_RATE));
+                int s1 = static_cast<int>(std::llround(n.b1 * spb * SAMPLE_RATE));
+                int len = std::max(1, s1 - s0);
+                for (int i = 0; i < len && (s0 + i) < total_samps; ++i) {
+                    double t = static_cast<double>(i) / static_cast<double>(SAMPLE_RATE);
+                    // 5 Hz natural vibrato (+/- 28 cents = +/- 0.28 semitones)
+                    double vib_st = 0.28 * std::sin(2.0 * 3.14159265358979 * 5.0 * t);
+                    double hz = 440.0 * std::pow(2.0, ((static_cast<double>(n.midi) + vib_st) - 69.0) / 12.0);
+                    phase += 2.0 * 3.14159265358979 * hz / static_cast<double>(SAMPLE_RATE);
+                    float env = 1.0f;
+                    int fade = std::min(720, len / 6); // 15 ms smooth vocal attack/release
+                    if (i < fade) env = static_cast<float>(i) / static_cast<float>(fade);
+                    else if (i > len - fade) env = static_cast<float>(len - i) / static_cast<float>(fade);
+                    float sig = 0.55f * static_cast<float>(std::sin(phase))
+                              + 0.25f * static_cast<float>(std::sin(2.0 * phase))
+                              + 0.12f * static_cast<float>(std::sin(3.0 * phase))
+                              + 0.05f * static_cast<float>(std::sin(4.0 * phase));
+                    vocal[static_cast<size_t>(s0 + i)] += 0.45f * env * sig;
+                }
+            }
+
+            // Build existing lyrics source to verify smart monotonic lyric mapping
+            VocalLayer existing_lead;
+            existing_lead.id = "lead"; existing_lead.role = "lead";
+            VocalPhrase eph;
+            eph.id = "ep1"; eph.section = "chorus"; eph.bar = 1; eph.bars = 2;
+            for (int i = 0; i < 4; ++i) {
+                VocalSyllable es;
+                es.text = melody[i].word;
+                es.word_idx = i;
+                es.p_center_beat = melody[i].b0;
+                es.duration_beats = melody[i].b1 - melody[i].b0;
+                es.midi_pitch = melody[i].midi;
+                eph.syllables.push_back(es);
+            }
+            existing_lead.phrases.push_back(eph);
+
+            AudioToGuideOptions opts;
+            opts.start_beat = 0.0;
+            opts.bpm = bpm;
+            opts.key_root_pc = 2; // D minor
+            opts.scale_kind = SCALE_MINOR;
+            opts.snap_to_scale = false;
+            opts.map_existing_lyrics = true;
+
+            AudioToGuideResult res = convert_audio_to_vocal_guide_layer(vocal, opts, &existing_lead);
+
+            std::vector<VocalSyllable> flat;
+            for (const auto& ph : res.layer.phrases) {
+                for (const auto& sy : ph.syllables) flat.push_back(sy);
+            }
+
+            bool exact_counts = res.ok && (res.notes_detected == 4) && (res.phrases_created == 2) && (flat.size() == 4);
+            double max_start_err = 999.0, max_dur_err = 999.0;
+            float max_pitch_err = 999.0f;
+            bool lyrics_ok = false;
+            if (exact_counts) {
+                max_start_err = 0.0; max_dur_err = 0.0; max_pitch_err = 0.0f;
+                lyrics_ok = true;
+                for (int i = 0; i < 4; ++i) {
+                    max_start_err = std::max(max_start_err, std::fabs(flat[static_cast<size_t>(i)].p_center_beat - melody[i].b0));
+                    max_dur_err = std::max(max_dur_err, std::fabs(flat[static_cast<size_t>(i)].duration_beats - (melody[i].b1 - melody[i].b0)));
+                    max_pitch_err = std::max(max_pitch_err, std::fabs(flat[static_cast<size_t>(i)].midi_pitch - melody[i].midi));
+                    if (flat[static_cast<size_t>(i)].text != melody[i].word) lyrics_ok = false;
+                }
+            }
+
+            // Also verify Pure Hum mode produces note-name labels cleanly
+            AudioToGuideOptions hum_opts = opts;
+            hum_opts.map_existing_lyrics = false;
+            AudioToGuideResult hum_res = convert_audio_to_vocal_guide_layer(vocal, hum_opts, nullptr);
+            bool hum_ok = hum_res.ok && hum_res.notes_detected == 4 && hum_res.lyrics_mapped == 0 &&
+                          !hum_res.layer.phrases.empty() && hum_res.layer.phrases[0].syllables[0].text == "D4";
+
+            std::ostringstream det;
+            det << "notes=" << res.notes_detected << " phrases=" << res.phrases_created
+                << " max_start_err=" << max_start_err << "b max_dur_err=" << max_dur_err
+                << "b max_pitch_err=" << max_pitch_err << "st lyrics_ok=" << lyrics_ok
+                << " hum_ok=" << hum_ok;
+            check_assert(exact_counts && max_start_err <= 0.08 && max_dur_err <= 0.12 &&
+                         max_pitch_err <= 0.25f && lyrics_ok && hum_ok,
+                         "convert_audio_to_vocal_guide_layer tracks 4-note 5Hz-vibrato melody (+/-0.08b start, +/-0.12b dur, +/-0.25st pitch) & maps lyrics",
+                         det.str());
+        }
+
+        // 18.4 Generic Anonymized Phrasing-Reference Export (Zero PII)
+        {
+            Session s;
+            s.bpm = 132.0;
+            s.key_root_pc = 2;
+            s.scale_kind = SCALE_MINOR;
+            s.vocal_guide.active_variation_id = "v1";
+            s.vocal_guide.active_layer_id = "lead";
+            VocalVariation v; v.id = "v1";
+            VocalLayer l; l.id = "lead"; l.role = "lead";
+            VocalPhrase ph; ph.id = "p1"; ph.bar = 1; ph.bars = 2;
+            VocalSyllable a; a.text = "Rise"; a.p_center_beat = 0.0; a.duration_beats = 0.75; a.midi_pitch = 62.0f;
+            VocalSyllable b; b.text = "up";   b.p_center_beat = 1.0; b.duration_beats = 1.00; b.midi_pitch = 65.0f;
+            ph.syllables = {a, b};
+            l.phrases.push_back(ph);
+            v.layers.push_back(l);
+            s.vocal_guide.variations.push_back(v);
+
+            std::string ref_path = "/tmp/nova-align-qa-g18-phrasing-" + std::to_string(getpid()) + ".json";
+            bool wrote = export_user_phrasing_reference(s, ref_path);
+            std::ifstream ifs(ref_path);
+            std::stringstream ss;
+            ss << ifs.rdbuf();
+            std::string body = ss.str();
+            std::error_code ec;
+            std::filesystem::remove(ref_path, ec);
+
+            bool ok = wrote &&
+                      body.find("\"nova.align.phrasing_ref.v1\"") != std::string::npos &&
+                      body.find("\"median_ioi_beats\": 1.0000") != std::string::npos &&
+                      body.find("\"phrase_fill_ratios\"") != std::string::npos &&
+                      body.find("\"3\": 1") != std::string::npos;
+            check_assert(ok, "export_user_phrasing_reference writes clean anonymized phrasing stats & interval histogram",
+                         wrote ? "schema+metrics verified" : "write failed");
+        }
+
+        // 18.5 Concurrency & Deadlock Regression (500 iterations across 2 threads with 2-second watchdog!)
+        {
+            AudioPreviewEngine ae;
+            std::string shm_id = "/nova-align-sync-qa-g18-deadlock-" + std::to_string(getpid());
+            ae.init(false, shm_id);
+
+            Session s;
+            s.bpm = 128.0;
+            s.view_mode = ViewMode::SingGuide;
+            s.vocal_guide.active_variation_id = "v1";
+            s.vocal_guide.active_layer_id = "lead";
+            VocalVariation v; v.id = "v1";
+            VocalLayer l; l.id = "lead"; l.role = "lead";
+            VocalPhrase ph; ph.id = "p1"; ph.bar = 1; ph.bars = 2;
+            VocalSyllable sy; sy.text = "Go"; sy.p_center_beat = 0.0; sy.duration_beats = 4.0; sy.midi_pitch = 62.0f;
+            ph.syllables.push_back(sy);
+            l.phrases.push_back(ph);
+            v.layers.push_back(l);
+            s.vocal_guide.variations.push_back(v);
+
+            std::mutex mtx;
+            ae.attach_session(&s, &mtx);
+            ae.play();
+
+            std::string sess_tmp = "/tmp/nova-align-qa-g18-sess-" + std::to_string(getpid()) + ".novaalign";
+            std::atomic<bool> audio_done{false};
+            std::atomic<bool> ui_done{false};
+
+            std::thread audio_thr([&]() {
+                std::vector<float> blk(256 * 2, 0.0f);
+                for (int i = 0; i < 500; ++i) {
+                    ae.render_stereo_block(blk.data(), 256);
+                }
+                audio_done.store(true, std::memory_order_release);
+            });
+
+            std::thread ui_thr([&]() {
+                for (int i = 0; i < 500; ++i) {
+                    ae.set_guide_synth_mode((i & 1) ? GuideSynthMode::AlwaysOn : GuideSynthMode::Off);
+                    ae.set_hear_lead_enabled((i & 2) != 0);
+                    ae.set_show_lyric_bounce((i & 1) == 0, false);
+                    if ((i % 25) == 0) {
+                        ae.select_playback_device("Default");
+                    }
+                    if ((i % 50) == 0) {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        save_session_json(s, sess_tmp);
+                    }
+                }
+                ui_done.store(true, std::memory_order_release);
+            });
+
+            auto t0 = std::chrono::steady_clock::now();
+            while (!(audio_done.load(std::memory_order_acquire) && ui_done.load(std::memory_order_acquire))) {
+                auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0).count();
+                if (elapsed_ms > 2000) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            bool finished_in_time = audio_done.load(std::memory_order_acquire) && ui_done.load(std::memory_order_acquire);
+            if (audio_thr.joinable()) audio_thr.join();
+            if (ui_thr.joinable()) ui_thr.join();
+
+            auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            ae.shutdown();
+            shm_unlink(shm_id.c_str());
+            std::error_code ec;
+            std::filesystem::remove(sess_tmp, ec);
+
+            std::ostringstream det;
+            det << "elapsed_ms=" << total_ms << " (budget<=2000ms)";
+            check_assert(finished_in_time && total_ms < 2000,
+                         "Concurrent select_playback_device + guide toggle + save_session + render_stereo_block (500x) completes deadlock-free",
+                         det.str());
+        }
+
+        // 18.6 Zero Dry+Ring / SDL3 Doubling Across All 4 Tabs (1 Sing, 2 Comp, 3 Align, 4 Pitch) + Safe Blob Preview
+        {
+            AudioPreviewEngine ae;
+            std::string shm_id = "/nova-align-sync-qa-g18-nodouble-" + std::to_string(getpid());
+            ae.init(false, shm_id);
+
+            Session s;
+            s.bpm = 128.0;
+            s.bypass_processed = false;
+            Take tk;
+            tk.id = 1; tk.name = "Lead"; tk.is_guide = true; tk.layer_id = "lead";
+            tk.raw_audio.assign(SAMPLE_RATE * 2, 0.0f);
+            for (int i = 0; i < SAMPLE_RATE * 2; ++i) {
+                tk.raw_audio[static_cast<size_t>(i)] = 0.35f * std::sin(2.0f * 3.14159265f * 261.63f * i / SAMPLE_RATE);
+            }
+            analyze_take(tk, 0, SCALE_MINOR);
+            tk.rendered_audio = tk.raw_audio;
+            s.takes.push_back(tk);
+            s.selected_take_idx = 0;
+
+            std::mutex mtx;
+            ae.attach_session(&s, &mtx);
+
+            // Simulate live Bitwig playback via SHM
+            auto* shm = ae.shared_sync();
+            uint64_t now_ns_v = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+            shm->clap_connected.store(1u, std::memory_order_release);
+            shm->bw_heartbeat_ns.store(now_ns_v, std::memory_order_release);
+            shm->bw_playing.store(1u, std::memory_order_release);
+            shm->bw_bpm.store(128.0, std::memory_order_relaxed);
+            shm->bw_song_pos_beats.store(1.0, std::memory_order_relaxed);
+
+            std::vector<float> blk(512 * 2, 0.0f);
+            auto peak_of = [](const std::vector<float>& v) {
+                float p = 0.0f;
+                for (float x : v) p = std::max(p, std::fabs(x));
+                return p;
+            };
+
+            // A) Unedited take on 2 Comp, 3 Align, 4 Pitch while Bitwig plays -> ZERO ring stream AND ZERO SDL3 output!
+            bool unedited_clean = true;
+            for (ViewMode vm : {ViewMode::SwipeComp, ViewMode::AlignLanes, ViewMode::PitchBlobs}) {
+                s.view_mode = vm;
+                ae.render_stereo_block(blk.data(), 512);
+                if (shm->app_streaming_to_clap.load() != 0u || peak_of(blk) > 1e-6f) {
+                    unedited_clean = false;
+                }
+            }
+
+            // B) Edited take on 4 Pitch (PROC ON) while Bitwig plays -> streams to CLAP ring (100% replace!) & mutes SDL3!
+            s.view_mode = ViewMode::PitchBlobs;
+            if (!s.takes[0].blobs.empty()) s.takes[0].blobs[0].pitch_offset_st = 2.0f;
+            else s.takes[0].pitch_correct_pct = 80.0f;
+            ae.render_stereo_block(blk.data(), 512);
+            bool edited_clean = (shm->app_streaming_to_clap.load() == 1u) && (peak_of(blk) == 0.0f);
+
+            // C) RAW bypass ON on 4 Pitch -> stops streaming & stays silent on SDL3!
+            s.bypass_processed = true;
+            ae.render_stereo_block(blk.data(), 512);
+            bool raw_clean = (shm->app_streaming_to_clap.load() == 0u) && (peak_of(blk) == 0.0f);
+
+            // D) 1 Sing -> NEVER streams to CLAP out_ring!
+            s.bypass_processed = false;
+            s.view_mode = ViewMode::SingGuide;
+            ae.render_stereo_block(blk.data(), 512);
+            bool sing_clean = (shm->app_streaming_to_clap.load() == 0u);
+
+            // E) Safe trigger_blob_preview (Bug #1 regression!)
+            shm->bw_playing.store(0u, std::memory_order_release);
+            s.view_mode = ViewMode::PitchBlobs;
+            if (!s.takes[0].blobs.empty()) {
+                ae.trigger_blob_preview(0, 0);
+            }
+            ae.render_stereo_block(blk.data(), 512);
+            bool preview_no_double = (shm->app_streaming_to_clap.load() == 1u) ? (peak_of(blk) == 0.0f) : true;
+
+            ae.shutdown();
+            shm_unlink(shm_id.c_str());
+
+            std::ostringstream det;
+            det << "unedited=" << unedited_clean << " edited=" << edited_clean
+                << " raw=" << raw_clean << " sing=" << sing_clean << " prev=" << preview_no_double;
+            check_assert(unedited_clean && edited_clean && raw_clean && sing_clean && preview_no_double,
+                         "Zero dry+ring/SDL3 doubling across all 4 tabs (1 Sing, 2 Comp, 3 Align, 4 Pitch) + safe blob preview",
+                         det.str());
+        }
+
+        // 18.7 Melodyne-5 Zero-Phase 2.6 Hz Butterworth Drift vs 5.5 Hz Vibrato Separation + Click-Free Split Blob
+        {
+            Take tk;
+            tk.id = 2; tk.name = "DriftVib"; tk.track_mode = TrackMode::VocalMono;
+            const int n_frames = 240; // 1.20 seconds @ 5 ms hop
+            tk.num_frames = n_frames;
+            tk.raw_audio.assign(static_cast<size_t>(n_frames * HOP_SAMPLES + FFT_SIZE), 0.0f);
+            tk.smooth_midi.assign(static_cast<size_t>(n_frames), 60.0f);
+            tk.zones.assign(static_cast<size_t>(n_frames), ZONE_VOWEL);
+            tk.voiced_conf.assign(static_cast<size_t>(n_frames), 0.95f);
+            tk.hf_ratio.assign(static_cast<size_t>(n_frames), 0.05f);
+
+            // Curved slow drift (+0.60 st arch) + 5.5 Hz natural vibrato (+/- 0.35 st)
+            std::vector<float> true_drift(static_cast<size_t>(n_frames), 0.0f);
+            std::vector<float> true_vib(static_cast<size_t>(n_frames), 0.0f);
+            for (int f = 0; f < n_frames; ++f) {
+                double t = static_cast<double>(f) * HOP_SEC;
+                float u = static_cast<float>(f) / static_cast<float>(n_frames - 1);
+                true_drift[static_cast<size_t>(f)] = 0.60f * std::sin(3.14159265f * u) - 0.38f;
+                true_vib[static_cast<size_t>(f)] = 0.35f * static_cast<float>(std::sin(2.0 * 3.14159265358979 * 5.5 * t));
+                tk.smooth_midi[static_cast<size_t>(f)] = 60.0f + true_drift[static_cast<size_t>(f)] + true_vib[static_cast<size_t>(f)];
+            }
+            PitchBlob b;
+            b.start_frame = 0; b.end_frame = n_frames; b.orig_midi = 60.0f;
+            b.drift_smooth_pct = 100.0f; b.vibrato_scale_pct = 100.0f; b.custom_pitch_params = true;
+            tk.blobs.push_back(b);
+
+            compute_edited_pitch_contour(tk, nullptr, 0, SCALE_MAJOR);
+
+            // Measure remaining error vs pure vibrato (60.0 + true_vib) inside interior [30..210)
+            double orig_drift_sq = 0.0, rem_err_sq = 0.0, vib_in_sq = 0.0, vib_out_sq = 0.0;
+            for (int f = 30; f < n_frames - 30; ++f) {
+                float d0 = true_drift[static_cast<size_t>(f)];
+                float v0 = true_vib[static_cast<size_t>(f)];
+                float ed = tk.edited_midi[static_cast<size_t>(f)] - 60.0f;
+                orig_drift_sq += static_cast<double>(d0) * d0;
+                rem_err_sq += static_cast<double>(ed - v0) * (ed - v0);
+                vib_in_sq += static_cast<double>(v0) * v0;
+                vib_out_sq += static_cast<double>(ed) * ed;
+            }
+            double drift_reduction = 1.0 - std::sqrt(rem_err_sq / std::max(1e-9, orig_drift_sq));
+            double vib_ratio = std::sqrt(vib_out_sq / std::max(1e-9, vib_in_sq));
+
+            // Also test split_blob_at_frame independent orig_midi recomputation
+            for (int f = 0; f < 120; ++f) tk.smooth_midi[static_cast<size_t>(f)] = 60.0f;
+            for (int f = 120; f < n_frames; ++f) tk.smooth_midi[static_cast<size_t>(f)] = 64.0f;
+            bool split_ok = split_blob_at_frame(tk, 120) && tk.blobs.size() == 2 &&
+                            std::fabs(tk.blobs[0].orig_midi - 60.0f) < 0.05f &&
+                            std::fabs(tk.blobs[1].orig_midi - 64.0f) < 0.05f;
+
+            std::ostringstream det;
+            det << "drift_red=" << (drift_reduction * 100.0) << "% vib_keep=" << (vib_ratio * 100.0)
+                << "% split_ok=" << split_ok;
+            check_assert(drift_reduction >= 0.80 && vib_ratio >= 0.82 && vib_ratio <= 1.15 && split_ok,
+                         "Zero-phase 2.6Hz Butterworth removes curved drift (>80%) while preserving 5.5Hz vibrato (>82%) & clean split",
                          det.str());
         }
     }

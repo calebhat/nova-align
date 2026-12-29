@@ -182,7 +182,7 @@ void auto_comp_layer_guide_aware(Session& session, const std::string& layer_id);
 void render_layer_comp(Session& session, const std::string& layer_id);
 
 // 1-Click "Snap to Vocal Guide" tuning preserving organic vibrato & applying drift smoothing
-bool snap_to_vocal_guide(Session& session, int take_idx, float amount_pct = 80.0f, float drift_pct = 50.0f, float preserve_vibrato_pct = 85.0f);
+bool snap_to_vocal_guide(Session& session, int take_idx, float amount_pct = 80.0f, float drift_pct = 50.0f, float preserve_vibrato_pct = 85.0f, bool only_selected = false);
 int snap_layer_to_vocal_guide(Session& session, const std::string& layer_id, float amount_pct = 80.0f, float drift_pct = 50.0f, float preserve_vibrato_pct = 85.0f);
 
 // Session JSON v3 persistence (.novaalign sidecar + compact sparse string for CLAP 'NAV3' state)
@@ -197,5 +197,115 @@ bool load_session_json(Session& session, const std::string& path, std::string* e
 
 // Key string parser ("Dm", "C#m", "F", "Gb major", etc.)
 void parse_key_string(const std::string& key_str, int32_t& out_root_pc, int32_t& out_scale_kind);
+
+// ---------------------------------------------------------------------------
+// SingGuide Interactive Piano-Roll Editor Operations & 64-Step Undo/Redo Stack
+// ---------------------------------------------------------------------------
+struct GuideNoteRef {
+    int phrase_idx = -1;
+    int syl_idx = -1;
+    bool operator==(const GuideNoteRef& o) const {
+        return phrase_idx == o.phrase_idx && syl_idx == o.syl_idx;
+    }
+    bool operator<(const GuideNoteRef& o) const {
+        return (phrase_idx != o.phrase_idx) ? (phrase_idx < o.phrase_idx) : (syl_idx < o.syl_idx);
+    }
+};
+
+struct GuideUndoStack {
+    std::vector<VocalGuide> undo_states;
+    std::vector<VocalGuide> redo_states;
+    size_t max_steps = 64;
+
+    void push(const VocalGuide& current);
+    bool can_undo() const { return !undo_states.empty(); }
+    bool can_redo() const { return !redo_states.empty(); }
+    bool undo(VocalGuide& guide);
+    bool redo(VocalGuide& guide);
+    void clear();
+};
+
+double snap_beat_value(double beat, double snap_beats);
+void rebuild_phrase_metadata(VocalPhrase& phrase);
+void normalize_layer_phrases_after_edit(VocalLayer& layer);
+
+bool guide_move_notes(VocalLayer& layer,
+                      const std::vector<GuideNoteRef>& refs,
+                      double delta_beats,
+                      float delta_semitones,
+                      double snap_beats,
+                      float min_midi = 36.0f,
+                      float max_midi = 84.0f,
+                      std::vector<GuideNoteRef>* out_updated_refs = nullptr);
+
+bool guide_resize_note_left(VocalLayer& layer,
+                            GuideNoteRef ref,
+                            double new_start_beat,
+                            double snap_beats,
+                            double min_dur_beats = 0.125,
+                            GuideNoteRef* out_updated_ref = nullptr);
+
+bool guide_resize_note_right(VocalLayer& layer,
+                             GuideNoteRef ref,
+                             double new_end_beat,
+                             double snap_beats,
+                             double min_dur_beats = 0.125);
+
+GuideNoteRef guide_add_note(VocalLayer& layer,
+                            double start_beat,
+                            double duration_beats,
+                            float midi_pitch,
+                            const std::string& text = "la",
+                            double snap_beats = 0.5);
+
+bool guide_split_note(VocalLayer& layer,
+                      GuideNoteRef ref,
+                      double split_beat = -1.0,
+                      double min_dur_beats = 0.125,
+                      GuideNoteRef* out_second_ref = nullptr);
+
+int guide_delete_notes(VocalLayer& layer, const std::vector<GuideNoteRef>& refs);
+
+bool guide_snap_notes_to_key(VocalLayer& layer,
+                             const std::vector<GuideNoteRef>& refs,
+                             int32_t root_pc,
+                             int32_t scale_kind);
+
+GuideNoteRef guide_duplicate_note(VocalLayer& layer, GuideNoteRef ref);
+
+// ---------------------------------------------------------------------------
+// Vocal / Hum Audio-to-MIDI Guide Layer Converter & Phrasing Reference Export
+// ---------------------------------------------------------------------------
+struct AudioToGuideOptions {
+    double start_beat = 0.0;
+    double bpm = 128.0;
+    int32_t key_root_pc = 0;
+    int32_t scale_kind = SCALE_MINOR;
+    bool snap_to_scale = false;
+    bool map_existing_lyrics = true;
+    double phrase_gap_beats = 1.5;
+    double min_note_ms = 80.0;
+    double max_unvoiced_bridge_ms = 45.0;
+    float pitch_jump_semitones = 0.85f;
+    double pitch_jump_hold_ms = 70.0;
+    std::string default_hum_label;
+};
+
+struct AudioToGuideResult {
+    bool ok = false;
+    std::string message;
+    int notes_detected = 0;
+    int phrases_created = 0;
+    int lyrics_mapped = 0;
+    VocalLayer layer;
+};
+
+AudioToGuideResult convert_audio_to_vocal_guide_layer(
+    const std::vector<float>& mono_48k,
+    const AudioToGuideOptions& opts,
+    const VocalLayer* existing_lyrics_source = nullptr);
+
+// Generic anonymized phrasing-reference export (~/.local/state/nova-align/user-phrasing-ref.json)
+bool export_user_phrasing_reference(const Session& session, const std::string& out_path = "");
 
 } // namespace nova_align

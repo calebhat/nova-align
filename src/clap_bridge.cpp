@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -949,13 +950,58 @@ void close_workbench_if_open(NovaAlignClap* p) {
     p->app_seen_connected.store(false, std::memory_order_release);
     p->pending_gui_closed_notify.store(false, std::memory_order_release);
     g_last_launch_ns.store(0u, std::memory_order_release);
-    auto request_close = [&](AlignSharedSync* s) {
-        if (is_shm_app_alive(s)) {
+
+    std::vector<pid_t> target_pids;
+    auto collect_and_signal = [&](AlignSharedSync* s) {
+        if (!s) return;
+        const pid_t pid = static_cast<pid_t>(s->app_pid.load(std::memory_order_acquire));
+        if (is_shm_app_alive(s) || (pid > 1 && pid != ::getpid() && ::kill(pid, 0) == 0)) {
             s->open_window_request.store(2u, std::memory_order_release);
         }
+        if (pid > 1 && pid != ::getpid() && ::kill(pid, 0) == 0) {
+            if (std::find(target_pids.begin(), target_pids.end(), pid) == target_pids.end()) {
+                target_pids.push_back(pid);
+            }
+        }
     };
-    request_close(p->shm);
-    request_close(p->legacy_shm);
+    collect_and_signal(p->shm);
+    collect_and_signal(p->legacy_shm);
+
+    // Wait up to 350 ms for graceful SHM close; if hung/deadlocked, escalate SIGTERM -> 250 ms -> SIGKILL!
+    auto is_pid_alive = [](pid_t pid) -> bool {
+        if (pid <= 1) return false;
+        (void)::waitpid(pid, nullptr, WNOHANG);
+        return (::kill(pid, 0) == 0) || (errno == EPERM);
+    };
+
+    for (pid_t pid : target_pids) {
+        auto deadline_grace = std::chrono::steady_clock::now() + std::chrono::milliseconds(350);
+        while (is_pid_alive(pid) && std::chrono::steady_clock::now() < deadline_grace) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        if (is_pid_alive(pid)) {
+            (void)::kill(pid, SIGTERM);
+            auto deadline_term = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+            while (is_pid_alive(pid) && std::chrono::steady_clock::now() < deadline_term) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+        }
+        if (is_pid_alive(pid)) {
+            (void)::kill(pid, SIGKILL);
+            (void)::waitpid(pid, nullptr, WNOHANG);
+        }
+    }
+
+    auto clear_stale = [&](AlignSharedSync* s) {
+        if (!s) return;
+        const pid_t pid = static_cast<pid_t>(s->app_pid.load(std::memory_order_acquire));
+        if (pid <= 1 || !is_pid_alive(pid)) {
+            s->app_connected.store(0u, std::memory_order_release);
+            s->app_pid.store(0u, std::memory_order_release);
+        }
+    };
+    clear_stale(p->shm);
+    clear_stale(p->legacy_shm);
 }
 
 // ---------------------------------------------------------------------------
@@ -1892,15 +1938,15 @@ clap_process_status pl_process(const clap_plugin_t* plugin, const clap_process_t
         }
 
         for (uint32_t i = 0; i < n; ++i) {
-            float l = in_l[i];
-            float rv = in_r[i];
             if (streaming && i < avail) {
                 uint32_t idx = (r + i) % ALIGN_RING_FRAMES;
-                l += stream_shm->ring_l[idx];
-                rv += stream_shm->ring_r[idx];
+                // Clean 100% replacement (NEVER sum dry in_l + delayed ring_l — eliminates doubling/flanging!)
+                out_l[i] = stream_shm->ring_l[idx];
+                if (out_r != out_l) out_r[i] = stream_shm->ring_r[idx];
+            } else {
+                out_l[i] = in_l[i];
+                if (out_r != out_l) out_r[i] = in_r[i];
             }
-            out_l[i] = l;
-            if (out_r != out_l) out_r[i] = rv;
         }
         if (streaming && avail > 0) {
             uint32_t consumed = (avail < n) ? avail : n;

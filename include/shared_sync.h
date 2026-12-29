@@ -10,7 +10,7 @@ namespace nova_align {
 static constexpr const char* ALIGN_SHM_NAME = "/nova-align-sync";
 static constexpr const char* ALIGN_IPC_SOCK = "/tmp/nova-align.sock";
 static constexpr uint32_t ALIGN_SHM_MAGIC = 0x4E414C47u; // 'NALG'
-static constexpr uint32_t ALIGN_SHM_VERSION = 3u;
+static constexpr uint32_t ALIGN_SHM_VERSION = 4u;
 static constexpr uint32_t ALIGN_RING_FRAMES = 16384u;       // ~341ms @ 48 kHz (App -> CLAP)
 static constexpr uint32_t ALIGN_IN_RING_FRAMES = 262144u;   // ~5.46s @ 48 kHz (CLAP -> App pre-FX mic tap)
 static constexpr uint32_t ALIGN_IN_STAMPS = 1024u;          // Per-block transport stamps for in_ring_l
@@ -103,6 +103,7 @@ struct AlignSharedSync {
     std::atomic<uint32_t> app_state_dirty;  // Set by App on edits; cleared by CLAP
     std::atomic<uint32_t> state_json_len;
     char state_json[ALIGN_STATE_JSON_CAP];
+    std::atomic<uint32_t> app_pid;
 };
 
 inline std::string make_instance_shm_name(uint32_t pid, uint32_t instance_idx) {

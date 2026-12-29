@@ -312,12 +312,118 @@ private:
                 if (raw.find("\"scale_kind\"") != std::string::npos) {
                     sess_.scale_kind = extract_json_int(raw, "scale_kind", sess_.scale_kind);
                 }
+                if (raw.find("\"show_lyric_bounce\"") != std::string::npos) {
+                    sess_.vocal_guide.show_lyric_bounce = extract_json_bool(raw, "show_lyric_bounce", sess_.vocal_guide.show_lyric_bounce);
+                }
                 if (ok && audio_) audio_->sync_guide_state_from_session(sess_.vocal_guide);
                 if (ok && ui_) ui_->set_status("Loaded Vocal Guide via IPC (" + std::to_string(sess_.vocal_guide.variations.size()) + " variation(s)).");
             }
             if (ok) push_shm_after_edit();
             return std::string("{\"ok\":") + (ok ? "true" : "false") +
                    (err.empty() ? "" : (",\"error\":\"" + json_escape(err) + "\"")) + "}\n";
+        }
+        if (cmd == "guide.from_audio") {
+            std::string wav_path = extract_json_string(raw, "wav_path");
+            if (wav_path.empty()) wav_path = extract_json_string(raw, "path");
+            double start_beat = extract_json_double(raw, "start_beat", -1.0);
+            bool keep_lyrics = extract_json_bool(raw, "keep_lyrics", true);
+            bool snap_scale = extract_json_bool(raw, "snap_to_scale", false);
+            std::string target_vid = extract_json_string(raw, "target_variation_id");
+            if (target_vid.empty()) target_vid = extract_json_string(raw, "variation_id");
+            int take_idx = extract_json_int(raw, "take", -1);
+
+            std::vector<float> audio_buf;
+            std::string err;
+            if (!wav_path.empty()) {
+                if (!load_audio_file_mono_48k(wav_path, audio_buf, &err)) {
+                    return "{\"ok\":false,\"error\":\"" + json_escape(err.empty() ? "wav_load_failed" : err) + "\"}\n";
+                }
+            }
+
+            AudioToGuideResult res;
+            std::string resolved_vid;
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (audio_buf.empty()) {
+                    int pick = take_idx;
+                    if (pick < 0 || pick >= static_cast<int>(sess_.takes.size())) {
+                        pick = sess_.selected_take_idx;
+                    }
+                    if (pick < 0 || pick >= static_cast<int>(sess_.takes.size())) {
+                        for (int ti = static_cast<int>(sess_.takes.size()) - 1; ti >= 0; --ti) {
+                            if (!sess_.takes[static_cast<size_t>(ti)].raw_audio.empty() &&
+                                !sess_.takes[static_cast<size_t>(ti)].trashed) {
+                                pick = ti;
+                                break;
+                            }
+                        }
+                    }
+                    if (pick >= 0 && pick < static_cast<int>(sess_.takes.size())) {
+                        audio_buf = sess_.takes[static_cast<size_t>(pick)].raw_audio;
+                        if (start_beat < 0.0) start_beat = sess_.timeline_start_beat;
+                    }
+                }
+                if (audio_buf.empty()) {
+                    return "{\"ok\":false,\"error\":\"no_audio_source\"}\n";
+                }
+
+                AudioToGuideOptions opts;
+                opts.start_beat = (start_beat >= 0.0) ? start_beat : sess_.timeline_start_beat;
+                opts.bpm = std::max(40.0, sess_.bpm);
+                opts.key_root_pc = sess_.key_root_pc;
+                opts.scale_kind = sess_.scale_kind;
+                opts.snap_to_scale = snap_scale;
+                opts.map_existing_lyrics = keep_lyrics;
+
+                std::string lookup_vid = target_vid.empty() ? sess_.vocal_guide.active_variation_id : target_vid;
+                const VocalLayer* existing_lead = keep_lyrics
+                    ? sess_.vocal_guide.find_layer(lookup_vid, "lead")
+                    : nullptr;
+
+                res = convert_audio_to_vocal_guide_layer(audio_buf, opts, existing_lead);
+                if (res.ok) {
+                    VocalVariation* var = nullptr;
+                    if (!target_vid.empty()) {
+                        for (auto& v : sess_.vocal_guide.variations) {
+                            if (v.id == target_vid) { var = &v; break; }
+                        }
+                    } else {
+                        var = sess_.vocal_guide.active_variation();
+                    }
+                    if (!var) {
+                        VocalVariation nv;
+                        nv.id = target_vid.empty() ? "var_a" : target_vid;
+                        nv.name = "From Audio";
+                        nv.source = "audio:a2m";
+                        sess_.vocal_guide.variations.push_back(std::move(nv));
+                        var = &sess_.vocal_guide.variations.back();
+                    }
+                    bool replaced = false;
+                    for (auto& l : var->layers) {
+                        if (l.id == "lead") {
+                            l = std::move(res.layer);
+                            replaced = true;
+                            break;
+                        }
+                    }
+                    if (!replaced) {
+                        var->layers.insert(var->layers.begin(), std::move(res.layer));
+                    }
+                    sess_.vocal_guide.active_variation_id = var->id;
+                    sess_.vocal_guide.active_layer_id = "lead";
+                    resolved_vid = var->id;
+                    if (ui_) ui_->set_status(res.message);
+                }
+            }
+            if (res.ok) push_shm_after_edit();
+            std::ostringstream os;
+            os << "{\"ok\":" << (res.ok ? "true" : "false")
+               << ",\"notes\":" << res.notes_detected
+               << ",\"phrases\":" << res.phrases_created
+               << ",\"lyrics_mapped\":" << res.lyrics_mapped
+               << ",\"variation_id\":\"" << json_escape(resolved_vid)
+               << "\",\"message\":\"" << json_escape(res.message) << "\"}\n";
+            return os.str();
         }
         if (cmd == "guide.upsert_variation") {
             std::string sub = extract_json_sub(raw, "variation");
@@ -427,6 +533,8 @@ private:
             std::string gsm = extract_json_string(raw, "guide_synth_mode");
             bool has_hl = (raw.find("\"hear_lead\"") != std::string::npos);
             bool hl_val = extract_json_bool(raw, "hear_lead", true);
+            bool has_cb = (raw.find("\"show_lyric_bounce\"") != std::string::npos);
+            bool cb_val = extract_json_bool(raw, "show_lyric_bounce", true);
             {
                 std::lock_guard<std::mutex> lk(mtx_);
                 if (!vid.empty()) sess_.vocal_guide.active_variation_id = vid;
@@ -439,6 +547,7 @@ private:
                 else if (gsm == "always_on") sess_.vocal_guide.set_guide_synth_mode(GuideSynthMode::AlwaysOn);
                 else if (gsm == "auto_duck") sess_.vocal_guide.set_guide_synth_mode(GuideSynthMode::AutoDuck);
                 if (has_hl) sess_.vocal_guide.set_hear_lead_enabled(hl_val);
+                if (has_cb) sess_.vocal_guide.show_lyric_bounce = cb_val;
                 if (audio_) audio_->sync_guide_state_from_session(sess_.vocal_guide);
             }
             push_shm_after_edit();
@@ -797,6 +906,8 @@ int main(int argc, char** argv) {
     double seek_beat_override = -1.0;
     float sing_zoom_override = -1.0f;
     int select_blobs_n = 0;
+    bool no_cue_ball_flag = false;
+    int select_sg_notes_n = 0;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -857,6 +968,10 @@ int main(int argc, char** argv) {
         else if (arg == "--screenshot-dropdown" && i + 1 < argc) screenshot_dropdown = argv[++i];
         else if (arg == "--screenshot-chord" && i + 1 < argc) screenshot_chord = argv[++i];
         else if (arg == "--open-select" && i + 1 < argc) open_select_id = argv[++i];
+        else if (arg == "--no-cue-ball") no_cue_ball_flag = true;
+        else if (arg == "--select-sg-notes" && i + 1 < argc) {
+            try { select_sg_notes_n = std::max(0, std::stoi(argv[++i])); } catch (...) {}
+        }
         else if (arg == "--poly-assign") poly_assign_flag = true;
         else if (arg == "--bench-frames" && i + 1 < argc) {
             try { bench_frames = std::clamp(std::stoi(argv[++i]), 1, 500); } catch (...) {}
@@ -1073,6 +1188,13 @@ int main(int argc, char** argv) {
         if (poly_assign_flag) ui.set_poly_assign_mode(true);
         if (!screenshot_sing.empty()) {
             session.view_mode = ViewMode::SingGuide;
+            if (no_cue_ball_flag) {
+                session.vocal_guide.show_lyric_bounce = false;
+                audio.set_show_lyric_bounce(false, false);
+            }
+            if (select_sg_notes_n > 0) {
+                ui.set_demo_sg_selection(select_sg_notes_n);
+            }
             ui.set_open_select(open_select_id);
             ui.render_frame();
             ui.render_frame();
@@ -1210,15 +1332,15 @@ int main(int argc, char** argv) {
 
     uint64_t loop_tick = 0;
     while (!ui.should_quit()) {
-        // Smart idle throttling: full 60/120fps when animating, playing, recording, or SingGuide active;
-        // near-zero CPU/GPU sleep (~25Hz wait with instant event wake) when idle!
-        bool high_fps = ui.has_active_animations() || audio.is_playing() ||
+        const uint64_t frame_start_ns = SDL_GetTicksNS();
+        // Smart idle throttling: full 60fps when animating, playing, or recording;
+        // low-CPU wait (33ms with instant event wake) when idle — never stalls Wayland swap!
+        bool high_fps = ui.has_active_animations() || audio.is_actively_playing() ||
                         audio.capture_armed() || audio.is_recording_take() ||
-                        audio.is_counting_in() || audio.is_replaying_take() ||
-                        audio.clap_linked();
+                        audio.is_counting_in() || audio.is_replaying_take();
         SDL_Event ev;
         if (!high_fps) {
-            if (SDL_WaitEventTimeout(&ev, 40)) {
+            if (SDL_WaitEventTimeout(&ev, 33)) {
                 if (ev.type == SDL_EVENT_TEXT_INPUT) ui.handle_text_input(ev.text.text);
                 else ui.process_event(ev);
             }
@@ -1230,6 +1352,7 @@ int main(int argc, char** argv) {
                 ui.process_event(ev);
             }
         }
+        if (ui.should_quit()) break;
 
         // Poll CLAP->App pre-FX input ring & sync SingGuide active flag every frame
         audio.poll_clap_input_ring();
@@ -1307,6 +1430,15 @@ int main(int argc, char** argv) {
         }
 
         ui.render_frame();
+
+        // Explicit 60fps frame pacing (since SwapInterval(0) avoids Wayland wl_surface_frame stalls!)
+        if (high_fps) {
+            const uint64_t elapsed_ns = SDL_GetTicksNS() - frame_start_ns;
+            constexpr uint64_t TARGET_FRAME_NS = 16'000'000ULL;
+            if (elapsed_ns < TARGET_FRAME_NS) {
+                std::this_thread::sleep_for(std::chrono::nanoseconds(TARGET_FRAME_NS - elapsed_ns));
+            }
+        }
     }
 
     ipc.stop();

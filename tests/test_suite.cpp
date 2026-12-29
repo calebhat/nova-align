@@ -2442,22 +2442,39 @@ int main() {
                     qa_clap_host_t host{};
                     host.clap_version = {1, 2, 0};
                     host.name = "QA Multi-Instance Host";
+                    // Snapshot existing PID sockets BEFORE creating plA & plB so we isolate them deterministically
+                    uint32_t mypid = static_cast<uint32_t>(getpid());
+                    std::string prefix = "/tmp/novaalign-clap-" + std::to_string(mypid) + "-";
+                    auto list_my_socks = [&]() {
+                        std::vector<std::pair<int, std::string>> res;
+                        for (const auto& de : std::filesystem::directory_iterator("/tmp")) {
+                            std::string sp = de.path().string();
+                            if (sp.rfind(prefix, 0) == 0 && sp.size() > prefix.size() + 5 &&
+                                sp.substr(sp.size() - 5) == ".sock") {
+                                std::string num_s = sp.substr(prefix.size(), sp.size() - prefix.size() - 5);
+                                int inst_n = std::atoi(num_s.c_str());
+                                res.emplace_back(inst_n, sp);
+                            }
+                        }
+                        std::sort(res.begin(), res.end());
+                        return res;
+                    };
+                    auto before_socks = list_my_socks();
+
                     const auto* plA = fac ? fac->create_plugin(fac, &host, "io.github.calebhat.nova-align") : nullptr;
                     const auto* plB = fac ? fac->create_plugin(fac, &host, "io.github.calebhat.nova-align") : nullptr;
                     bool init_ok = plA && plB && plA->init(plA) && plB->init(plB) &&
                                    plA->activate(plA, 48000.0, 64, 256) && plB->activate(plB, 48000.0, 64, 256);
 
-                    // Discover both live sockets for this PID
-                    uint32_t mypid = static_cast<uint32_t>(getpid());
-                    std::string prefix = "/tmp/novaalign-clap-" + std::to_string(mypid) + "-";
+                    // Collect the exact two newly created sockets in ascending numeric instance ID order
                     std::vector<std::string> socks;
-                    for (const auto& de : std::filesystem::directory_iterator("/tmp")) {
-                        std::string sp = de.path().string();
-                        if (sp.rfind(prefix, 0) == 0 && sp.size() > 5 && sp.substr(sp.size() - 5) == ".sock") {
-                            socks.push_back(sp);
+                    for (const auto& kv : list_my_socks()) {
+                        bool existed = false;
+                        for (const auto& bk : before_socks) {
+                            if (bk.second == kv.second) { existed = true; break; }
                         }
+                        if (!existed) socks.push_back(kv.second);
                     }
-                    std::sort(socks.begin(), socks.end());
                     auto send_unix_g11 = [](const std::string& sp, const std::string& msg) -> std::string {
                         int fd = socket(AF_UNIX, SOCK_STREAM, 0);
                         if (fd < 0) return "";
@@ -4166,6 +4183,116 @@ int main() {
                 << "% split_ok=" << split_ok;
             check_assert(drift_reduction >= 0.80 && vib_ratio >= 0.82 && vib_ratio <= 1.15 && split_ok,
                          "Zero-phase 2.6Hz Butterworth removes curved drift (>80%) while preserving 5.5Hz vibrato (>82%) & clean split",
+                         det.str());
+        }
+
+        // 18.8 Melisma "-" Non-Fusion + \u2014 UTF-8 JSON Decode + Auto-Aligned Double CLAP Stream + CTC External Word Timings
+        {
+            // A) Standalone melisma "-" must NEVER fuse adjacent words in Choir Teleprompter or pill labels!
+            VocalPhrase ph;
+            ph.id = "ph_mel"; ph.bar = 1; ph.bars = 2;
+            auto mk_sy = [](const std::string& t, double b, double d, int w, int s) {
+                VocalSyllable sy; sy.text = t; sy.p_center_beat = b; sy.duration_beats = d;
+                sy.midi_pitch = 57.0f; sy.word_idx = w; sy.syl_idx = s; return sy;
+            };
+            ph.syllables = {
+                mk_sy("Heart", 0.0, 0.35, 0, 0),
+                mk_sy("beat", 0.35, 0.35, 0, 1),
+                mk_sy("-", 0.70, 0.30, 0, 2),
+                mk_sy("hits", 1.00, 0.45, 1, 0),
+                mk_sy("the", 1.50, 0.25, 2, 0),
+                mk_sy("-", 1.75, 0.25, 2, 1),
+                mk_sy("grey", 2.00, 0.60, 3, 0),
+            };
+            normalize_vocal_phrase_syllables(ph);
+            auto words = assemble_choir_phrase_words(ph);
+            bool mel_ok = (words.size() == 4 &&
+                           words[0].display_word == "Heartbeat" &&
+                           words[1].display_word == "hits" &&
+                           words[2].display_word == "the" &&
+                           words[3].display_word == "grey" &&
+                           format_pitch_pill_syllable(ph, 0) == "Heart-" &&
+                           format_pitch_pill_syllable(ph, 1) == "-beat" &&
+                           format_pitch_pill_syllable(ph, 3) == "hits" &&
+                           format_pitch_pill_syllable(ph, 4) == "the");
+
+            // B) JsonParser decodes \u2014 into actual UTF-8 em-dash (not literal "u2014")
+            Session usess;
+            std::string ujson = "{\"overlays\":[{\"start_beat\":0,\"end_beat\":4,\"verdict\":\"REDO_PUNCH_IN\",\"short_cue\":\"guide \\u2014 punch in\"}]}";
+            bool u_ok = apply_audit_overlays_json(usess, ujson, -1, nullptr) &&
+                        !usess.vocal_guide.active_redo_overlays.empty() &&
+                        usess.vocal_guide.active_redo_overlays[0].short_cue.find("\xe2\x80\x94") != std::string::npos &&
+                        usess.vocal_guide.active_redo_overlays[0].short_cue.find("u2014") == std::string::npos;
+
+            // C) Auto-aligned double take (dtw_map_src populated, no manual warp pins) streams cleanly to CLAP without doubling!
+            Session asess;
+            asess.bpm = 120.0; asess.view_mode = ViewMode::AlignLanes;
+            Take dbl;
+            dbl.id = 2; dbl.name = "Double"; dbl.is_guide = false; dbl.align_enabled = true;
+            dbl.dtw_map_src = {0, 1, 2, 3};
+            dbl.raw_audio.assign(48000, 0.2f);
+            dbl.rendered_audio.assign(48000, 0.25f);
+            asess.takes.push_back(dbl);
+            std::mutex amtx;
+            AudioPreviewEngine aeng;
+            std::string ashm_id = "/nova-align-sync-qa-g18-dtw-" + std::to_string(getpid());
+            aeng.init(false, ashm_id);
+            aeng.attach_session(&asess, &amtx);
+            auto* ashm = aeng.shared_sync();
+            uint64_t now_ns2 = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+            ashm->clap_connected.store(1u, std::memory_order_release);
+            ashm->bw_heartbeat_ns.store(now_ns2, std::memory_order_release);
+            ashm->bw_playing.store(1u, std::memory_order_release);
+            ashm->bw_bpm.store(120.0, std::memory_order_relaxed);
+            ashm->bw_song_pos_beats.store(0.25, std::memory_order_relaxed);
+            std::vector<float> aout(512, 0.0f);
+            aeng.render_stereo_block(aout.data(), 256);
+            bool dtw_stream_ok = (ashm->app_streaming_to_clap.load() == 1u);
+            float sdl_pk = 0.0f;
+            for (float v : aout) sdl_pk = std::max(sdl_pk, std::fabs(v));
+            bool dtw_no_sdl = (sdl_pk < 1e-6f);
+            aeng.shutdown();
+            shm_unlink(ashm_id.c_str());
+
+            // D) External CTC word timings path produces exact start/end beats + true acoustic pitch!
+            const double bpm = 120.0;
+            const double spb = 60.0 / bpm;
+            std::vector<float> wav(static_cast<size_t>(2.5 * SAMPLE_RATE), 0.0f);
+            auto add_tone = [&](double sb, double eb, float midi) {
+                size_t s0 = static_cast<size_t>(sb * spb * SAMPLE_RATE);
+                size_t s1 = std::min(wav.size(), static_cast<size_t>(eb * spb * SAMPLE_RATE));
+                double phs = 0.0;
+                double f0 = 440.0 * std::pow(2.0, (midi - 69.0) / 12.0);
+                for (size_t i = s0; i < s1; ++i) {
+                    phs += 2.0 * 3.14159265358979 * f0 / SAMPLE_RATE;
+                    wav[i] = 0.3f * static_cast<float>(std::sin(phs) + 0.35 * std::sin(2.0 * phs));
+                }
+            };
+            add_tone(0.5, 1.25, 57.0f); // A3
+            add_tone(1.3, 2.10, 60.0f); // C4
+            AudioToGuideOptions copt;
+            copt.bpm = bpm; copt.start_beat = 32.0; copt.map_existing_lyrics = true;
+            copt.external_word_timings = {
+                {"Static", 32.50, 33.25, "verse", 0},
+                {"spark",  33.30, 34.10, "verse", 0},
+            };
+            AudioToGuideResult cres = convert_audio_to_vocal_guide_layer(wav, copt, nullptr);
+            bool ctc_ok = cres.ok && cres.align_engine == "mms_fa" && cres.notes_detected == 2 &&
+                          cres.layer.phrases.size() == 1 && cres.layer.phrases[0].syllables.size() == 2 &&
+                          cres.layer.phrases[0].syllables[0].text == "Static" &&
+                          std::fabs(cres.layer.phrases[0].syllables[0].p_center_beat - 32.50) < 1e-3 &&
+                          std::fabs(cres.layer.phrases[0].syllables[0].midi_pitch - 57.0f) <= 0.5f &&
+                          cres.layer.phrases[0].syllables[1].text == "spark" &&
+                          std::fabs(cres.layer.phrases[0].syllables[1].midi_pitch - 60.0f) <= 0.5f;
+
+            std::ostringstream det;
+            det << "mel_ok=" << mel_ok << " utf8_u2014=" << u_ok
+                << " dtw_stream=" << dtw_stream_ok << " dtw_no_sdl=" << dtw_no_sdl
+                << " ctc_ok=" << ctc_ok;
+            check_assert(mel_ok && u_ok && dtw_stream_ok && dtw_no_sdl && ctc_ok,
+                         "Melisma '-' non-fusion, \\u2014 UTF-8 decode, aligned double CLAP stream & CTC word-timing path pass",
                          det.str());
         }
     }

@@ -1,4 +1,5 @@
 #include "ui_renderer.h"
+#include "nova_align_brain.h"
 #include "bitwig_client.h"
 #include "dsp_engine.h"
 #include "poly_nmf_engine.h"
@@ -3797,13 +3798,22 @@ void WorkbenchUI::render_pitch_blobs(RectF area) {
             }
             if (sel_count == 1 && primary_bi >= 0 && primary_bi < static_cast<int>(tk.blobs.size())) {
                 const auto& b = tk.blobs[primary_bi];
-                float live_m = b.orig_midi + b.pitch_offset_st;
-                int nm = static_cast<int>(std::round(live_m));
-                int c_err = static_cast<int>(std::round((live_m - static_cast<float>(nm)) * 100.0f));
+                int mid_f = std::clamp((b.start_frame + b.end_frame) / 2, 0, std::max(0, tk.num_frames - 1));
+                float eff_midi = (mid_f < static_cast<int>(tk.edited_midi.size()) && tk.edited_midi[mid_f] > 24.0f)
+                                 ? tk.edited_midi[mid_f]
+                                 : (b.orig_midi + b.pitch_offset_st);
+                float raw_shifted = b.orig_midi + b.pitch_offset_st;
+                float eff_snap = b.custom_pitch_params ? b.pitch_snap_pct : std::max(b.pitch_snap_pct, tk.pitch_correct_pct);
+                float target_m = (session_->scale_kind != SCALE_CHROMATIC && eff_snap > 0.5f)
+                                 ? nova_align_snap_midi(raw_shifted, session_->key_root_pc, session_->scale_kind)
+                                 : std::round(eff_midi);
+                int nm = static_cast<int>(std::round(target_m));
+                int c_err = static_cast<int>(std::round((eff_midi - static_cast<float>(nm)) * 100.0f));
                 float eff_drf = b.custom_pitch_params ? b.drift_smooth_pct : std::max(b.drift_smooth_pct, tk.pitch_drift_pct);
+                float eff_vib = b.custom_pitch_params ? b.vibrato_scale_pct : tk.vibrato_scale_pct;
                 char info[112];
                 std::snprintf(info, sizeof(info), "%s%d (%+dc) · Drf %.0f%% · Vib %.0f%%",
-                              note_name_pc(nm), (nm / 12) - 1, c_err, eff_drf, b.vibrato_scale_pct);
+                              note_name_pc(nm), (nm / 12) - 1, c_err, eff_drf, eff_vib);
                 info_str = info;
             } else {
                 info_str = "Scope: " + std::to_string(sel_count) + " Selected";
@@ -3893,9 +3903,31 @@ void WorkbenchUI::render_pitch_blobs(RectF area) {
             }
         }
 
+        // Smart vertical zoom anchor: keep selected blobs (or visible/track median blobs) dead-center when clicking V+/V-!
+        auto compute_zoom_anchor_midi = [&]() -> float {
+            std::vector<float> sel_m, vis_m, all_m;
+            for (const auto& b : tk.blobs) {
+                float bm = b.orig_midi + b.pitch_offset_st;
+                if (bm < 24.0f || bm > 96.0f) continue;
+                all_m.push_back(bm);
+                if (b.selected) sel_m.push_back(bm);
+                int64_t s0 = static_cast<int64_t>(b.start_frame) * HOP_SAMPLES;
+                int64_t s1 = static_cast<int64_t>(b.end_frame) * HOP_SAMPLES;
+                if (s1 >= view_start_samp_ && s0 <= view_end_samp_) vis_m.push_back(bm);
+            }
+            auto median_of = [](std::vector<float>& v) -> float {
+                std::sort(v.begin(), v.end());
+                return v[v.size() / 2];
+            };
+            if (!sel_m.empty()) return median_of(sel_m);
+            if (!vis_m.empty()) return median_of(vis_m);
+            if (!all_m.empty()) return median_of(all_m);
+            return 0.5f * (pitch_min_midi_ + pitch_max_midi_);
+        };
+
         // Top-right Pitch View quick overlay controls: Vertical Zoom V-/V+ + Snap to Guide + Ceiling-Safe Harmony + Display Select
         if (draw_button("pb_zv_out", zoom_vm_btn_r, "V-", false, COL_CYAN, true)) {
-            float mid = 0.5f * (pitch_min_midi_ + pitch_max_midi_);
+            float mid = compute_zoom_anchor_midi();
             float ns = std::clamp((pitch_max_midi_ - pitch_min_midi_) * 1.25f, 8.0f, 42.0f);
             pitch_min_midi_ = std::clamp(mid - ns * 0.5f, 24.0f, 96.0f - ns);
             pitch_max_midi_ = pitch_min_midi_ + ns;
@@ -3903,7 +3935,7 @@ void WorkbenchUI::render_pitch_blobs(RectF area) {
         register_tooltip("pb_zv_out_t", zoom_vm_btn_r, "Vertical Zoom Out", "Show more octaves on the pitch grid.", "Ctrl+Scroll");
 
         if (draw_button("pb_zv_in", zoom_vp_btn_r, "V+", false, COL_CYAN, true)) {
-            float mid = 0.5f * (pitch_min_midi_ + pitch_max_midi_);
+            float mid = compute_zoom_anchor_midi();
             float ns = std::clamp((pitch_max_midi_ - pitch_min_midi_) * 0.78f, 8.0f, 42.0f);
             pitch_min_midi_ = std::clamp(mid - ns * 0.5f, 24.0f, 96.0f - ns);
             pitch_max_midi_ = pitch_min_midi_ + ns;
@@ -6397,28 +6429,13 @@ void WorkbenchUI::render_frame() {
             set_status("Select a Backing Instrumental WAV (or Alt+drop any audio file onto the window).");
         } else if (act == "a2m_pull_keep_lyrics" || act == "a2m_pull_hum") {
             const bool keep_lyrics = (act == "a2m_pull_keep_lyrics");
-            std::lock_guard<std::mutex> lk(*sess_mutex_);
-            auto pr = pull_takes_from_bitwig(*session_, true);
-            if (pr.ok) migrate_vault_takes_to_project(*session_);
             int pick = -1;
-            for (int ti = static_cast<int>(session_->takes.size()) - 1; ti >= 0; --ti) {
-                if (!session_->takes[static_cast<size_t>(ti)].raw_audio.empty() &&
-                    !session_->takes[static_cast<size_t>(ti)].trashed) {
-                    pick = ti;
-                    break;
-                }
-            }
-            if (pick >= 0) {
-                apply_sg_from_take_locked(pick, keep_lyrics);
-            } else {
-                set_status(pr.message.empty() ? "No vocal take found in Bitwig or session to convert." : pr.message);
-            }
-        } else if (act == "a2m_current_take") {
-            std::lock_guard<std::mutex> lk(*sess_mutex_);
-            int pick = session_->selected_take_idx;
-            if (pick < 0 || pick >= static_cast<int>(session_->takes.size()) ||
-                session_->takes[static_cast<size_t>(pick)].raw_audio.empty()) {
-                pick = -1;
+            std::string pr_msg;
+            {
+                std::lock_guard<std::mutex> lk(*sess_mutex_);
+                auto pr = pull_takes_from_bitwig(*session_, true);
+                if (pr.ok) migrate_vault_takes_to_project(*session_);
+                pr_msg = pr.message;
                 for (int ti = static_cast<int>(session_->takes.size()) - 1; ti >= 0; --ti) {
                     if (!session_->takes[static_cast<size_t>(ti)].raw_audio.empty() &&
                         !session_->takes[static_cast<size_t>(ti)].trashed) {
@@ -6428,8 +6445,33 @@ void WorkbenchUI::render_frame() {
                 }
             }
             if (pick >= 0) {
-                const VocalLayer* lead = session_->vocal_guide.find_layer(session_->vocal_guide.active_variation_id, "lead");
-                bool has_lyrics = (lead && !lead->phrases.empty());
+                apply_sg_from_take_locked(pick, keep_lyrics);
+            } else {
+                set_status(pr_msg.empty() ? "No vocal take found in Bitwig or session to convert." : pr_msg);
+            }
+        } else if (act == "a2m_current_take") {
+            int pick = -1;
+            bool has_lyrics = false;
+            {
+                std::lock_guard<std::mutex> lk(*sess_mutex_);
+                pick = session_->selected_take_idx;
+                if (pick < 0 || pick >= static_cast<int>(session_->takes.size()) ||
+                    session_->takes[static_cast<size_t>(pick)].raw_audio.empty()) {
+                    pick = -1;
+                    for (int ti = static_cast<int>(session_->takes.size()) - 1; ti >= 0; --ti) {
+                        if (!session_->takes[static_cast<size_t>(ti)].raw_audio.empty() &&
+                            !session_->takes[static_cast<size_t>(ti)].trashed) {
+                            pick = ti;
+                            break;
+                        }
+                    }
+                }
+                if (pick >= 0) {
+                    const VocalLayer* lead = session_->vocal_guide.find_layer(session_->vocal_guide.active_variation_id, "lead");
+                    has_lyrics = (lead && !lead->phrases.empty());
+                }
+            }
+            if (pick >= 0) {
                 apply_sg_from_take_locked(pick, has_lyrics);
             } else {
                 set_status("Record or pull a vocal take first to convert it into an editable Guide.");
@@ -6771,56 +6813,91 @@ void WorkbenchUI::update_cursor_kind(int kind) {
 }
 
 void WorkbenchUI::apply_sg_from_take_locked(int take_idx, bool keep_lyrics) {
-    if (!session_ || take_idx < 0 || take_idx >= static_cast<int>(session_->takes.size())) return;
-    const auto& tk = session_->takes[static_cast<size_t>(take_idx)];
-    if (tk.raw_audio.empty()) {
-        set_status("Selected take has no audio buffer to transcribe.");
-        return;
-    }
+    if (!session_ || !sess_mutex_) return;
+    std::vector<float> audio_copy;
+    std::string src_wav_path;
     AudioToGuideOptions opts;
-    opts.start_beat = session_->timeline_start_beat;
-    opts.bpm = std::max(40.0, session_->bpm);
-    opts.key_root_pc = session_->key_root_pc;
-    opts.scale_kind = session_->scale_kind;
-    opts.snap_to_scale = sg_a2m_snap_scale_;
-    opts.map_existing_lyrics = keep_lyrics;
+    VocalLayer existing_lead_copy;
+    bool has_existing = false;
+    {
+        std::lock_guard<std::mutex> lk(*sess_mutex_);
+        if (take_idx < 0 || take_idx >= static_cast<int>(session_->takes.size())) return;
+        const auto& tk = session_->takes[static_cast<size_t>(take_idx)];
+        if (tk.raw_audio.empty()) {
+            set_status("Selected take has no audio buffer to transcribe.");
+            return;
+        }
+        audio_copy = tk.raw_audio;
+        src_wav_path = tk.source_wav_path;
+        opts.start_beat = session_->timeline_start_beat;
+        opts.bpm = std::max(40.0, session_->bpm);
+        opts.key_root_pc = session_->key_root_pc;
+        opts.scale_kind = session_->scale_kind;
+        opts.snap_to_scale = sg_a2m_snap_scale_;
+        opts.map_existing_lyrics = keep_lyrics;
+        if (keep_lyrics) {
+            if (const VocalLayer* el = session_->vocal_guide.find_layer(session_->vocal_guide.active_variation_id, "lead")) {
+                existing_lead_copy = *el;
+                has_existing = !existing_lead_copy.phrases.empty();
+            }
+        }
+    }
 
-    const VocalLayer* existing_lead = keep_lyrics
-        ? session_->vocal_guide.find_layer(session_->vocal_guide.active_variation_id, "lead")
-        : nullptr;
+    // Run optional local CTC forced alignment + DSP transcription strictly OUTSIDE *sess_mutex_!
+    if (keep_lyrics && has_existing) {
+        std::string tmp_wav;
+        std::string use_wav = src_wav_path;
+        if (use_wav.empty() || !std::filesystem::exists(use_wav)) {
+            tmp_wav = "/tmp/nova-align-ui-ctc-" + std::to_string(SDL_GetTicks()) + ".wav";
+            if (save_wav_24bit_48k(tmp_wav, audio_copy)) use_wav = tmp_wav;
+        }
+        if (!use_wav.empty()) {
+            std::string eng;
+            run_optional_ctc_word_aligner(use_wav, existing_lead_copy, opts.start_beat, opts.bpm,
+                                          opts.external_word_timings, &eng);
+        }
+        if (!tmp_wav.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(tmp_wav, ec);
+        }
+    }
 
-    AudioToGuideResult res = convert_audio_to_vocal_guide_layer(tk.raw_audio, opts, existing_lead);
+    AudioToGuideResult res = convert_audio_to_vocal_guide_layer(
+        audio_copy, opts, has_existing ? &existing_lead_copy : nullptr);
     if (!res.ok) {
         set_status(res.message);
         return;
     }
 
-    sg_undo_stack_.push(session_->vocal_guide);
-    VocalVariation* var = session_->vocal_guide.active_variation();
-    if (!var) {
-        VocalVariation nv;
-        nv.id = "var_a";
-        nv.name = "From Take";
-        nv.source = "audio:a2m";
-        session_->vocal_guide.variations.push_back(std::move(nv));
-        session_->vocal_guide.active_variation_id = "var_a";
-        var = session_->vocal_guide.active_variation();
-    }
-    bool replaced = false;
-    for (auto& l : var->layers) {
-        if (l.id == "lead") {
-            l = std::move(res.layer);
-            replaced = true;
-            break;
+    {
+        std::lock_guard<std::mutex> lk(*sess_mutex_);
+        sg_undo_stack_.push(session_->vocal_guide);
+        VocalVariation* var = session_->vocal_guide.active_variation();
+        if (!var) {
+            VocalVariation nv;
+            nv.id = "var_a";
+            nv.name = "From Take";
+            nv.source = "audio:a2m";
+            session_->vocal_guide.variations.push_back(std::move(nv));
+            session_->vocal_guide.active_variation_id = "var_a";
+            var = session_->vocal_guide.active_variation();
         }
+        bool replaced = false;
+        for (auto& l : var->layers) {
+            if (l.id == "lead") {
+                l = std::move(res.layer);
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            var->layers.insert(var->layers.begin(), std::move(res.layer));
+        }
+        session_->vocal_guide.active_layer_id = "lead";
+        active_comp_layer_ = "lead";
+        sg_selected_notes_.clear();
+        sg_chart_dirty_ = true;
     }
-    if (!replaced) {
-        var->layers.insert(var->layers.begin(), std::move(res.layer));
-    }
-    session_->vocal_guide.active_layer_id = "lead";
-    active_comp_layer_ = "lead";
-    sg_selected_notes_.clear();
-    sg_chart_dirty_ = true;
     set_status(res.message + " (Ctrl+Z to undo)");
 }
 
@@ -7041,10 +7118,40 @@ void WorkbenchUI::render_hover_tooltip() {
 
     const float title_w = measure_text_w(frame_tooltip_.title, true, true);
     const float sc_w = frame_tooltip_.shortcut.empty() ? 0.0f : (measure_text_w(frame_tooltip_.shortcut, true, true) + 14.0f);
-    const float desc_w = measure_text_w(frame_tooltip_.desc, true, false);
     const float pad_x = 10.0f;
-    const float card_w = std::clamp(std::max(title_w + sc_w + (sc_w > 0 ? 10.0f : 0.0f), desc_w) + pad_x * 2.0f, 160.0f, 360.0f);
-    const float card_h = 44.0f;
+    const float max_text_w = 340.0f;
+
+    // Cleanly wrap tooltip description across up to 2 lines so descriptions never truncate awkwardly
+    std::vector<std::string> desc_lines;
+    if (!frame_tooltip_.desc.empty()) {
+        if (measure_text_w(frame_tooltip_.desc, true, false) <= max_text_w) {
+            desc_lines.push_back(frame_tooltip_.desc);
+        } else {
+            std::string cur;
+            std::istringstream iss(frame_tooltip_.desc);
+            std::string word;
+            while (iss >> word) {
+                std::string cand = cur.empty() ? word : (cur + " " + word);
+                if (!cur.empty() && measure_text_w(cand, true, false) > max_text_w && desc_lines.empty()) {
+                    desc_lines.push_back(cur);
+                    cur = word;
+                } else {
+                    cur = cand;
+                }
+            }
+            if (!cur.empty()) desc_lines.push_back(cur);
+            if (desc_lines.size() > 2) {
+                desc_lines[1] = truncate_to_width(desc_lines[1], max_text_w, true, false);
+                desc_lines.resize(2);
+            } else if (desc_lines.size() == 2) {
+                desc_lines[1] = truncate_to_width(desc_lines[1], max_text_w, true, false);
+            }
+        }
+    }
+    float max_line_w = 0.0f;
+    for (const auto& ln : desc_lines) max_line_w = std::max(max_line_w, measure_text_w(ln, true, false));
+    const float card_w = std::clamp(std::max(title_w + sc_w + (sc_w > 0 ? 10.0f : 0.0f), max_line_w) + pad_x * 2.0f, 160.0f, max_text_w + pad_x * 2.0f);
+    const float card_h = (desc_lines.size() > 1) ? 58.0f : 44.0f;
 
     float tx = std::clamp(frame_tooltip_.anchor.x, 8.0f, std::max(8.0f, static_cast<float>(win_w_) - card_w - 8.0f));
     float below_y = frame_tooltip_.anchor.y + frame_tooltip_.anchor.h + 7.0f;
@@ -7064,8 +7171,10 @@ void WorkbenchUI::render_hover_tooltip() {
         stroke_rounded_rect(kx, ty + 5.0f, sc_w, 16.0f, 4.0f, {COL_CYAN.r, COL_CYAN.g, COL_CYAN.b, 0.55f * fade}, 1.0f);
         draw_text(frame_tooltip_.shortcut, kx + 7.0f, ty + 6.0f, {COL_CYAN.r, COL_CYAN.g, COL_CYAN.b, fade}, true, true);
     }
-    draw_text(truncate_to_width(frame_tooltip_.desc, card_w - pad_x * 2.0f, true, false),
-              tx + pad_x, ty + 24.0f, {COL_TEXT_SUB.r, COL_TEXT_SUB.g, COL_TEXT_SUB.b, fade}, true, false);
+    for (size_t li = 0; li < desc_lines.size(); ++li) {
+        draw_text(desc_lines[li], tx + pad_x, ty + 24.0f + static_cast<float>(li) * 14.0f,
+                  {COL_TEXT_SUB.r, COL_TEXT_SUB.g, COL_TEXT_SUB.b, fade}, true, false);
+    }
 }
 
 } // namespace nova_align

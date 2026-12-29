@@ -276,6 +276,14 @@ GuideNoteRef guide_duplicate_note(VocalLayer& layer, GuideNoteRef ref);
 // ---------------------------------------------------------------------------
 // Vocal / Hum Audio-to-MIDI Guide Layer Converter & Phrasing Reference Export
 // ---------------------------------------------------------------------------
+struct ExternalWordTiming {
+    std::string word;
+    double start_beat = 0.0;
+    double end_beat = 0.0;
+    std::string section;
+    int phrase_idx = -1;
+};
+
 struct AudioToGuideOptions {
     double start_beat = 0.0;
     double bpm = 128.0;
@@ -289,16 +297,26 @@ struct AudioToGuideOptions {
     float pitch_jump_semitones = 0.85f;
     double pitch_jump_hold_ms = 70.0;
     std::string default_hum_label;
+    std::vector<ExternalWordTiming> external_word_timings;
 };
 
 struct AudioToGuideResult {
     bool ok = false;
     std::string message;
+    std::string align_engine = "dp";
     int notes_detected = 0;
     int phrases_created = 0;
     int lyrics_mapped = 0;
     VocalLayer layer;
 };
+
+bool run_optional_ctc_word_aligner(
+    const std::string& wav_path,
+    const VocalLayer& lyrics_source,
+    double start_beat,
+    double bpm,
+    std::vector<ExternalWordTiming>& out_timings,
+    std::string* engine_out = nullptr);
 
 AudioToGuideResult convert_audio_to_vocal_guide_layer(
     const std::vector<float>& mono_48k,

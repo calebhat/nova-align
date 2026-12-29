@@ -27,6 +27,8 @@
 #include <random>
 #include <sstream>
 #include <thread>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -3435,6 +3437,31 @@ struct JsonParser {
         while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r')) ++p;
     }
 
+    static int hex_digit(char ch) {
+        if (ch >= '0' && ch <= '9') return ch - '0';
+        if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+        if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+        return -1;
+    }
+
+    static void append_utf8(std::string& out, uint32_t cp) {
+        if (cp <= 0x7Fu) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp <= 0x7FFu) {
+            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0xFFFFu) {
+            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0x10FFFFu) {
+            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
+    }
+
     bool parse_string(std::string& out) {
         skip_ws();
         if (p >= s.size() || s[p] != '"') return false;
@@ -3447,7 +3474,32 @@ struct JsonParser {
                 if (c == 'n') out.push_back('\n');
                 else if (c == 'r') out.push_back('\r');
                 else if (c == 't') out.push_back('\t');
-                else out.push_back(c);
+                else if (c == 'b') out.push_back('\b');
+                else if (c == 'f') out.push_back('\f');
+                else if (c == 'u' && p + 4 <= s.size()) {
+                    int h0 = hex_digit(s[p]), h1 = hex_digit(s[p + 1]),
+                        h2 = hex_digit(s[p + 2]), h3 = hex_digit(s[p + 3]);
+                    if (h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0) {
+                        uint32_t cp = static_cast<uint32_t>((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                        p += 4;
+                        if (cp >= 0xD800u && cp <= 0xDBFFu && p + 6 <= s.size() && s[p] == '\\' && s[p + 1] == 'u') {
+                            int l0 = hex_digit(s[p + 2]), l1 = hex_digit(s[p + 3]),
+                                l2 = hex_digit(s[p + 4]), l3 = hex_digit(s[p + 5]);
+                            if (l0 >= 0 && l1 >= 0 && l2 >= 0 && l3 >= 0) {
+                                uint32_t lo = static_cast<uint32_t>((l0 << 12) | (l1 << 8) | (l2 << 4) | l3);
+                                if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                                    cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                                    p += 6;
+                                }
+                            }
+                        }
+                        append_utf8(out, cp);
+                    } else {
+                        out.push_back('u');
+                    }
+                } else {
+                    out.push_back(c);
+                }
             } else {
                 out.push_back(s[p++]);
             }
@@ -6392,9 +6444,11 @@ void normalize_vocal_phrase_syllables(VocalPhrase& phrase) {
             const auto& prev = phrase.syllables[j - 1];
             const auto& cur = phrase.syllables[j];
             bool same_w = (cur.word_idx == prev.word_idx && (prev.word_idx > 0 || !all_zero_widx));
-            bool prev_hyph = (!prev.text.empty() && prev.text.back() == '-');
-            bool cur_hyph = (!cur.text.empty() && cur.text.front() == '-');
-            if (same_w || prev_hyph || cur_hyph) {
+            // Only join on explicit hyphenated syllables (size > 1), never treating standalone melisma "-" as a joiner to the NEXT word!
+            bool prev_hyph = (prev.text.size() > 1 && prev.text.back() == '-');
+            bool cur_hyph = (cur.text.size() > 1 && cur.text.front() == '-');
+            bool cur_melisma = (cur.text == "-");
+            if (same_w || prev_hyph || cur_hyph || cur_melisma) {
                 ++j;
             } else {
                 break;
@@ -6404,7 +6458,7 @@ void normalize_vocal_phrase_syllables(VocalPhrase& phrase) {
         const size_t group_n = j - i;
         if (group_n == 1) {
             VocalSyllable sy = phrase.syllables[i];
-            sy.text = strip_edge_hyphens(sy.text);
+            if (sy.text != "-") sy.text = strip_edge_hyphens(sy.text);
             sy.word_idx = next_word_idx;
             sy.syl_idx = 0;
             healed.push_back(std::move(sy));
@@ -6413,9 +6467,28 @@ void normalize_vocal_phrase_syllables(VocalPhrase& phrase) {
             continue;
         }
 
+        bool has_melisma = false;
         std::string joined;
         for (size_t k = i; k < j; ++k) {
-            joined += strip_edge_hyphens(phrase.syllables[k].text);
+            if (phrase.syllables[k].text == "-") {
+                has_melisma = true;
+            } else {
+                joined += strip_edge_hyphens(phrase.syllables[k].text);
+            }
+        }
+
+        // Preserve explicit melisma "-" continuations as distinct notes under the same word_idx without merging them away!
+        if (has_melisma) {
+            for (size_t k = 0; k < group_n; ++k) {
+                VocalSyllable sy = phrase.syllables[i + k];
+                if (sy.text != "-") sy.text = strip_edge_hyphens(sy.text);
+                sy.word_idx = next_word_idx;
+                sy.syl_idx = static_cast<int>(k);
+                healed.push_back(std::move(sy));
+            }
+            ++next_word_idx;
+            i = j;
+            continue;
         }
 
         // Auto-heal accidentally split 1-syllable words (e.g. "gr"+"ey" -> "grey")!
@@ -6504,9 +6577,10 @@ std::vector<ChoirWordSpan> assemble_choir_phrase_words(const VocalPhrase& phrase
             const auto& prev = phrase.syllables[j - 1];
             const auto& cur = phrase.syllables[j];
             bool same_w = (cur.word_idx == prev.word_idx);
-            bool prev_hyph = (!prev.text.empty() && prev.text.back() == '-');
-            bool cur_hyph = (!cur.text.empty() && cur.text.front() == '-');
-            if (same_w || prev_hyph || cur_hyph) {
+            bool prev_hyph = (prev.text.size() > 1 && prev.text.back() == '-');
+            bool cur_hyph = (cur.text.size() > 1 && cur.text.front() == '-');
+            bool cur_melisma = (cur.text == "-");
+            if (same_w || prev_hyph || cur_hyph || cur_melisma) {
                 ++j;
             } else {
                 break;
@@ -6514,7 +6588,7 @@ std::vector<ChoirWordSpan> assemble_choir_phrase_words(const VocalPhrase& phrase
         }
         ChoirWordSpan w;
         for (size_t k = i; k < j; ++k) {
-            std::string seg = strip_edge_hyphens(phrase.syllables[k].text);
+            std::string seg = (phrase.syllables[k].text == "-") ? "" : strip_edge_hyphens(phrase.syllables[k].text);
             size_t off = w.display_word.size();
             w.display_word += seg;
             w.syl_indices.push_back(static_cast<int>(k));
@@ -6529,15 +6603,28 @@ std::vector<ChoirWordSpan> assemble_choir_phrase_words(const VocalPhrase& phrase
 std::string format_pitch_pill_syllable(const VocalPhrase& phrase, size_t syl_idx) {
     if (syl_idx >= phrase.syllables.size()) return "";
     const int widx = phrase.syllables[syl_idx].word_idx;
+    if (phrase.syllables[syl_idx].text == "-") return "";
     std::string clean = strip_edge_hyphens(phrase.syllables[syl_idx].text);
     if (clean.empty()) return "";
 
     size_t first = syl_idx;
-    while (first > 0 && phrase.syllables[first - 1].word_idx == widx) --first;
     size_t last = syl_idx;
-    while (last + 1 < phrase.syllables.size() && phrase.syllables[last + 1].word_idx == widx) ++last;
+    size_t scan = syl_idx;
+    while (scan > 0 && phrase.syllables[scan - 1].word_idx == widx) {
+        --scan;
+        if (phrase.syllables[scan].text != "-" && !strip_edge_hyphens(phrase.syllables[scan].text).empty()) {
+            first = scan;
+        }
+    }
+    scan = syl_idx;
+    while (scan + 1 < phrase.syllables.size() && phrase.syllables[scan + 1].word_idx == widx) {
+        ++scan;
+        if (phrase.syllables[scan].text != "-" && !strip_edge_hyphens(phrase.syllables[scan].text).empty()) {
+            last = scan;
+        }
+    }
 
-    if (first == last) return clean; // Single-syllable word: no hyphens!
+    if (first == last) return clean; // Single-syllable word (even with melisma "-" continuations): no hyphens!
     if (syl_idx == first) return clean + "-";
     if (syl_idx == last) return "-" + clean;
     return "-" + clean + "-";
@@ -7481,7 +7568,132 @@ AudioToGuideResult convert_audio_to_vocal_guide_layer(
             clean_segs.back().core_midi = compute_trimmed_pitch(clean_segs.back().f0, clean_segs.back().f1, &clean_segs.back().pitch_std);
             continue;
         }
+        // Merge ultra-short micro-splits (< 110ms) with nearly identical pitch (< 0.55st) and tight gap (< 20ms)
+        if (!clean_segs.empty() &&
+            ((seg.f1 - seg.f0) < 22 || (clean_segs.back().f1 - clean_segs.back().f0) < 22) &&
+            (seg.f0 - clean_segs.back().f1) <= 4 &&
+            std::fabs(seg.core_midi - clean_segs.back().core_midi) < 0.55f) {
+            clean_segs.back().f1 = seg.f1;
+            clean_segs.back().core_midi = compute_trimmed_pitch(clean_segs.back().f0, clean_segs.back().f1, &clean_segs.back().pitch_std);
+            continue;
+        }
         clean_segs.push_back(seg);
+    }
+
+    const double bpm = std::max(40.0, opts.bpm);
+    const double spb = 60.0 / bpm;
+
+    // 5b. Fast Exact CTC Word-Timing Path (when external forced-alignment word timings are supplied!)
+    if (opts.map_existing_lyrics && !opts.external_word_timings.empty()) {
+        auto extract_pitch_for_span = [&](double s_beat, double e_beat, float fallback_midi, bool& out_vib) -> float {
+            double s_sec = std::max(0.0, (s_beat - opts.start_beat) * spb);
+            double e_sec = std::max(s_sec + 0.04, (e_beat - opts.start_beat) * spb);
+            int f0 = std::clamp(static_cast<int>(std::floor((s_sec * SAMPLE_RATE - FFT_SIZE * 0.5) / HOP_SAMPLES)), 0, std::max(0, n_frames - 1));
+            int f1 = std::clamp(static_cast<int>(std::ceil((e_sec * SAMPLE_RATE - FFT_SIZE * 0.5) / HOP_SAMPLES)), f0 + 1, n_frames);
+            float pstd = 0.0f;
+            float p = compute_trimmed_pitch(f0, f1, &pstd);
+            if (p <= 24.0f) {
+                // Search nearby voiced frames within +/- 12 frames (~60ms)
+                int wf0 = std::max(0, f0 - 12);
+                int wf1 = std::min(n_frames, f1 + 12);
+                p = compute_trimmed_pitch(wf0, wf1, &pstd);
+            }
+            if (p <= 24.0f) p = fallback_midi;
+            out_vib = ((e_beat - s_beat) >= 1.0 && pstd >= 0.18f);
+            float q = opts.snap_to_scale ? nova_align_snap_midi(p, opts.key_root_pc, opts.scale_kind) : std::round(p);
+            return std::clamp(q, 36.0f, 84.0f);
+        };
+
+        float last_midi = 60.0f;
+        for (int f = 0; f < n_frames; ++f) {
+            if (tmp.smooth_midi[static_cast<size_t>(f)] > 24.0f) { last_midi = tmp.smooth_midi[static_cast<size_t>(f)]; break; }
+        }
+
+        VocalPhrase cur_ph;
+        cur_ph.id = "ph_1";
+        cur_ph.section = opts.external_word_timings.front().section.empty() ? "verse" : opts.external_word_timings.front().section;
+        int next_word_id = 0;
+        int prev_src_ph = opts.external_word_timings.front().phrase_idx;
+        int total_notes = 0;
+
+        for (size_t wi = 0; wi < opts.external_word_timings.size(); ++wi) {
+            const auto& wt = opts.external_word_timings[wi];
+            if (wt.word.empty()) continue;
+            double sb = std::max(0.0, wt.start_beat);
+            double eb = std::max(sb + 0.125, wt.end_beat);
+
+            bool start_new = false;
+            double gap_b = 0.0;
+            if (!cur_ph.syllables.empty()) {
+                double prev_end = cur_ph.syllables.back().p_center_beat + cur_ph.syllables.back().duration_beats;
+                gap_b = sb - prev_end;
+                bool src_ph_changed = (wt.phrase_idx >= 0 && prev_src_ph >= 0 && wt.phrase_idx != prev_src_ph);
+                if (gap_b >= opts.phrase_gap_beats || src_ph_changed) {
+                    cur_ph.syllables.back().breath_after_beats = static_cast<float>(std::max(0.0, gap_b));
+                    start_new = true;
+                }
+            }
+            if (start_new) {
+                rebuild_phrase_metadata(cur_ph);
+                res.layer.phrases.push_back(std::move(cur_ph));
+                cur_ph = VocalPhrase{};
+                cur_ph.id = "ph_" + std::to_string(res.layer.phrases.size() + 1);
+                cur_ph.section = wt.section.empty() ? "verse" : wt.section;
+                next_word_id = 0;
+            }
+            prev_src_ph = wt.phrase_idx;
+
+            bool vib = false;
+            float pitch = extract_pitch_for_span(sb, eb, last_midi, vib);
+            last_midi = pitch;
+
+            VocalSyllable sy;
+            sy.text = strip_edge_hyphens(wt.word);
+            if (sy.text.empty()) sy.text = wt.word;
+            sy.p_center_beat = sb;
+            sy.duration_beats = std::max(0.125, eb - sb);
+            sy.midi_pitch = pitch;
+            sy.vibrato_target = vib;
+            sy.word_idx = next_word_id++;
+            sy.syl_idx = 0;
+            sy.stress = (cur_ph.syllables.empty() || sy.duration_beats >= 0.65) ? 1 : 0;
+            sy.pre_beat_offset_ms = compute_pre_beat_offset_ms_for_text(sy.text, &sy.onset_c);
+            cur_ph.syllables.push_back(std::move(sy));
+            ++total_notes;
+            ++res.lyrics_mapped;
+        }
+        if (!cur_ph.syllables.empty()) {
+            rebuild_phrase_metadata(cur_ph);
+            res.layer.phrases.push_back(std::move(cur_ph));
+        }
+
+        // Merge any tiny trailing 1-word orphan phrase back into previous phrase if close enough
+        if (res.layer.phrases.size() >= 2 && res.layer.phrases.back().syllables.size() <= 1) {
+            auto& prev_p = res.layer.phrases[res.layer.phrases.size() - 2];
+            auto& last_p = res.layer.phrases.back();
+            if (!prev_p.syllables.empty() && prev_p.syllables.size() < 20 && !last_p.syllables.empty()) {
+                double gap = last_p.syllables.front().p_center_beat -
+                             (prev_p.syllables.back().p_center_beat + prev_p.syllables.back().duration_beats);
+                if (gap < opts.phrase_gap_beats * 1.4) {
+                    int base_w = prev_p.syllables.back().word_idx + 1;
+                    for (auto& s : last_p.syllables) { s.word_idx = base_w++; prev_p.syllables.push_back(std::move(s)); }
+                    rebuild_phrase_metadata(prev_p);
+                    res.layer.phrases.pop_back();
+                }
+            }
+        }
+
+        res.ok = !res.layer.phrases.empty();
+        res.align_engine = "mms_fa";
+        res.notes_detected = total_notes;
+        res.phrases_created = static_cast<int>(res.layer.phrases.size());
+        char mb[160];
+        std::snprintf(mb, sizeof(mb),
+                      "Audio -> Guide (CTC): %d words across %d phrase(s) (%s).",
+                      res.notes_detected, res.phrases_created,
+                      opts.snap_to_scale ? "key-snapped" : "chromatic");
+        res.message = mb;
+        return res;
     }
 
     if (clean_segs.empty()) {
@@ -7491,8 +7703,6 @@ AudioToGuideResult convert_audio_to_vocal_guide_layer(
     }
 
     // 6. Convert clean segments to Musical Notes (exact beat timing + trimmed vibrato-averaged MIDI pitch)
-    const double bpm = std::max(40.0, opts.bpm);
-    const double spb = 60.0 / bpm;
 
     struct DetNote {
         double start_beat = 0.0;
@@ -7593,16 +7803,31 @@ AudioToGuideResult convert_audio_to_vocal_guide_layer(
         const size_t M = notes.size();
         const size_t K = src_syls.size();
 
+        // Robust nearest-anchor median offset: pair each detected phrase start with its nearest expected phrase start within +/- 6 beats
         std::vector<double> n_starts, s_starts;
         for (const auto& n : notes) if (n.is_phrase_start) n_starts.push_back(n.start_beat);
         for (const auto& s : src_syls) if (s.is_phrase_start) s_starts.push_back(s.orig_beat);
         double delta_b = 0.0;
         if (!n_starts.empty() && !s_starts.empty()) {
             std::vector<double> diffs;
-            size_t cnt = std::min(n_starts.size(), s_starts.size());
-            for (size_t i = 0; i < cnt; ++i) diffs.push_back(n_starts[i] - s_starts[i]);
-            std::sort(diffs.begin(), diffs.end());
-            delta_b = std::clamp(diffs[diffs.size() / 2], -4.0, 4.0);
+            for (double ns : n_starts) {
+                double best_abs = 6.01;
+                double best_d = 0.0;
+                for (double ss : s_starts) {
+                    double d = ns - ss;
+                    if (std::fabs(d) < best_abs) {
+                        best_abs = std::fabs(d);
+                        best_d = d;
+                    }
+                }
+                if (best_abs <= 6.0) diffs.push_back(best_d);
+            }
+            if (diffs.size() >= 2) {
+                std::sort(diffs.begin(), diffs.end());
+                delta_b = std::clamp(diffs[diffs.size() / 2], -3.0, 3.0);
+            } else if (diffs.size() == 1 && std::fabs(diffs[0]) <= 2.5) {
+                delta_b = diffs[0];
+            }
         }
 
         constexpr float INF_C = 1e9f;
@@ -7612,9 +7837,11 @@ AudioToGuideResult convert_audio_to_vocal_guide_layer(
 
         dp[0] = 0.0f;
         for (size_t j = 1; j <= K; ++j) {
-            dp[j] = src_syls[j - 1].is_phrase_start
-                ? (0.03f * static_cast<float>(src_syls[j - 1].orig_phrase_idx))
-                : (0.25f * static_cast<float>(j));
+            // Only allow cheap phrase-prefix skip if the recording genuinely begins AFTER that earlier phrase (> 2.0b later)!
+            bool audio_starts_after = (!notes.empty() && notes[0].start_beat > (src_syls[j - 1].orig_beat + delta_b + 2.0));
+            dp[j] = (audio_starts_after && src_syls[j - 1].is_phrase_start)
+                ? (0.18f * static_cast<float>(src_syls[j - 1].orig_phrase_idx + 1))
+                : (0.55f * static_cast<float>(j));
             bt[j] = 4;
         }
         for (size_t i = 1; i <= M; ++i) {
@@ -7637,9 +7864,9 @@ AudioToGuideResult convert_audio_to_vocal_guide_layer(
                                  : ((!N.has_cons_onset && pre_ms >= 60.0f) ? 0.45f : 0.0f);
                     float target_dur_norm = (S.stress == 1) ? 1.1f : 0.55f;
                     float dur_norm = std::clamp(static_cast<float>(N.duration_beats / 0.65), 0.0f, 1.5f);
-                    float w_str = 0.65f * std::fabs(dur_norm - target_dur_norm)
-                                + 0.30f * ((S.stress == 1) ? (1.0f - N.mean_rms_norm) : 0.0f);
-                    float w_time = 0.45f * static_cast<float>(std::min(4.0, std::fabs(N.start_beat - (S.orig_beat + delta_b)) / 1.5));
+                    float w_str = 0.55f * std::fabs(dur_norm - target_dur_norm)
+                                + 0.25f * ((S.stress == 1) ? (1.0f - N.mean_rms_norm) : 0.0f);
+                    float w_time = 0.85f * static_cast<float>(std::min(5.0, std::fabs(N.start_beat - (S.orig_beat + delta_b)) / 1.0));
                     float w_dir = 0.0f;
                     if (i > 1 && j > 1 && S.expected_midi > 12.0f && src_syls[j - 2].expected_midi > 12.0f) {
                         float dn_m = N.midi_pitch - notes[i - 2].midi_pitch;
@@ -7652,22 +7879,23 @@ AudioToGuideResult convert_audio_to_vocal_guide_layer(
 
                 // 2) Melisma / Slurred Continuation (i-1, j) -> (i, j)
                 {
-                    float c = dp[(i - 1) * cols + j] + 0.85f
+                    float c = dp[(i - 1) * cols + j] + 1.55f
                             + (N.has_cons_onset ? 2.5f : 0.0f)
-                            + (N.is_phrase_start ? 3.0f : 0.0f)
-                            + ((N.prev_gap_beats > 0.35) ? 2.2f : 0.0f);
+                            + (N.is_phrase_start ? 3.5f : 0.0f)
+                            + ((N.prev_gap_beats > 0.25) ? 2.5f : 0.0f)
+                            + ((N.duration_beats > 0.45) ? 1.0f : 0.0f);
                     if (c < best) { best = c; best_op = 2; }
                 }
 
                 // 3) Note Insertion / Pickup / Ad-Lib (i-1, j) -> (i, j)
                 {
-                    float c = dp[(i - 1) * cols + j] + ((N.is_phrase_start || i == M) ? 0.95f : 1.65f);
+                    float c = dp[(i - 1) * cols + j] + ((N.is_phrase_start || i == M) ? 1.15f : 1.75f);
                     if (c < best) { best = c; best_op = 3; }
                 }
 
                 // 4) Syllable Skip (i, j-1) -> (i, j)
                 {
-                    float c = dp[i * cols + (j - 1)] + ((S.stress == 0 && !S.is_phrase_start) ? 1.25f : 1.95f);
+                    float c = dp[i * cols + (j - 1)] + ((S.stress == 0 && !S.is_phrase_start) ? 1.45f : 2.15f);
                     if (c < best) { best = c; best_op = 4; }
                 }
 
@@ -7726,7 +7954,10 @@ AudioToGuideResult convert_audio_to_vocal_guide_layer(
             double prev_end = prev_sy.p_center_beat + prev_sy.duration_beats;
             gap_b = dn.start_beat - prev_end;
             double ph_span = (dn.start_beat + dn.duration_beats) - cur_ph.syllables.front().p_center_beat;
-            if (gap_b >= opts.phrase_gap_beats || cur_ph.syllables.size() >= 16 || ph_span > 16.0) {
+            size_t rem_notes = notes.size() - ni;
+            bool soft_len_break = (cur_ph.syllables.size() >= 18 && rem_notes >= 3 && gap_b >= 0.35);
+            bool hard_len_break = (cur_ph.syllables.size() >= 22 && rem_notes >= 3);
+            if (gap_b >= opts.phrase_gap_beats || soft_len_break || hard_len_break || (ph_span > 16.0 && rem_notes >= 3)) {
                 cur_ph.syllables.back().breath_after_beats = static_cast<float>(std::max(0.0, gap_b));
                 start_new_phrase = true;
             }
@@ -7795,7 +8026,27 @@ AudioToGuideResult convert_audio_to_vocal_guide_layer(
         res.layer.phrases.push_back(std::move(cur_ph));
     }
 
+    // Merge tiny trailing 1-syllable orphan phrase into previous phrase ONLY if not separated by a real breath gap
+    if (res.layer.phrases.size() >= 2 && res.layer.phrases.back().syllables.size() <= 1) {
+        auto& prev_p = res.layer.phrases[res.layer.phrases.size() - 2];
+        auto& last_p = res.layer.phrases.back();
+        if (!prev_p.syllables.empty() && prev_p.syllables.size() < 20 && !last_p.syllables.empty()) {
+            double gap = last_p.syllables.front().p_center_beat -
+                         (prev_p.syllables.back().p_center_beat + prev_p.syllables.back().duration_beats);
+            if (gap < opts.phrase_gap_beats) {
+                int base_w = prev_p.syllables.back().word_idx + 1;
+                for (auto& s : last_p.syllables) {
+                    s.word_idx = base_w++;
+                    prev_p.syllables.push_back(std::move(s));
+                }
+                rebuild_phrase_metadata(prev_p);
+                res.layer.phrases.pop_back();
+            }
+        }
+    }
+
     res.ok = !res.layer.phrases.empty();
+    res.align_engine = "dp";
     res.notes_detected = static_cast<int>(notes.size());
     res.phrases_created = static_cast<int>(res.layer.phrases.size());
     char mb[160];
@@ -7812,6 +8063,159 @@ AudioToGuideResult convert_audio_to_vocal_guide_layer(
     }
     res.message = mb;
     return res;
+}
+
+bool run_optional_ctc_word_aligner(
+    const std::string& wav_path,
+    const VocalLayer& lyrics_source,
+    double start_beat,
+    double bpm,
+    std::vector<ExternalWordTiming>& out_timings,
+    std::string* engine_out)
+{
+    out_timings.clear();
+    if (wav_path.empty() || !std::filesystem::exists(wav_path)) return false;
+
+    // Locate scripts/forced_align_words.py relative to binary or working directory
+    std::filesystem::path script_path;
+    {
+        std::vector<std::filesystem::path> cands;
+        char exe_buf[4096];
+        ssize_t n = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+        if (n > 0) {
+            exe_buf[n] = '\0';
+            std::filesystem::path exe_dir = std::filesystem::path(exe_buf).parent_path();
+            cands.push_back(exe_dir.parent_path() / "scripts" / "forced_align_words.py");
+            cands.push_back(exe_dir / "scripts" / "forced_align_words.py");
+        }
+        cands.push_back(std::filesystem::current_path() / "scripts" / "forced_align_words.py");
+        for (const auto& c : cands) {
+            if (std::filesystem::is_regular_file(c)) {
+                script_path = c;
+                break;
+            }
+        }
+    }
+    if (script_path.empty()) return false;
+
+    // Locate Python interpreter (env override -> sibling AI venv -> system python3)
+    std::string py_bin;
+    {
+        std::vector<std::filesystem::path> py_cands;
+        if (const char* env_p = std::getenv("NOVA_ALIGN_PYTHON"); env_p && *env_p) py_cands.emplace_back(env_p);
+        if (const char* env_p = std::getenv("NOVA_AI_PYTHON"); env_p && *env_p) py_cands.emplace_back(env_p);
+        std::filesystem::path repo_root = script_path.parent_path().parent_path();
+        py_cands.push_back(repo_root.parent_path() / "nova" / ".venv-ai" / "bin" / "python");
+        py_cands.push_back("/usr/bin/python3");
+        for (const auto& pc : py_cands) {
+            if (std::filesystem::is_regular_file(pc) && access(pc.c_str(), X_OK) == 0) {
+                py_bin = pc.string();
+                break;
+            }
+        }
+    }
+    if (py_bin.empty()) return false;
+
+    // Assemble ordered words from existing VocalLayer
+    struct WordReq { std::string word; std::string section; int phrase_idx; };
+    std::vector<WordReq> words;
+    for (int pi = 0; pi < static_cast<int>(lyrics_source.phrases.size()); ++pi) {
+        const auto& ph = lyrics_source.phrases[static_cast<size_t>(pi)];
+        auto spans = assemble_choir_phrase_words(ph);
+        for (const auto& sp : spans) {
+            if (!sp.display_word.empty()) {
+                words.push_back({sp.display_word, ph.section.empty() ? "verse" : ph.section, pi});
+            }
+        }
+    }
+    if (words.empty()) return false;
+
+    // Write temporary words JSON file
+    std::string tmp_in = "/tmp/nova-align-ctc-words-" + std::to_string(getpid()) + "-" +
+                         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".json";
+    {
+        std::ofstream ofs(tmp_in);
+        if (!ofs) return false;
+        ofs << "{\"words\":[";
+        for (size_t i = 0; i < words.size(); ++i) {
+            if (i > 0) ofs << ",";
+            ofs << "{\"word\":\"" << json_escape(words[i].word)
+                << "\",\"section\":\"" << json_escape(words[i].section)
+                << "\",\"phrase_idx\":" << words[i].phrase_idx << "}";
+        }
+        ofs << "]}\n";
+    }
+
+    int pipefd[2] = {-1, -1};
+    if (pipe(pipefd) != 0) {
+        std::error_code ec;
+        std::filesystem::remove(tmp_in, ec);
+        return false;
+    }
+
+    char bpm_buf[32], sb_buf[32];
+    std::snprintf(bpm_buf, sizeof(bpm_buf), "%.4f", std::max(40.0, bpm));
+    std::snprintf(sb_buf, sizeof(sb_buf), "%.4f", start_beat);
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        close(pipefd[1]);
+        std::string s_script = script_path.string();
+        char* const argv_exec[] = {
+            const_cast<char*>(py_bin.c_str()),
+            const_cast<char*>(s_script.c_str()),
+            const_cast<char*>("--wav"), const_cast<char*>(wav_path.c_str()),
+            const_cast<char*>("--words-json"), const_cast<char*>(tmp_in.c_str()),
+            const_cast<char*>("--bpm"), bpm_buf,
+            const_cast<char*>("--start-beat"), sb_buf,
+            nullptr
+        };
+        execv(py_bin.c_str(), argv_exec);
+        _exit(127);
+    }
+    close(pipefd[1]);
+    std::string stdout_str;
+    if (pid > 0) {
+        char buf[4096];
+        ssize_t r;
+        while ((r = read(pipefd[0], buf, sizeof(buf))) > 0) {
+            stdout_str.append(buf, static_cast<size_t>(r));
+        }
+        int status = 0;
+        waitpid(pid, &status, 0);
+    }
+    close(pipefd[0]);
+    {
+        std::error_code ec;
+        std::filesystem::remove(tmp_in, ec);
+    }
+
+    // Parse last JSON line from stdout
+    size_t lpos = stdout_str.rfind('{');
+    if (lpos == std::string::npos) return false;
+    std::string json_line = stdout_str.substr(lpos);
+    JsonParser jp{json_line, 0};
+    JsonVal root;
+    if (!jp.parse_val(root) || root.type != JsonVal::Object) return false;
+    if (!root.boolean("ok", false)) return false;
+    if (engine_out) *engine_out = root.str("engine", "mms_fa");
+
+    if (const JsonVal* arr = root.get("words"); arr && arr->type == JsonVal::Array) {
+        out_timings.reserve(arr->arr.size());
+        for (const auto& wv : arr->arr) {
+            if (wv.type != JsonVal::Object) continue;
+            ExternalWordTiming et;
+            et.word = wv.str("word");
+            et.start_beat = wv.num("start_beat", start_beat);
+            et.end_beat = wv.num("end_beat", et.start_beat + 0.25);
+            et.section = wv.str("section", "verse");
+            et.phrase_idx = static_cast<int>(wv.num("phrase_idx", -1.0));
+            if (!et.word.empty()) out_timings.push_back(std::move(et));
+        }
+    }
+    return !out_timings.empty();
 }
 
 // ---------------------------------------------------------------------------

@@ -44,7 +44,7 @@ _HELP_TEXT = """Usage: nova-align [command] [options]
 Commands:
   (no args)                      Launch NOVA Align GUI workbench
   status                         Query running app + NOVAAlign.clap status
-  guide <get|set|select|patch|upsert-var|upsert-layer> ...
+  guide <get|set|select|patch|from-audio|upsert-var|upsert-layer> ...
   audit <get|set> ...            Read or push PhraseAuditOverlay JSON
   preclean <wav...> [--denoise] [--out-dir DIR] [--quality high|highest] [--device auto|cuda|cpu]
                                  Offline MIT Stem Fission dereverb-v1-Large vocal pre-clean
@@ -1003,6 +1003,44 @@ def handle_guide(rest: list[str]) -> int:
                 i += 1
         res = send_clap_or_app(payload)
         print(json.dumps(res or {"ok": False, "error": "no live NOVAAlign target"}))
+        return 0 if (res and res.get("ok")) else 1
+
+    if sub == "from-audio":
+        payload = {"cmd": "guide.from_audio", "keep_lyrics": True, "snap_to_scale": False, "align_lyrics": "auto"}
+        i = 0
+        while i < len(sub_args):
+            a = sub_args[i]
+            if a in ("--start-beat", "--beat") and i + 1 < len(sub_args):
+                payload["start_beat"] = float(sub_args[i + 1])
+                i += 2
+            elif a == "--bpm" and i + 1 < len(sub_args):
+                payload["bpm"] = float(sub_args[i + 1])
+                i += 2
+            elif a == "--keep-lyrics":
+                payload["keep_lyrics"] = True
+                i += 1
+            elif a in ("--hum", "--no-lyrics"):
+                payload["keep_lyrics"] = False
+                i += 1
+            elif a == "--snap-scale":
+                payload["snap_to_scale"] = True
+                i += 1
+            elif a == "--align-lyrics" and i + 1 < len(sub_args):
+                payload["align_lyrics"] = sub_args[i + 1]
+                i += 2
+            elif a in ("--var", "--variation") and i + 1 < len(sub_args):
+                payload["target_variation_id"] = sub_args[i + 1]
+                i += 2
+            elif a == "--take" and i + 1 < len(sub_args):
+                payload["take"] = int(sub_args[i + 1])
+                i += 2
+            elif not a.startswith("-") and "wav_path" not in payload:
+                payload["wav_path"] = str(Path(a).expanduser().resolve())
+                i += 1
+            else:
+                i += 1
+        res = send_app_ipc(payload)
+        print(json.dumps(res or {"ok": False, "error": "nova-align-app not running"}))
         return 0 if (res and res.get("ok")) else 1
 
     if sub in ("upsert-var", "upsert-variation") and sub_args:

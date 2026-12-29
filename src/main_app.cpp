@@ -326,8 +326,11 @@ private:
             std::string wav_path = extract_json_string(raw, "wav_path");
             if (wav_path.empty()) wav_path = extract_json_string(raw, "path");
             double start_beat = extract_json_double(raw, "start_beat", -1.0);
+            double bpm_override = extract_json_double(raw, "bpm", -1.0);
             bool keep_lyrics = extract_json_bool(raw, "keep_lyrics", true);
             bool snap_scale = extract_json_bool(raw, "snap_to_scale", false);
+            std::string align_mode = extract_json_string(raw, "align_lyrics");
+            if (align_mode.empty()) align_mode = "auto";
             std::string target_vid = extract_json_string(raw, "target_variation_id");
             if (target_vid.empty()) target_vid = extract_json_string(raw, "variation_id");
             int take_idx = extract_json_int(raw, "take", -1);
@@ -340,8 +343,14 @@ private:
                 }
             }
 
-            AudioToGuideResult res;
-            std::string resolved_vid;
+            // Snapshot audio/lyrics & session parameters under a brief lock, then run any optional external CTC aligner OUTSIDE mtx_!
+            VocalLayer existing_lead_copy;
+            bool has_existing_lead = false;
+            double eff_start_beat = start_beat;
+            double eff_bpm = 128.0;
+            int32_t eff_key = 0;
+            int32_t eff_scale = SCALE_MINOR;
+            std::string ctc_wav_path = wav_path;
             {
                 std::lock_guard<std::mutex> lk(mtx_);
                 if (audio_buf.empty()) {
@@ -360,60 +369,111 @@ private:
                     }
                     if (pick >= 0 && pick < static_cast<int>(sess_.takes.size())) {
                         audio_buf = sess_.takes[static_cast<size_t>(pick)].raw_audio;
-                        if (start_beat < 0.0) start_beat = sess_.timeline_start_beat;
+                        if (ctc_wav_path.empty()) ctc_wav_path = sess_.takes[static_cast<size_t>(pick)].source_wav_path;
+                        if (eff_start_beat < 0.0) eff_start_beat = sess_.timeline_start_beat;
                     }
                 }
-                if (audio_buf.empty()) {
-                    return "{\"ok\":false,\"error\":\"no_audio_source\"}\n";
+                if (eff_start_beat < 0.0) eff_start_beat = sess_.timeline_start_beat;
+                eff_bpm = (bpm_override > 20.0) ? bpm_override : std::max(40.0, sess_.bpm);
+                eff_key = sess_.key_root_pc;
+                eff_scale = sess_.scale_kind;
+                if (keep_lyrics) {
+                    std::string lookup_vid = target_vid.empty() ? sess_.vocal_guide.active_variation_id : target_vid;
+                    if (const VocalLayer* el = sess_.vocal_guide.find_layer(lookup_vid, "lead")) {
+                        existing_lead_copy = *el;
+                        has_existing_lead = !existing_lead_copy.phrases.empty();
+                    }
                 }
+            }
+            if (audio_buf.empty()) {
+                return "{\"ok\":false,\"error\":\"no_audio_source\"}\n";
+            }
 
-                AudioToGuideOptions opts;
-                opts.start_beat = (start_beat >= 0.0) ? start_beat : sess_.timeline_start_beat;
-                opts.bpm = std::max(40.0, sess_.bpm);
-                opts.key_root_pc = sess_.key_root_pc;
-                opts.scale_kind = sess_.scale_kind;
-                opts.snap_to_scale = snap_scale;
-                opts.map_existing_lyrics = keep_lyrics;
+            AudioToGuideOptions opts;
+            opts.start_beat = eff_start_beat;
+            opts.bpm = eff_bpm;
+            opts.key_root_pc = eff_key;
+            opts.scale_kind = eff_scale;
+            opts.snap_to_scale = snap_scale;
+            opts.map_existing_lyrics = keep_lyrics;
 
-                std::string lookup_vid = target_vid.empty() ? sess_.vocal_guide.active_variation_id : target_vid;
-                const VocalLayer* existing_lead = keep_lyrics
-                    ? sess_.vocal_guide.find_layer(lookup_vid, "lead")
-                    : nullptr;
-
-                res = convert_audio_to_vocal_guide_layer(audio_buf, opts, existing_lead);
-                if (res.ok) {
-                    VocalVariation* var = nullptr;
-                    if (!target_vid.empty()) {
-                        for (auto& v : sess_.vocal_guide.variations) {
-                            if (v.id == target_vid) { var = &v; break; }
-                        }
-                    } else {
-                        var = sess_.vocal_guide.active_variation();
+            // Parse optional caller-supplied word_timings array [{"word":"...","start_beat":...,"end_beat":...}]
+            {
+                std::string wt_sub = extract_json_sub(raw, "word_timings");
+                if (!wt_sub.empty() && wt_sub.front() == '[') {
+                    size_t pos = 0;
+                    while ((pos = wt_sub.find('{', pos)) != std::string::npos) {
+                        size_t end_o = wt_sub.find('}', pos);
+                        if (end_o == std::string::npos) break;
+                        std::string item = wt_sub.substr(pos, end_o - pos + 1);
+                        ExternalWordTiming et;
+                        et.word = extract_json_string(item, "word");
+                        et.start_beat = extract_json_double(item, "start_beat", eff_start_beat);
+                        et.end_beat = extract_json_double(item, "end_beat", et.start_beat + 0.25);
+                        et.section = extract_json_string(item, "section");
+                        et.phrase_idx = extract_json_int(item, "phrase_idx", -1);
+                        if (!et.word.empty()) opts.external_word_timings.push_back(std::move(et));
+                        pos = end_o + 1;
                     }
-                    if (!var) {
-                        VocalVariation nv;
-                        nv.id = target_vid.empty() ? "var_a" : target_vid;
-                        nv.name = "From Audio";
-                        nv.source = "audio:a2m";
-                        sess_.vocal_guide.variations.push_back(std::move(nv));
-                        var = &sess_.vocal_guide.variations.back();
-                    }
-                    bool replaced = false;
-                    for (auto& l : var->layers) {
-                        if (l.id == "lead") {
-                            l = std::move(res.layer);
-                            replaced = true;
-                            break;
-                        }
-                    }
-                    if (!replaced) {
-                        var->layers.insert(var->layers.begin(), std::move(res.layer));
-                    }
-                    sess_.vocal_guide.active_variation_id = var->id;
-                    sess_.vocal_guide.active_layer_id = "lead";
-                    resolved_vid = var->id;
-                    if (ui_) ui_->set_status(res.message);
                 }
+            }
+
+            // Optional local CTC forced alignment (MMS_FA) runs outside mtx_, falling back cleanly to C++ DP!
+            if (keep_lyrics && has_existing_lead && opts.external_word_timings.empty() && align_mode != "dp") {
+                std::string tmp_wav;
+                std::string use_wav = ctc_wav_path;
+                if (use_wav.empty() || !std::filesystem::exists(use_wav)) {
+                    tmp_wav = "/tmp/nova-align-ctc-audio-" + std::to_string(getpid()) + ".wav";
+                    if (save_wav_24bit_48k(tmp_wav, audio_buf)) use_wav = tmp_wav;
+                }
+                if (!use_wav.empty()) {
+                    std::string eng;
+                    run_optional_ctc_word_aligner(use_wav, existing_lead_copy, eff_start_beat, eff_bpm,
+                                                  opts.external_word_timings, &eng);
+                }
+                if (!tmp_wav.empty()) {
+                    std::error_code ec;
+                    std::filesystem::remove(tmp_wav, ec);
+                }
+            }
+
+            // Run DSP transcription outside mtx_ (zero UI/audio lock contention!)
+            AudioToGuideResult res = convert_audio_to_vocal_guide_layer(
+                audio_buf, opts, has_existing_lead ? &existing_lead_copy : nullptr);
+            std::string resolved_vid;
+            if (res.ok) {
+                std::lock_guard<std::mutex> lk(mtx_);
+                VocalVariation* var = nullptr;
+                if (!target_vid.empty()) {
+                    for (auto& v : sess_.vocal_guide.variations) {
+                        if (v.id == target_vid) { var = &v; break; }
+                    }
+                } else {
+                    var = sess_.vocal_guide.active_variation();
+                }
+                if (!var) {
+                    VocalVariation nv;
+                    nv.id = target_vid.empty() ? "var_a" : target_vid;
+                    nv.name = "From Audio";
+                    nv.source = "audio:a2m";
+                    sess_.vocal_guide.variations.push_back(std::move(nv));
+                    var = &sess_.vocal_guide.variations.back();
+                }
+                bool replaced = false;
+                for (auto& l : var->layers) {
+                    if (l.id == "lead") {
+                        l = std::move(res.layer);
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced) {
+                    var->layers.insert(var->layers.begin(), std::move(res.layer));
+                }
+                sess_.vocal_guide.active_variation_id = var->id;
+                sess_.vocal_guide.active_layer_id = "lead";
+                resolved_vid = var->id;
+                if (ui_) ui_->set_status(res.message);
             }
             if (res.ok) push_shm_after_edit();
             std::ostringstream os;
@@ -421,7 +481,8 @@ private:
                << ",\"notes\":" << res.notes_detected
                << ",\"phrases\":" << res.phrases_created
                << ",\"lyrics_mapped\":" << res.lyrics_mapped
-               << ",\"variation_id\":\"" << json_escape(resolved_vid)
+               << ",\"align_engine\":\"" << json_escape(res.align_engine)
+               << "\",\"variation_id\":\"" << json_escape(resolved_vid)
                << "\",\"message\":\"" << json_escape(res.message) << "\"}\n";
             return os.str();
         }

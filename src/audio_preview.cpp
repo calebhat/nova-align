@@ -1683,6 +1683,11 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
     // Prevents unintended doubling when merely viewing 2 Comp / 3 Align / 4 Pitch with unmodified raw takes or RAW bypass!
     auto take_has_active_edits = [](const Take& tk) -> bool {
         if (tk.solo || tk.is_harmony_clone || tk.harmony_mode != HARM_UNISON) return true;
+        if (!tk.is_guide && tk.align_enabled && !tk.dtw_map_src.empty()) return true;
+        if (tk.breath_gain_db < -6.05f || (!tk.is_guide && tk.sibilant_duck_db < -6.05f)) return true;
+        for (const auto& br : tk.breaths) {
+            if (std::fabs(br.gain_db) > 0.05f) return true;
+        }
         if (tk.pitch_correct_pct > 0.5f || tk.pitch_drift_pct > 0.5f) return true;
         if (std::fabs(tk.vibrato_scale_pct - 100.0f) > 0.5f || tk.vib_add_depth_c > 0.5f) return true;
         if (std::fabs(tk.formant_shift_st) > 0.05f || std::fabs(tk.micro_detune_cents) > 0.5f) return true;

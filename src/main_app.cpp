@@ -983,7 +983,7 @@ int main(int argc, char** argv) {
             bool ok = toggle_bitwig_transport(hint, &new_playing, 450);
             if (ok) {
                 if (!new_playing) {
-                    audio.halt_all_playback_on_host_stop();
+                    audio.request_host_stop();
                 } else {
                     audio.pause();
                 }

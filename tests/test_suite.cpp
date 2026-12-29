@@ -3081,15 +3081,30 @@ int main() {
             for (float v : blk_after) pk_after_stop = std::max(pk_after_stop, std::fabs(v));
 
             bool stopped_cleanly = !ae.is_playing() && !ae.is_actively_playing();
+
+            // Also verify off-thread lock-free request_host_stop() silences standalone playback on next audio block!
+            ae.play();
+            float pk_local = 0.0f;
+            for (int b = 0; b < 3; ++b) {
+                ae.render_stereo_block(blk.data(), 1024);
+                for (float v : blk) pk_local = std::max(pk_local, std::fabs(v));
+            }
+            ae.request_host_stop();
+            ae.render_stereo_block(blk_fade.data(), 1024);
+            ae.render_stereo_block(blk_after.data(), 1024);
+            float pk_after_req_stop = 0.0f;
+            for (float v : blk_after) pk_after_req_stop = std::max(pk_after_req_stop, std::fabs(v));
+
             ae.shutdown();
             shm_unlink(shm_id.c_str());
 
             std::ostringstream det;
             det << "pk_playing=" << pk_playing << " tail_after_5ms=" << tail_after_fade
-                << " pk_after_stop=" << pk_after_stop;
+                << " pk_after_stop=" << pk_after_stop << " pk_after_req_stop=" << pk_after_req_stop;
             check_assert(pk_playing > 0.15f && local_cleared_on_host_play && stopped_cleanly &&
-                         tail_after_fade < 1e-5f && pk_after_stop < 1e-6f,
-                         "Bitwig transport stop (1->0) immediately silences Guide Synth & Hear Lead with click-free 5ms fade",
+                         tail_after_fade < 1e-5f && pk_after_stop < 1e-6f &&
+                         pk_local > 0.15f && pk_after_req_stop < 1e-6f,
+                         "Bitwig transport stop (1->0) & lock-free request_host_stop() immediately silence Guide Synth & Hear Lead",
                          det.str());
         }
 

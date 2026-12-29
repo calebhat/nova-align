@@ -619,6 +619,16 @@ bool AudioPreviewEngine::clap_linked() const {
 bool AudioPreviewEngine::bw_playing() const {
     return clap_linked() && shm_->bw_playing.load(std::memory_order_acquire) != 0u;
 }
+void AudioPreviewEngine::request_host_stop() {
+    playing_.store(false, std::memory_order_release);
+    count_in_active_.store(false, std::memory_order_release);
+    count_in_beat_idx_.store(-1, std::memory_order_relaxed);
+    count_in_pending_beats_.store(0, std::memory_order_release);
+    replay_active_.store(false, std::memory_order_release);
+    replaying_take_idx_.store(-1, std::memory_order_relaxed);
+    replay_progress_.store(0.0f, std::memory_order_relaxed);
+    host_stop_requested_.store(true, std::memory_order_release);
+}
 void AudioPreviewEngine::halt_all_playback_on_host_stop() {
     playing_.store(false, std::memory_order_release);
     count_in_active_.store(false, std::memory_order_release);
@@ -1372,10 +1382,10 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
     const bool linked = clap_linked();
     const bool host_playing_now = linked && (shm_->bw_playing.load(std::memory_order_acquire) != 0u);
 
-    // Strict Bitwig Transport-Stop Sync:
-    // Whenever host transport transitions playing: true -> false, IMMEDIATELY silence Guide Synth,
-    // Hear Lead, backing bed, count-in, take replay & blob preview with a click-free 5ms ramp!
-    if (prev_bw_playing_ && !host_playing_now) {
+    // Strict Bitwig Transport-Stop Sync (audio-thread-only state reset & click-free 5ms ramp):
+    // Consumes both live CLAP falling edge (bw_playing: 1 -> 0) and lock-free off-thread request_host_stop()!
+    const bool explicit_stop = host_stop_requested_.exchange(false, std::memory_order_acq_rel);
+    if (explicit_stop || (prev_bw_playing_ && !host_playing_now)) {
         halt_all_playback_on_host_stop();
     }
     prev_bw_playing_ = host_playing_now;

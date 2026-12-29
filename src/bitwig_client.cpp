@@ -731,25 +731,36 @@ SpacebarAction resolve_spacebar_action(bool text_edit_active, bool bitwig_connec
 }
 
 bool query_bitwig_transport_playing(bool& out_playing, int timeout_ms) {
+    auto parse_playing_field = [&](const std::string& body) -> bool {
+        for (const char* key : {"\"playing\"", "\"isPlaying\""}) {
+            size_t p = body.find(key);
+            if (p == std::string::npos) continue;
+            p = body.find(':', p + std::strlen(key));
+            if (p == std::string::npos) continue;
+            ++p;
+            while (p < body.size() && (body[p] == ' ' || body[p] == '\t')) ++p;
+            if (body.compare(p, 4, "true") == 0) {
+                out_playing = true;
+                return true;
+            }
+            if (body.compare(p, 5, "false") == 0) {
+                out_playing = false;
+                return true;
+            }
+        }
+        return false;
+    };
+
     std::string resp;
-    if (!bitwig_rpc("transport.get", "{}", resp, timeout_ms) || resp.empty()) {
-        return false;
-    }
-    if (resp.find("\"error\"") != std::string::npos) {
-        return false;
-    }
-    size_t p = resp.find("\"playing\"");
-    if (p == std::string::npos) return false;
-    p = resp.find(':', p + 9);
-    if (p == std::string::npos) return false;
-    ++p;
-    while (p < resp.size() && (resp[p] == ' ' || resp[p] == '\t')) ++p;
-    if (resp.compare(p, 4, "true") == 0) {
-        out_playing = true;
+    if (bitwig_rpc("transport.get", "{}", resp, timeout_ms) && !resp.empty() &&
+        resp.find("\"error\"") == std::string::npos && parse_playing_field(resp)) {
         return true;
     }
-    if (resp.compare(p, 5, "false") == 0) {
-        out_playing = false;
+
+    // Fallback to Agent Bridge for Bitwig UDP :50701 `status` query when :61172 TCP is unreachable
+    std::string udp_resp;
+    if (bitwig_udp_rpc("status", "{}", udp_resp, timeout_ms) && !udp_resp.empty() &&
+        parse_playing_field(udp_resp)) {
         return true;
     }
     return false;

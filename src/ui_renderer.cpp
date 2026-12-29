@@ -283,7 +283,13 @@ void WorkbenchUI::attach(Session* session, std::mutex* sess_mutex, AudioPreviewE
 }
 
 void WorkbenchUI::set_status(const std::string& msg) {
+    std::lock_guard<std::mutex> lk(status_mutex_);
     status_msg_ = msg;
+}
+
+std::string WorkbenchUI::get_status() const {
+    std::lock_guard<std::mutex> lk(status_mutex_);
+    return status_msg_;
 }
 
 void WorkbenchUI::notify_take_captured(const std::string& summary_toast) {
@@ -5116,7 +5122,7 @@ void WorkbenchUI::render_bottom_bar() {
     draw_line(0, by + 0.5f, static_cast<float>(win_w_), by + 0.5f, COL_BORDER);
 
     float rx = static_cast<float>(win_w_) - 342.0f;
-    std::string fit_status = truncate_to_width(status_msg_, std::max(80.0f, rx - 24.0f), true, false);
+    std::string fit_status = truncate_to_width(get_status(), std::max(80.0f, rx - 24.0f), true, false);
     draw_text(fit_status, 14, by + 8.5f, COL_TEXT_SUB, true, false);
 
     // Right side: CLAP Link badge + Stereo Phase Meter + Smooth-Decay L/R Level Bars

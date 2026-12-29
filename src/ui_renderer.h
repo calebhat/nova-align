@@ -45,6 +45,7 @@ public:
 
     void attach(Session* session, std::mutex* sess_mutex, AudioPreviewEngine* audio);
     void set_status(const std::string& msg);
+    std::string get_status() const;
     void set_on_cue_bitwig_loop(std::function<void(double, double)> cb) { on_cue_bitwig_loop_ = std::move(cb); }
     void set_on_toggle_transport(std::function<void()> cb) { on_toggle_transport_ = std::move(cb); }
     void set_sing_zoom_bars(float bars) { sg_zoom_bars_ = std::clamp(bars, 1.5f, 12.0f); }
@@ -365,6 +366,7 @@ private:
     std::string sg_edit_buf_;
     RectF sg_edit_rect_{};
 
+    mutable std::mutex status_mutex_;
     std::string status_msg_ = "Drag & drop vocal WAVs (Alt+drop for Backing Bed) or click PULL BITWIG.";
     std::unordered_map<std::string, CachedGlyphText> text_cache_;
 

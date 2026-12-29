@@ -99,7 +99,8 @@ public:
     bool is_playing() const { return playing_.load(std::memory_order_relaxed); }
     bool bw_playing() const;
     bool is_actively_playing() const { return is_playing() || bw_playing(); }
-    void halt_all_playback_on_host_stop();
+    // Thread-safe off-audio-thread stop request (consumed lock-free at top of render_stereo_block)
+    void request_host_stop();
     int64_t playhead_sample() const { return playhead_.load(std::memory_order_relaxed); }
     bool loop_enabled() const { return loop_enabled_.load(std::memory_order_relaxed); }
     int64_t loop_start_sample() const { return loop_start_.load(std::memory_order_relaxed); }
@@ -182,6 +183,7 @@ private:
     static void sdl_audio_cb(void* userdata, SDL_AudioStream* stream, int additional_amount, int total_amount);
     bool open_playback_stream_for_name(const std::string& preferred_name);
     void flush_active_capture_locked(double end_beat);
+    void halt_all_playback_on_host_stop(); // Audio-thread-only! Off-thread callers use request_host_stop().
     void process_input_samples_for_capture(const float* samples, int count, double block_beat,
                                            double bpm, uint32_t block_flags);
 
@@ -210,6 +212,7 @@ private:
     // Guide Synth gain (-24..+12 dB), practice speed & pre-roll click state
     std::atomic<float> guide_gain_db_{0.0f};
     std::atomic<bool> guide_gain_override_{false};
+    std::atomic<bool> host_stop_requested_{false};
     bool prev_bw_playing_ = false;
     bool prev_play_active_ = false;
     int stop_fade_samples_ = 0;

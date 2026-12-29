@@ -10,11 +10,13 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <zlib.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -204,11 +206,20 @@ typedef struct {
 } clap_plugin_state_t;
 
 typedef struct {
-    bool can_resize;
+    bool can_resize_horizontally;
+    bool can_resize_vertically;
     bool preserve_aspect_ratio;
     uint32_t aspect_ratio_width;
     uint32_t aspect_ratio_height;
 } clap_gui_resize_hints_t;
+
+typedef struct clap_host_gui {
+    void (*resize_hints_changed)(const clap_host_t* host);
+    bool (*request_resize)(const clap_host_t* host, uint32_t width, uint32_t height);
+    bool (*request_show)(const clap_host_t* host);
+    bool (*request_hide)(const clap_host_t* host);
+    void (*closed)(const clap_host_t* host, bool was_destroyed);
+} clap_host_gui_t;
 
 typedef struct {
     const char* api;
@@ -514,11 +525,13 @@ JVal make_default_v3_state(const std::string& uuid) {
 struct NovaAlignClap;
 std::mutex g_reg_mutex;
 std::atomic<uint32_t> g_next_instance_idx{1u};
+std::atomic<uint64_t> g_last_launch_ns{0u};
 std::vector<NovaAlignClap*> g_live_instances;
 
 struct NovaAlignClap {
     clap_plugin_t plugin{};
     const clap_host_t* host = nullptr;
+    const clap_host_gui_t* host_gui = nullptr;
     uint32_t pid = 0;
     uint32_t instance_idx = 0;
 
@@ -532,6 +545,11 @@ struct NovaAlignClap {
     bool owns_primary_shm = false;
 
     std::atomic<bool> dormant_passthrough{false};
+    std::atomic<uint32_t> in_process{0u};
+    bool gui_created = false;
+    std::atomic<bool> gui_visible{false};
+    std::atomic<bool> app_seen_connected{false};
+    std::atomic<bool> pending_gui_closed_notify{false};
     double active_sample_rate = 48000.0;
 
     std::mutex state_mutex;
@@ -736,38 +754,208 @@ void close_shm(NovaAlignClap* p) {
     p->owns_primary_shm = false;
 }
 
-void launch_or_focus_workbench(NovaAlignClap* p) {
-    bool signaled_existing = false;
-    auto try_focus_shm = [&](AlignSharedSync* s) {
-        if (s && s->app_connected.load(std::memory_order_acquire) != 0u) {
-            uint64_t age = now_ns() - s->app_heartbeat_ns.load(std::memory_order_acquire);
-            if (age < 3'000'000'000ULL) {
-                s->open_window_request.store(1u, std::memory_order_release);
-                signaled_existing = true;
+bool is_shm_app_alive(const AlignSharedSync* s) {
+    if (!s || s->app_connected.load(std::memory_order_acquire) == 0u) return false;
+    uint64_t hb = s->app_heartbeat_ns.load(std::memory_order_acquire);
+    uint64_t now = now_ns();
+    return (now >= hb) && ((now - hb) < 3'000'000'000ULL);
+}
+
+void spawn_detached_workbench(const std::string& bin,
+                              const std::string& shm_name,
+                              const std::string& session_path) {
+    std::vector<std::string> args;
+    args.push_back(bin);
+    if (!shm_name.empty()) {
+        args.push_back("--shm");
+        args.push_back(shm_name);
+    }
+    if (!session_path.empty() && ::access(session_path.c_str(), R_OK) == 0) {
+        args.push_back("--session");
+        args.push_back(session_path);
+    }
+
+    const pid_t pid = ::fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        (void)::setsid();
+        const pid_t grandchild = ::fork();
+        if (grandchild < 0) _exit(1);
+        if (grandchild > 0) _exit(0);
+
+        const int null_fd = ::open("/dev/null", O_RDWR);
+        if (null_fd >= 0) {
+            (void)::dup2(null_fd, STDIN_FILENO);
+            (void)::dup2(null_fd, STDOUT_FILENO);
+            (void)::dup2(null_fd, STDERR_FILENO);
+            if (null_fd > STDERR_FILENO) ::close(null_fd);
+        }
+
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        for (auto& a : args) argv.push_back(a.data());
+        argv.push_back(nullptr);
+        ::execvp(bin.c_str(), argv.data());
+        _exit(127);
+    }
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) break;
+    }
+}
+
+NovaAlignClap* resolve_or_promote_for_gui(NovaAlignClap* p) {
+    if (!p) return nullptr;
+    if (!p->dormant_passthrough.load(std::memory_order_acquire)) {
+        if (!p->shm) open_shm(p);
+        return p;
+    }
+
+    // Explicit user GUI open on a dormant cloned track (e.g. duplicated Live Vocals):
+    // 1. If the active owner already has a live workbench window open, focus that owner.
+    // 2. Otherwise cleanly hand off active ownership (preserving latest inline v3 state
+    //    and transferring SHM + pre-FX mic tap) to the track the user actually opened!
+    NovaAlignClap* owner = nullptr;
+    std::string want_uuid;
+    {
+        std::lock_guard<std::mutex> slk(p->state_mutex);
+        want_uuid = p->session_uuid;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_reg_mutex);
+        for (NovaAlignClap* inst : g_live_instances) {
+            if (!inst || inst == p || inst->dormant_passthrough.load(std::memory_order_acquire)) continue;
+            std::lock_guard<std::mutex> slk(inst->state_mutex);
+            if (!want_uuid.empty() && inst->session_uuid == want_uuid) {
+                owner = inst;
+                break;
+            }
+            if (!owner) owner = inst;
+        }
+    }
+
+    if (owner) {
+        if (is_shm_app_alive(owner->shm) || is_shm_app_alive(owner->legacy_shm)) {
+            return owner;
+        }
+        // Safe RT-thread handoff: mark owner dormant first, wait for any in-flight pl_process
+        // block to finish before unmapping owner->shm, then promote `p` with owner's latest state.
+        owner->dormant_passthrough.store(true, std::memory_order_release);
+        owner->gui_visible.store(false, std::memory_order_release);
+        const uint64_t spin_start = now_ns();
+        while (owner->in_process.load(std::memory_order_acquire) != 0u &&
+               (now_ns() - spin_start) < 20'000'000ULL) {
+            std::this_thread::yield();
+        }
+        {
+            std::scoped_lock slk(owner->state_mutex, p->state_mutex);
+            pull_state_from_one_shm(owner, owner->legacy_shm);
+            pull_state_from_one_shm(owner, owner->shm);
+            if (!owner->inline_state_json.empty()) {
+                p->inline_state_json = owner->inline_state_json;
+            }
+            if (owner->saved_session_path[0] != '\0') {
+                copy_cstr(p->saved_session_path, sizeof(p->saved_session_path),
+                          owner->saved_session_path, sizeof(owner->saved_session_path));
+            }
+            if (!owner->session_uuid.empty()) {
+                p->session_uuid = owner->session_uuid;
             }
         }
+        close_shm(owner);
+        p->dormant_passthrough.store(false, std::memory_order_release);
+        open_shm(p);
+        {
+            std::lock_guard<std::mutex> slk(p->state_mutex);
+            push_state_to_shm_locked(p, true);
+        }
+        return p;
+    }
+
+    // Cross-process sandboxed owner: no in-process owner found, fall back to canonical /nova-align-sync.
+    return nullptr;
+}
+
+void launch_or_focus_workbench(NovaAlignClap* p) {
+    NovaAlignClap* target = resolve_or_promote_for_gui(p);
+    bool signaled_existing = false;
+    auto try_focus_shm = [&](AlignSharedSync* s) {
+        if (is_shm_app_alive(s)) {
+            s->open_window_request.store(1u, std::memory_order_release);
+            signaled_existing = true;
+        }
     };
-    try_focus_shm(p->shm);
-    try_focus_shm(p->legacy_shm);
-    if (signaled_existing) return;
+    if (target) {
+        try_focus_shm(target->shm);
+        try_focus_shm(target->legacy_shm);
+    } else {
+        int lfd = shm_open(ALIGN_SHM_NAME, O_RDWR, 0666);
+        if (lfd >= 0) {
+            void* m = mmap(nullptr, sizeof(AlignSharedSync), PROT_READ | PROT_WRITE, MAP_SHARED, lfd, 0);
+            if (m != MAP_FAILED) {
+                auto* s = static_cast<AlignSharedSync*>(m);
+                if (s->magic == ALIGN_SHM_MAGIC && s->version == ALIGN_SHM_VERSION) {
+                    try_focus_shm(s);
+                }
+                munmap(m, sizeof(AlignSharedSync));
+            }
+            close(lfd);
+        }
+    }
+    if (signaled_existing) {
+        if (target) {
+            target->gui_visible.store(true, std::memory_order_release);
+            target->app_seen_connected.store(true, std::memory_order_release);
+        }
+        return;
+    }
+
+    // Debounce rapid duplicate launch triggers (e.g. host calling create+show or rapid double-click)
+    const uint64_t now = now_ns();
+    const uint64_t prev = g_last_launch_ns.load(std::memory_order_acquire);
+    if (prev != 0u && now >= prev && (now - prev) < 1'500'000'000ULL) {
+        return;
+    }
+    g_last_launch_ns.store(now, std::memory_order_release);
+
+    // Clear any stale close/focus request before spawning a fresh workbench process
+    if (target) {
+        if (target->shm) target->shm->open_window_request.store(0u, std::memory_order_release);
+        if (target->legacy_shm) target->legacy_shm->open_window_request.store(0u, std::memory_order_release);
+        target->gui_visible.store(true, std::memory_order_release);
+        target->app_seen_connected.store(false, std::memory_order_release);
+    }
 
     const char* env_bin = std::getenv("NOVA_ALIGN_APP_BIN");
     const char* home = std::getenv("HOME");
-    std::string bin = env_bin ? env_bin
-                              : (home ? (std::string(home) + "/.local/bin/nova-align-app") : "nova-align-app");
-    std::string cmd = "\"" + bin + "\"";
-    if (!p->shm_name.empty()) {
-        cmd += " --shm \"" + p->shm_name + "\"";
-    }
-    {
-        std::lock_guard<std::mutex> slk(p->state_mutex);
-        if (p->saved_session_path[0] != '\0') {
-            cmd += " --session \"" + std::string(p->saved_session_path) + "\"";
+    std::string bin = (env_bin && env_bin[0] != '\0')
+                          ? std::string(env_bin)
+                          : (home ? (std::string(home) + "/.local/bin/nova-align-app") : "nova-align-app");
+    std::string shm_arg = (target && !target->shm_name.empty()) ? target->shm_name : std::string(ALIGN_SHM_NAME);
+    std::string sess_arg;
+    NovaAlignClap* state_src = target ? target : p;
+    if (state_src) {
+        std::lock_guard<std::mutex> slk(state_src->state_mutex);
+        if (state_src->saved_session_path[0] != '\0') {
+            sess_arg = state_src->saved_session_path;
         }
     }
-    cmd += " >/dev/null 2>&1 &";
-    int rc = std::system(cmd.c_str());
-    (void)rc;
+    spawn_detached_workbench(bin, shm_arg, sess_arg);
+}
+
+void close_workbench_if_open(NovaAlignClap* p) {
+    if (!p) return;
+    p->gui_visible.store(false, std::memory_order_release);
+    p->app_seen_connected.store(false, std::memory_order_release);
+    p->pending_gui_closed_notify.store(false, std::memory_order_release);
+    g_last_launch_ns.store(0u, std::memory_order_release);
+    auto request_close = [&](AlignSharedSync* s) {
+        if (is_shm_app_alive(s)) {
+            s->open_window_request.store(2u, std::memory_order_release);
+        }
+    };
+    request_close(p->shm);
+    request_close(p->legacy_shm);
 }
 
 // ---------------------------------------------------------------------------
@@ -1129,6 +1317,24 @@ void ipc_thread_loop(NovaAlignClap* p) {
         pfd.fd = p->ipc_fd;
         pfd.events = POLLIN;
         int rc = poll(&pfd, 1, 50);
+
+        // Keep Bitwig's floating window toggle button synchronized if the user closes
+        // nova-align-app directly (via OS window close / Super+W) instead of Bitwig's button.
+        if (p->gui_visible.load(std::memory_order_acquire) &&
+            !p->dormant_passthrough.load(std::memory_order_acquire)) {
+            const bool alive = is_shm_app_alive(p->shm) || is_shm_app_alive(p->legacy_shm);
+            if (alive) {
+                p->app_seen_connected.store(true, std::memory_order_release);
+            } else if (p->app_seen_connected.exchange(false, std::memory_order_acq_rel)) {
+                p->gui_visible.store(false, std::memory_order_release);
+                g_last_launch_ns.store(0u, std::memory_order_release);
+                if (p->host && p->host->request_callback && p->host_gui && p->host_gui->closed) {
+                    p->pending_gui_closed_notify.store(true, std::memory_order_release);
+                    p->host->request_callback(p->host);
+                }
+            }
+        }
+
         if (rc <= 0 || !(pfd.revents & POLLIN)) continue;
 
         int cfd = accept(p->ipc_fd, nullptr, nullptr);
@@ -1390,26 +1596,35 @@ static const clap_plugin_state_t g_ext_state = {st_save, st_load};
 
 // --- Floating GUI Extension (clicks in Bitwig launch/focus native GPU workbench!) ---
 bool gui_is_api_supported(const clap_plugin_t*, const char* api, bool is_floating) {
-    return is_floating && api && (std::strcmp(api, "x11") == 0 || std::strcmp(api, "wayland") == 0);
+    if (!is_floating) return false;
+    if (!api || api[0] == '\0') return true;
+    return std::strcmp(api, "x11") == 0 || std::strcmp(api, "wayland") == 0;
 }
 bool gui_get_preferred_api(const clap_plugin_t*, const char** api, bool* is_floating) {
+    if (!api || !is_floating) return false;
     *api = "x11";
     *is_floating = true;
     return true;
 }
-bool gui_create(const clap_plugin_t* plugin, const char*, bool is_floating) {
-    if (!is_floating) return false;
-    auto* p = static_cast<NovaAlignClap*>(plugin->plugin_data);
-    if (p && !p->dormant_passthrough.load(std::memory_order_acquire)) launch_or_focus_workbench(p);
+bool gui_create(const clap_plugin_t* plugin, const char* api, bool is_floating) {
+    auto* p = plugin ? static_cast<NovaAlignClap*>(plugin->plugin_data) : nullptr;
+    if (!p || !gui_is_api_supported(plugin, api, is_floating)) return false;
+    p->gui_created = true;
     return true;
 }
-void gui_destroy(const clap_plugin_t*) {}
+void gui_destroy(const clap_plugin_t* plugin) {
+    if (auto* p = plugin ? static_cast<NovaAlignClap*>(plugin->plugin_data) : nullptr) {
+        p->gui_created = false;
+        close_workbench_if_open(p);
+    }
+}
 bool gui_set_scale(const clap_plugin_t*, double) { return true; }
 bool gui_get_size(const clap_plugin_t*, uint32_t* w, uint32_t* h) { *w = 1440; *h = 860; return true; }
 bool gui_can_resize(const clap_plugin_t*) { return true; }
 bool gui_get_resize_hints(const clap_plugin_t*, clap_gui_resize_hints_t* hints) {
     if (!hints) return false;
-    hints->can_resize = true;
+    hints->can_resize_horizontally = true;
+    hints->can_resize_vertically = true;
     hints->preserve_aspect_ratio = false;
     hints->aspect_ratio_width = 16;
     hints->aspect_ratio_height = 9;
@@ -1421,11 +1636,17 @@ bool gui_set_parent(const clap_plugin_t*, const clap_window_t*) { return false; 
 bool gui_set_transient(const clap_plugin_t*, const clap_window_t*) { return true; }
 void gui_suggest_title(const clap_plugin_t*, const char*) {}
 bool gui_show(const clap_plugin_t* plugin) {
-    auto* p = static_cast<NovaAlignClap*>(plugin->plugin_data);
-    if (p && !p->dormant_passthrough.load(std::memory_order_acquire)) launch_or_focus_workbench(p);
+    auto* p = plugin ? static_cast<NovaAlignClap*>(plugin->plugin_data) : nullptr;
+    if (!p) return false;
+    launch_or_focus_workbench(p);
     return true;
 }
-bool gui_hide(const clap_plugin_t*) { return true; }
+bool gui_hide(const clap_plugin_t* plugin) {
+    if (auto* p = plugin ? static_cast<NovaAlignClap*>(plugin->plugin_data) : nullptr) {
+        close_workbench_if_open(p);
+    }
+    return true;
+}
 static const clap_plugin_gui_t g_ext_gui = {
     gui_is_api_supported, gui_get_preferred_api, gui_create, gui_destroy,
     gui_set_scale, gui_get_size, gui_can_resize, gui_get_resize_hints,
@@ -1439,6 +1660,9 @@ bool pl_init(const clap_plugin_t* plugin) {
     if (!p) return false;
     p->pid = static_cast<uint32_t>(getpid());
     p->instance_idx = g_next_instance_idx.fetch_add(1u, std::memory_order_relaxed);
+    if (p->host && p->host->get_extension) {
+        p->host_gui = static_cast<const clap_host_gui_t*>(p->host->get_extension(p->host, "clap.gui"));
+    }
     {
         std::lock_guard<std::mutex> slk(p->state_mutex);
         if (p->session_uuid.empty()) p->session_uuid = gen_uuid_v4();
@@ -1518,8 +1742,18 @@ clap_process_status pl_process(const clap_plugin_t* plugin, const clap_process_t
     const bool has_audio = (proc->audio_inputs_count > 0 && proc->audio_outputs_count > 0 &&
                             proc->audio_inputs[0].data32 && proc->audio_outputs[0].data32);
 
+    struct InProcessGuard {
+        std::atomic<uint32_t>* cnt = nullptr;
+        explicit InProcessGuard(NovaAlignClap* inst) : cnt(inst ? &inst->in_process : nullptr) {
+            if (cnt) cnt->fetch_add(1u, std::memory_order_acq_rel);
+        }
+        ~InProcessGuard() {
+            if (cnt) cnt->fetch_sub(1u, std::memory_order_release);
+        }
+    } proc_guard(p);
+
     // Dormant Passthrough clone guard: zero SHM touches, pure bit-exact stereo passthrough!
-    if (!p || p->dormant_passthrough.load(std::memory_order_relaxed)) {
+    if (!p || p->dormant_passthrough.load(std::memory_order_acquire)) {
         if (has_audio) {
             const float* in_l = proc->audio_inputs[0].data32[0];
             const float* in_r = (proc->audio_inputs[0].channel_count > 1) ? proc->audio_inputs[0].data32[1] : in_l;
@@ -1673,7 +1907,16 @@ const void* pl_get_extension(const clap_plugin_t*, const char* id) {
     if (std::strcmp(id, "clap.gui") == 0) return &g_ext_gui;
     return nullptr;
 }
-void pl_on_main_thread(const clap_plugin_t*) {}
+void pl_on_main_thread(const clap_plugin_t* plugin) {
+    auto* p = plugin ? static_cast<NovaAlignClap*>(plugin->plugin_data) : nullptr;
+    if (!p) return;
+    if (p->pending_gui_closed_notify.exchange(false, std::memory_order_acq_rel)) {
+        p->gui_created = false;
+        if (p->host && p->host_gui && p->host_gui->closed) {
+            p->host_gui->closed(p->host, false);
+        }
+    }
+}
 
 static const char* const g_features[] = {"audio-effect", "utility", "pitch-correction", "mixing", nullptr};
 

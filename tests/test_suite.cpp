@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -32,6 +33,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace nova_align;
@@ -2148,6 +2150,74 @@ int main() {
                                                                     shm->clap_instance_idx.load() + 1u);
                         auto r2 = send_unix_qa(sock2, "{\"cmd\":\"get_info\"}");
                         clone_guard_ok = sv && ld2 && r2.find("\"dormant\":true") != std::string::npos;
+
+                        // Dormant clone GUI handoff + single-spawn regression test:
+                        // Clicking View on a duplicated track (`pl2`, dormant:true) must promote `pl2`,
+                        // demote idle `pl1`, preserve state, and spawn the workbench ONCE across create+show!
+                        bool dormant_gui_ok = false;
+                        if (clone_guard_ok && pl2) {
+                            struct qa_clap_gui_t {
+                                bool (*is_api_supported)(const qa_clap_plugin_t*, const char*, bool);
+                                bool (*get_preferred_api)(const qa_clap_plugin_t*, const char**, bool*);
+                                bool (*create)(const qa_clap_plugin_t*, const char*, bool);
+                                void (*destroy)(const qa_clap_plugin_t*);
+                                bool (*set_scale)(const qa_clap_plugin_t*, double);
+                                bool (*get_size)(const qa_clap_plugin_t*, uint32_t*, uint32_t*);
+                                bool (*can_resize)(const qa_clap_plugin_t*);
+                                bool (*get_resize_hints)(const qa_clap_plugin_t*, void*);
+                                bool (*adjust_size)(const qa_clap_plugin_t*, uint32_t*, uint32_t*);
+                                bool (*set_size)(const qa_clap_plugin_t*, uint32_t, uint32_t);
+                                bool (*set_parent)(const qa_clap_plugin_t*, const void*);
+                                bool (*set_transient)(const qa_clap_plugin_t*, const void*);
+                                void (*suggest_title)(const qa_clap_plugin_t*, const char*);
+                                bool (*show)(const qa_clap_plugin_t*);
+                                bool (*hide)(const qa_clap_plugin_t*);
+                            };
+                            const std::string stub_bin = "/tmp/nova-align-qa-gui-stub.sh";
+                            const std::string stub_log = "/tmp/nova-align-qa-gui-stub.log";
+                            std::filesystem::remove(stub_log);
+                            {
+                                std::ofstream sf(stub_bin);
+                                sf << "#!/bin/sh\necho \"$@\" >> \"" << stub_log << "\"\n";
+                            }
+                            ::chmod(stub_bin.c_str(), 0755);
+                            ::setenv("NOVA_ALIGN_APP_BIN", stub_bin.c_str(), 1);
+
+                            auto* gui2 = static_cast<const qa_clap_gui_t*>(pl2->get_extension(pl2, "clap.gui"));
+                            bool cr = gui2 && gui2->create(pl2, "x11", true);
+                            bool sh = gui2 && gui2->show(pl2);
+                            // Wait briefly for detached stub script to write its single line
+                            for (int wi = 0; wi < 40 && !std::filesystem::exists(stub_log); ++wi) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                            int spawn_lines = 0;
+                            std::string first_line;
+                            {
+                                std::ifstream lf(stub_log);
+                                std::string ln;
+                                while (std::getline(lf, ln)) {
+                                    if (first_line.empty()) first_line = ln;
+                                    ++spawn_lines;
+                                }
+                            }
+                            auto r2_after = send_unix_qa(sock2, "{\"cmd\":\"get_info\"}");
+                            auto r1_after = send_unix_qa(sock1, "{\"cmd\":\"get_info\"}");
+                            if (gui2) {
+                                gui2->hide(pl2);
+                                gui2->destroy(pl2);
+                            }
+                            ::unsetenv("NOVA_ALIGN_APP_BIN");
+                            std::filesystem::remove(stub_bin);
+                            std::filesystem::remove(stub_log);
+                            dormant_gui_ok = cr && sh && (spawn_lines == 1) &&
+                                             (first_line.find("--shm /nova-align-sync-") != std::string::npos) &&
+                                             (r2_after.find("\"dormant\":false") != std::string::npos) &&
+                                             (r1_after.find("\"dormant\":true") != std::string::npos);
+                        }
+                        check_assert(dormant_gui_ok,
+                                     "CLAP v2 dormant clone GUI open promotes track cleanly & spawns workbench once");
+
                         if (pl2) pl2->destroy(pl2);
                         clone_guard_ok = clone_guard_ok && !std::filesystem::exists(sock2);
                     }

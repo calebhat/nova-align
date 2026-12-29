@@ -1229,8 +1229,13 @@ int main(int argc, char** argv) {
         // Poll CLAP->App pre-FX input ring & sync SingGuide active flag every frame
         audio.poll_clap_input_ring();
         if (auto* shm = audio.shared_sync()) {
-            if (shm->open_window_request.exchange(0u) != 0u) {
+            uint32_t win_req = shm->open_window_request.exchange(0u);
+            if (win_req == 1u) {
                 SDL_RaiseWindow(ui.window());
+            } else if (win_req == 2u) {
+                SDL_Event quit_ev{};
+                quit_ev.type = SDL_EVENT_QUIT;
+                SDL_PushEvent(&quit_ev);
             }
             bool sg_now = false;
             {

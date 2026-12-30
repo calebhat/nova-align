@@ -46,7 +46,8 @@ NOVA Align brings consonant-protected multi-take transient alignment, interactiv
 
 ### Workflow, Bitwig Studio 6 & CLAP 1.2 Bridge
 - **Drag-and-Drop + Backing Bed**: Drop WAV/FLAC/AIFF files directly onto the window (`Alt+drop` or `+ BED` loads a muted-from-export instrumental reference track).
-- **CLAP 1.2 Transport & Audio Bridge (`NOVAAlign.clap`)**: Syncs Bitwig transport, tempo, song position, project state, and Vocal Bus audio over lock-free POSIX shared memory (`/dev/shm/nova-align-sync`).
+- **CLAP 1.2 Transport, Parameters & Audio Bridge (`NOVAAlign.clap`)**: Syncs Bitwig transport, tempo, song position, project state, and Vocal Bus audio over lock-free multi-writer CAS seqlock POSIX shared memory (`/dev/shm/nova-align-sync`) with `FD_CLOEXEC` / `close_range` descriptor hygiene. Implements `clap.params`, `clap.remote-controls/2`, `clap.latency`, `clap.transport-control/2`, `clap.project-location/2`, and `clap.track-info/1`.
+- **Vocal Surgery CLI (`repair-word` & `belt-harmony`)**: `nova-align repair-word` repairs isolated lyric/pitch/click glitches without re-recording, and `nova-align belt-harmony` turns quiet house-friendly takes into formant-preserved harmony/belt doubles (`+3rd`, `+5th`, `+8va`), with optional local SVC/Vevo2 hooks (`NOVA_SVC_MODEL` / `NOVA_VEVO2_MODEL`) and automatic pure-DSP fallback.
 - **Multi-Clip Punch-In Bitwig Pull & Dual Return Path**: Pulls and composites all unmuted punch-in clips per track, and renders back in 24-bit 48 kHz Raw mode with selectable return behavior:
   - **Replace In-Place (default)**: Mutes original raw clips non-destructively and imports aligned takes onto the exact same Bitwig tracks.
   - **Duplicate Tracks + FX**: Duplicates each source track (preserving all vocal FX layers, sends, and routing) — also used automatically for Harmony Clones and Master Comp.

@@ -493,6 +493,7 @@ private:
     PhraseAuditOverlay pending_redo_overlay_;
     std::string pending_gen_layer_role_;
     std::string pending_remove_layer_id_;
+    std::string belt_interval_ = "+3rd";
     std::vector<std::string> sg_flash_layer_ids_;
     uint64_t sg_flash_until_ms_ = 0;
     std::string pending_output_device_;

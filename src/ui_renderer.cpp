@@ -54,6 +54,155 @@ static void write_file_atomic_ui(const std::string& path, const std::string& bod
     else fs::remove(tmp, ec);
 }
 
+static const char* cli_scale_name(int32_t sk) {
+    switch (sk) {
+        case SCALE_MAJOR: return "major";
+        case SCALE_MINOR: return "minor";
+        case SCALE_HARMONIC_MINOR: return "harmonic_minor";
+        case SCALE_DORIAN: return "dorian";
+        case SCALE_MIXOLYDIAN: return "mixolydian";
+        case SCALE_PENTATONIC_MAJOR: return "pentatonic_major";
+        case SCALE_PENTATONIC_MINOR: return "pentatonic_minor";
+        default: return "chromatic";
+    }
+}
+
+static std::string find_nova_align_cli_path() {
+    if (const char* env_cli = std::getenv("NOVA_ALIGN_CLI")) {
+        if (*env_cli && fs::exists(env_cli)) return std::string(env_cli);
+    }
+    char exe_buf[4096]{};
+    ssize_t n = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (n > 0) {
+        exe_buf[n] = '\0';
+        fs::path exe_dir = fs::path(exe_buf).parent_path();
+        fs::path cand = exe_dir.parent_path() / "cli" / "nova-align";
+        if (fs::is_regular_file(cand)) return cand.string();
+    }
+    if (const char* home = std::getenv("HOME")) {
+        fs::path cand = fs::path(home) / ".local" / "bin" / "nova-align";
+        if (fs::is_regular_file(cand)) return cand.string();
+        fs::path repo_cand = fs::path(home) / "Work" / "nova-align" / "cli" / "nova-align";
+        if (fs::is_regular_file(repo_cand)) return repo_cand.string();
+    }
+    return "nova-align";
+}
+
+static bool json_extract_bool(const std::string& js, const char* key, bool fallback = false) {
+    std::string pat = std::string("\"") + key + "\"";
+    size_t p = js.find(pat);
+    if (p == std::string::npos) return fallback;
+    p = js.find(':', p + pat.size());
+    if (p == std::string::npos) return fallback;
+    ++p;
+    while (p < js.size() && std::isspace(static_cast<unsigned char>(js[p]))) ++p;
+    if (js.compare(p, 4, "true") == 0) return true;
+    if (js.compare(p, 5, "false") == 0) return false;
+    return fallback;
+}
+
+static std::string json_extract_str(const std::string& js, const char* key) {
+    std::string pat = std::string("\"") + key + "\"";
+    size_t p = js.find(pat);
+    if (p == std::string::npos) return "";
+    p = js.find(':', p + pat.size());
+    if (p == std::string::npos) return "";
+    ++p;
+    while (p < js.size() && std::isspace(static_cast<unsigned char>(js[p]))) ++p;
+    if (p >= js.size() || js[p] != '"') return "";
+    ++p;
+    std::string out;
+    while (p < js.size() && js[p] != '"') {
+        if (js[p] == '\\' && p + 1 < js.size()) { ++p; }
+        out.push_back(js[p++]);
+    }
+    return out;
+}
+
+static double json_extract_num(const std::string& js, const char* key, double fallback = 0.0) {
+    std::string pat = std::string("\"") + key + "\"";
+    size_t p = js.find(pat);
+    if (p == std::string::npos) return fallback;
+    p = js.find(':', p + pat.size());
+    if (p == std::string::npos) return fallback;
+    ++p;
+    while (p < js.size() && std::isspace(static_cast<unsigned char>(js[p]))) ++p;
+    char* endp = nullptr;
+    double val = std::strtod(js.c_str() + p, &endp);
+    return (endp && endp != js.c_str() + p) ? val : fallback;
+}
+
+static bool run_nova_align_cli_json(const std::vector<std::string>& args,
+                                    std::atomic<pid_t>& active_pid,
+                                    std::atomic<bool>& cancel_req,
+                                    std::string& stdout_out,
+                                    std::string& stderr_out) {
+    stdout_out.clear();
+    stderr_out.clear();
+    int out_fd[2]{-1, -1};
+    int err_fd[2]{-1, -1};
+    if (::pipe(out_fd) != 0) return false;
+    if (::pipe(err_fd) != 0) {
+        ::close(out_fd[0]);
+        ::close(out_fd[1]);
+        return false;
+    }
+    pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(out_fd[0]); ::close(out_fd[1]);
+        ::close(err_fd[0]); ::close(err_fd[1]);
+        return false;
+    }
+    if (pid == 0) {
+        ::setpgid(0, 0);
+        ::dup2(out_fd[1], STDOUT_FILENO);
+        ::dup2(err_fd[1], STDERR_FILENO);
+        ::close(out_fd[0]); ::close(out_fd[1]);
+        ::close(err_fd[0]); ::close(err_fd[1]);
+        std::vector<char*> cargv;
+        cargv.reserve(args.size() + 2);
+        cargv.push_back(const_cast<char*>("python3"));
+        for (const auto& a : args) cargv.push_back(const_cast<char*>(a.c_str()));
+        cargv.push_back(nullptr);
+        ::execvp("python3", cargv.data());
+        ::_exit(127);
+    }
+    ::close(out_fd[1]);
+    ::close(err_fd[1]);
+    active_pid.store(pid, std::memory_order_release);
+
+    struct pollfd pfds[2]{};
+    pfds[0].fd = out_fd[0]; pfds[0].events = POLLIN;
+    pfds[1].fd = err_fd[0]; pfds[1].events = POLLIN;
+    bool open_out = true, open_err = true;
+    char buf[4096];
+    while (open_out || open_err) {
+        if (cancel_req.load(std::memory_order_acquire)) {
+            ::kill(-pid, SIGTERM);
+            break;
+        }
+        int pr = ::poll(pfds, 2, 100);
+        if (pr < 0) break;
+        if (open_out && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t r = ::read(out_fd[0], buf, sizeof(buf));
+            if (r > 0) stdout_out.append(buf, static_cast<size_t>(r));
+            else { open_out = false; pfds[0].fd = -1; }
+        }
+        if (open_err && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t r = ::read(err_fd[0], buf, sizeof(buf));
+            if (r > 0) stderr_out.append(buf, static_cast<size_t>(r));
+            else { open_err = false; pfds[1].fd = -1; }
+        }
+    }
+    ::close(out_fd[0]);
+    ::close(err_fd[0]);
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    active_pid.store(-1, std::memory_order_release);
+    if (cancel_req.load(std::memory_order_acquire)) return false;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 static const char* snap_beats_label(float v) {
     if (v < -0.01f) return "Auto";
     if (v >= 0.75f) return "1/4";
@@ -4810,6 +4959,44 @@ void WorkbenchUI::render_sidebar() {
             sy += 36.0f;
             draw_transient_snap_control(sy, "pb");
             y += sec3_h + 8.0f;
+
+            // Zero-Re-Record Vocal Surgery & House-Friendly Belt Doubler card (exact 280px fit inside 326px sidebar!)
+            float vs_h = 64.0f;
+            fill_rounded_rect(11.0f, y, outer_w, vs_h, 8.0f, COL_SURFACE);
+            stroke_rounded_rect(11.0f, y, outer_w, vs_h, 8.0f, {COL_CYAN.r, COL_CYAN.g, COL_CYAN.b, 0.42f}, 1.0f);
+            draw_text("VOCAL SURGERY", ix, y + 7.0f, COL_TEXT_DIM, true, true);
+            const char* vs_mode_lbl = (belt_interval_ == "+5th") ? "+5th" : ((belt_interval_ == "+8va") ? "+8va" : "+3rd");
+            draw_text(std::string("Belt: ") + vs_mode_lbl, ix + sw - 54.0f, y + 7.0f, COL_VIOLET, true, false);
+            const float vs_gap = 4.0f;
+            const float vs_pill_w = 25.0f;
+            const float vs_pill_gap = 3.0f;
+            const float vs_pills_total = vs_pill_w * 3.0f + vs_pill_gap * 2.0f; // 81px
+            const float vs_rem = std::max(100.0f, sw - vs_pills_total - vs_gap * 2.0f);
+            const float vs_rw_w = std::floor(vs_rem * 0.58f);
+            const float vs_bh_w = vs_rem - vs_rw_w;
+            RectF rw_btn{ix, y + 26.0f, vs_rw_w, 28.0f};
+            if (draw_button("vs_repair_word", rw_btn, "Repair Word", false, COL_CYAN, true, in_insp)) {
+                pending_action_ = "repair_word";
+            }
+            register_tooltip("vs_rw_tip", rw_btn, "Repair Word",
+                             "Repairs pitch drift, glitches, clicks & sibilance on selected note range (or full take). Uses Vulkan0 SVC/Vevo2 when present, else formant-safe DSP.");
+            RectF bh_btn{ix + vs_rw_w + vs_gap, y + 26.0f, vs_bh_w, 28.0f};
+            if (draw_button("vs_belt_harm", bh_btn, "+ Belt", true, COL_VIOLET, true, in_insp)) {
+                pending_action_ = "belt_harmony";
+            }
+            register_tooltip("vs_bh_tip", bh_btn, "House-Friendly Belt Double",
+                             "Turns a quiet vocal take into a formant-preserved +3rd/+5th/+8va belt harmony clone tucked cleanly under your lead.");
+            const float vs_px0 = ix + vs_rw_w + vs_gap + vs_bh_w + vs_gap;
+            static const char* B_PILLS[3] = {"+3", "+5", "+8"};
+            static const char* B_VALS[3] = {"+3rd", "+5th", "+8va"};
+            for (int bi = 0; bi < 3; ++bi) {
+                RectF pr{vs_px0 + bi * (vs_pill_w + vs_pill_gap), y + 28.0f, vs_pill_w, 24.0f};
+                bool sel = (belt_interval_ == B_VALS[bi]);
+                if (draw_button(std::string("vs_bi_") + std::to_string(bi), pr, B_PILLS[bi], sel, COL_VIOLET, true, in_insp)) {
+                    belt_interval_ = B_VALS[bi];
+                }
+            }
+            y += vs_h + 8.0f;
         }
 
         // Collapsible Advanced Options toggle
@@ -10669,6 +10856,203 @@ void WorkbenchUI::render_frame() {
                         session_->view_mode = ViewMode::PitchBlobs;
                         if (audio_) { audio_->bump_session_audio_gen(); audio_->publish_playback_snapshot(*session_); }
                         set_status("Created Ceiling-Safe Harmony Clone: " + session_->takes.back().name + " (<= F4/G4 safe!)");
+                    };
+                });
+            }
+        } else if (act == "repair_word") {
+            Session snap;
+            int ti = 0;
+            {
+                std::lock_guard<std::mutex> lk(*sess_mutex_);
+                snap = *session_;
+                ti = snap.selected_take_idx >= 0 ? snap.selected_take_idx : 0;
+            }
+            if (ti >= 0 && ti < static_cast<int>(snap.takes.size()) && !snap.takes[static_cast<size_t>(ti)].is_guide) {
+                Take src = snap.takes[static_cast<size_t>(ti)];
+                const int target_id = src.id;
+                const std::string key_str = note_name_pc(snap.key_root_pc);
+                const std::string sc_str = cli_scale_name(snap.scale_kind);
+                double t0 = -1.0, t1 = -1.0;
+                for (const auto& b : src.blobs) {
+                    if (b.selected) {
+                        double bs = static_cast<double>(std::max(0, b.start_frame)) * HOP_SEC;
+                        double be = static_cast<double>(std::max(b.start_frame + 1, b.end_frame)) * HOP_SEC;
+                        t0 = (t0 < 0.0) ? bs : std::min(t0, bs);
+                        t1 = std::max(t1, be);
+                    }
+                }
+                const std::string cli_path = find_nova_align_cli_path();
+                const int32_t rpc = snap.key_root_pc;
+                const int32_t sk = snap.scale_kind;
+                start_async_job("Repairing word in " + src.name, [this, src = std::move(src), target_id, ti, key_str, sc_str, t0, t1, cli_path, rpc, sk](AsyncJobState& job) mutable -> std::function<void()> {
+                    static std::atomic<uint64_t> seq{0};
+                    uint64_t idv = seq.fetch_add(1, std::memory_order_relaxed);
+                    fs::path tmp_in = fs::temp_directory_path() / ("nova-align-rw-in-" + std::to_string(getpid()) + "-" + std::to_string(idv) + ".wav");
+                    fs::path tmp_out = fs::temp_directory_path() / ("nova-align-rw-out-" + std::to_string(getpid()) + "-" + std::to_string(idv) + ".wav");
+                    const auto& buf = !src.rendered_audio.empty() ? src.rendered_audio : src.raw_audio;
+                    std::string err;
+                    if (buf.empty() || !save_wav_24bit_48k(tmp_in.string(), buf, &err)) {
+                        return [this, err]() { set_status("Repair Word failed: no audio buffer (" + err + ")"); };
+                    }
+                    std::vector<std::string> args = {
+                        cli_path, "repair-word",
+                        "--input", tmp_in.string(),
+                        "--output", tmp_out.string(),
+                        "--key", key_str,
+                        "--scale", sc_str,
+                        "--json"
+                    };
+                    if (t0 >= 0.0 && t1 > t0 + 0.01) {
+                        args.push_back("--start");
+                        args.push_back(std::to_string(t0));
+                        args.push_back("--end");
+                        args.push_back(std::to_string(t1));
+                    }
+                    std::string out_js, err_txt;
+                    bool ok = run_nova_align_cli_json(args, job.active_child_pid, job.cancel_requested, out_js, err_txt);
+                    std::vector<float> repaired;
+                    if (ok && json_extract_bool(out_js, "ok", false)) {
+                        ok = load_audio_file_mono_48k(tmp_out.string(), repaired, &err);
+                    } else {
+                        ok = false;
+                    }
+                    std::error_code ec;
+                    fs::remove(tmp_in, ec);
+                    fs::remove(tmp_out, ec);
+                    if (!ok || repaired.empty()) {
+                        std::string why = json_extract_str(out_js, "error");
+                        if (why.empty()) why = !err.empty() ? err : err_txt.substr(0, 120);
+                        return [this, why]() { set_status("Repair Word failed: " + (why.empty() ? "unknown error" : why)); };
+                    }
+                    std::string backend = json_extract_str(out_js, "backend");
+                    int declicked = static_cast<int>(std::llround(json_extract_num(out_js, "declicked_samples", 0.0)));
+                    double pk = json_extract_num(out_js, "peak_dbfs", 0.0);
+                    Take updated = src;
+                    updated.raw_audio = repaired;
+                    updated.rendered_audio = repaired;
+                    updated.sample_count = static_cast<int64_t>(repaired.size());
+                    updated.raw_audio_snap = std::make_shared<const std::vector<float>>(updated.raw_audio);
+                    updated.rendered_audio_snap = std::make_shared<const std::vector<float>>(updated.rendered_audio);
+                    updated.dirty_render = false;
+                    analyze_take(updated, rpc, sk);
+                    update_take_waveform_peaks(updated);
+                    return [this, target_id, ti, backend, declicked, pk, updated = std::move(updated)]() mutable {
+                        std::lock_guard<std::mutex> lk(*sess_mutex_);
+                        for (auto& dt : session_->takes) {
+                            if (dt.id == target_id) {
+                                push_undo_snapshot(ti);
+                                dt.raw_audio = std::move(updated.raw_audio);
+                                dt.rendered_audio = std::move(updated.rendered_audio);
+                                dt.raw_audio_snap = std::move(updated.raw_audio_snap);
+                                dt.rendered_audio_snap = std::move(updated.rendered_audio_snap);
+                                dt.waveform_peaks = std::move(updated.waveform_peaks);
+                                dt.blobs = std::move(updated.blobs);
+                                dt.edited_midi = std::move(updated.edited_midi);
+                                dt.raw_midi = std::move(updated.raw_midi);
+                                dt.smooth_midi = std::move(updated.smooth_midi);
+                                dt.sample_count = updated.sample_count;
+                                dt.dirty_render = false;
+                                if (audio_) { audio_->bump_session_audio_gen(); audio_->publish_playback_snapshot(*session_); }
+                                std::ostringstream ss;
+                                ss << "Repaired word (" << (backend.empty() ? "dsp" : backend)
+                                   << ", declicked " << declicked << ", peak " << std::fixed << std::setprecision(1)
+                                   << pk << " dBFS) — Ctrl+Z to undo.";
+                                set_status(ss.str());
+                                break;
+                            }
+                        }
+                    };
+                });
+            }
+        } else if (act == "belt_harmony") {
+            Session snap;
+            int ti = 0;
+            const std::string iv = belt_interval_;
+            {
+                std::lock_guard<std::mutex> lk(*sess_mutex_);
+                snap = *session_;
+                ti = snap.selected_take_idx >= 0 ? snap.selected_take_idx : 0;
+            }
+            if (ti >= 0 && ti < static_cast<int>(snap.takes.size())) {
+                Take src = snap.takes[static_cast<size_t>(ti)];
+                const std::string key_str = note_name_pc(snap.key_root_pc);
+                const std::string sc_str = cli_scale_name(snap.scale_kind);
+                const std::string cli_path = find_nova_align_cli_path();
+                const int32_t rpc = snap.key_root_pc;
+                const int32_t sk = snap.scale_kind;
+                const std::string proj_dir = snap.project_dir;
+                start_async_job("Creating " + iv + " belt double", [this, src = std::move(src), iv, key_str, sc_str, cli_path, rpc, sk, proj_dir](AsyncJobState& job) mutable -> std::function<void()> {
+                    static std::atomic<uint64_t> seq{0};
+                    uint64_t idv = seq.fetch_add(1, std::memory_order_relaxed);
+                    fs::path tmp_in = fs::temp_directory_path() / ("nova-align-bh-in-" + std::to_string(getpid()) + "-" + std::to_string(idv) + ".wav");
+                    fs::path out_dir = !proj_dir.empty()
+                        ? (fs::path(proj_dir) / "recordings" / "nova-align" / "takes")
+                        : (fs::temp_directory_path() / "nova-align-belt");
+                    std::error_code ec;
+                    fs::create_directories(out_dir, ec);
+                    fs::path out_wav = out_dir / ("belt-" + std::to_string(src.id) + "-" + std::to_string(getpid()) + "-" + std::to_string(idv) + ".wav");
+                    const auto& buf = !src.rendered_audio.empty() ? src.rendered_audio : src.raw_audio;
+                    std::string err;
+                    if (buf.empty() || !save_wav_24bit_48k(tmp_in.string(), buf, &err)) {
+                        return [this, err]() { set_status("Belt Harmony failed: no audio buffer (" + err + ")"); };
+                    }
+                    std::vector<std::string> args = {
+                        cli_path, "belt-harmony",
+                        "--input", tmp_in.string(),
+                        "--output", out_wav.string(),
+                        "--interval", iv,
+                        "--key", key_str,
+                        "--scale", sc_str,
+                        "--json"
+                    };
+                    std::string out_js, err_txt;
+                    bool ok = run_nova_align_cli_json(args, job.active_child_pid, job.cancel_requested, out_js, err_txt);
+                    std::vector<float> belt_audio;
+                    if (ok && json_extract_bool(out_js, "ok", false)) {
+                        ok = load_audio_file_mono_48k(out_wav.string(), belt_audio, &err);
+                    } else {
+                        ok = false;
+                    }
+                    fs::remove(tmp_in, ec);
+                    if (!ok || belt_audio.empty()) {
+                        std::string why = json_extract_str(out_js, "error");
+                        if (why.empty()) why = !err.empty() ? err : err_txt.substr(0, 120);
+                        return [this, why]() { set_status("Belt Harmony failed: " + (why.empty() ? "unknown error" : why)); };
+                    }
+                    std::string backend = json_extract_str(out_js, "backend");
+                    int st = static_cast<int>(std::llround(json_extract_num(out_js, "interval_semitones", 0.0)));
+                    double pk = json_extract_num(out_js, "peak_dbfs", 0.0);
+                    Take created{};
+                    created.name = src.name + " Belt " + iv;
+                    created.source_wav_path = out_wav.string();
+                    created.parent_take_id = src.id;
+                    created.is_harmony_clone = true;
+                    created.is_guide = false;
+                    created.track_mode = TrackMode::VocalMono;
+                    created.pan = (iv == "+3rd") ? -0.35f : ((iv == "+5th") ? 0.35f : 0.0f);
+                    created.gain_db = -1.5f;
+                    created.color_r = 0.68f; created.color_g = 0.42f; created.color_b = 1.0f;
+                    created.timeline_offset_samples = src.timeline_offset_samples;
+                    created.raw_audio = belt_audio;
+                    created.rendered_audio = belt_audio;
+                    created.sample_count = static_cast<int64_t>(belt_audio.size());
+                    created.raw_audio_snap = std::make_shared<const std::vector<float>>(created.raw_audio);
+                    created.rendered_audio_snap = std::make_shared<const std::vector<float>>(created.rendered_audio);
+                    created.dirty_render = false;
+                    analyze_take(created, rpc, sk);
+                    update_take_waveform_peaks(created);
+                    return [this, iv, st, pk, backend, created = std::move(created)]() mutable {
+                        std::lock_guard<std::mutex> lk(*sess_mutex_);
+                        created.id = session_->next_take_id++;
+                        session_->takes.push_back(std::move(created));
+                        session_->selected_take_idx = static_cast<int>(session_->takes.size()) - 1;
+                        session_->view_mode = ViewMode::PitchBlobs;
+                        if (audio_) { audio_->bump_session_audio_gen(); audio_->publish_playback_snapshot(*session_); }
+                        std::ostringstream ss;
+                        ss << "Added " << iv << " Belt Double (+" << st << " st, "
+                           << (backend.empty() ? "dsp" : backend) << ", peak "
+                           << std::fixed << std::setprecision(1) << pk << " dBFS).";
+                        set_status(ss.str());
                     };
                 });
             }

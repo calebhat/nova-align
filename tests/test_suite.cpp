@@ -38,6 +38,45 @@
 
 using namespace nova_align;
 
+namespace {
+
+static std::string resolve_clap_bundle_path() {
+    std::error_code ec;
+    char exe_buf[4096]{};
+    ssize_t n = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (n > 0) {
+        exe_buf[n] = '\0';
+        std::filesystem::path exe_dir = std::filesystem::path(exe_buf).parent_path();
+        std::vector<std::filesystem::path> cands = {
+            exe_dir / "NOVAAlign.clap",
+            exe_dir.parent_path() / "build" / "NOVAAlign.clap",
+        };
+        for (const auto& c : cands) {
+            if (std::filesystem::is_regular_file(c, ec)) return c.string();
+        }
+    }
+    if (std::filesystem::is_regular_file("build/NOVAAlign.clap", ec)) {
+        return "build/NOVAAlign.clap";
+    }
+    if (const char* home = std::getenv("HOME")) {
+        std::filesystem::path c = std::filesystem::path(home) / ".clap" / "NOVAAlign.clap";
+        if (std::filesystem::is_regular_file(c, ec)) return c.string();
+    }
+    return "build/NOVAAlign.clap";
+}
+
+struct ScopedShmUnlink {
+    std::string name;
+    explicit ScopedShmUnlink(std::string n, bool unlink_before = true) : name(std::move(n)) {
+        if (unlink_before && !name.empty()) ::shm_unlink(name.c_str());
+    }
+    ~ScopedShmUnlink() {
+        if (!name.empty()) ::shm_unlink(name.c_str());
+    }
+};
+
+} // namespace
+
 namespace nova_align_priv {
 template <typename Tag, typename Tag::type M>
 struct Access {
@@ -1399,11 +1438,7 @@ int main() {
     // =========================================================================
     std::cout << "\n[GATE 7] CLAP 1.2.0 dlopen Lifecycle, Transport, SHM Audio & State\n";
     {
-        std::string clap_path = "build/NOVAAlign.clap";
-        if (!std::filesystem::exists(clap_path)) {
-            const char* home = std::getenv("HOME");
-            if (home) clap_path = std::string(home) + "/.clap/NOVAAlign.clap";
-        }
+        std::string clap_path = resolve_clap_bundle_path();
         void* handle = dlopen(clap_path.c_str(), RTLD_NOW | RTLD_LOCAL);
         check_assert(handle != nullptr, "dlopen NOVAAlign.clap", clap_path);
         if (handle) {
@@ -2115,7 +2150,7 @@ int main() {
                 return resp;
             };
 
-            std::string clap_path = "build/NOVAAlign.clap";
+            std::string clap_path = resolve_clap_bundle_path();
             void* handle = dlopen(clap_path.c_str(), RTLD_NOW | RTLD_LOCAL);
             if (handle) {
                 auto* entry = reinterpret_cast<const qa_clap_plugin_entry_t*>(dlsym(handle, "clap_entry"));
@@ -2480,7 +2515,7 @@ int main() {
 
         // 11.6 Per-Instance SHM Isolation in NOVAAlign.clap (2 concurrent live instances!)
         {
-            std::string clap_path = "build/NOVAAlign.clap";
+            std::string clap_path = resolve_clap_bundle_path();
             void* handle = dlopen(clap_path.c_str(), RTLD_NOW);
             bool iso_ok = false;
             std::string iso_det;
@@ -2559,6 +2594,8 @@ int main() {
                         };
                         std::string shmA = grab_shm(rA);
                         std::string shmB = grab_shm(rB);
+                        ScopedShmUnlink guardA(shmA, false);
+                        ScopedShmUnlink guardB(shmB, false);
                         bool distinct = !shmA.empty() && !shmB.empty() && shmA != shmB &&
                                         shmA.rfind("/nova-align-sync-", 0) == 0 &&
                                         shmB.rfind("/nova-align-sync-", 0) == 0;
@@ -4545,6 +4582,7 @@ int main() {
         ap_s.vocal_guide.cue_tone_enabled = true;
         ap_s.vocal_guide.cue_tone_mode = "start_note";
         std::mutex ap_m;
+        ScopedShmUnlink c2_shm_guard("/nova-align-sync-c2-qa-unit");
         AudioPreviewEngine ap;
         ap.init(false, "/nova-align-sync-c2-qa-unit");
         ap.attach_session(&ap_s, &ap_m);
@@ -4683,6 +4721,7 @@ int main() {
             s.vocal_guide.variations.push_back(vv);
 
             std::mutex mtx;
+            ScopedShmUnlink c4_shm_guard("/nova-align-sync-c4-qa-unit");
             AudioPreviewEngine eng;
             eng.init(false, "/nova-align-sync-c4-qa-unit");
             eng.attach_session(&s, &mtx);
@@ -4983,6 +5022,7 @@ int main() {
             s.vocal_guide.variations.push_back(vv);
 
             std::mutex mtx;
+            ScopedShmUnlink p3_shm_guard("/nova-align-sync-p3-pll-test");
             AudioPreviewEngine eng;
             eng.init(false, "/nova-align-sync-p3-pll-test");
             eng.attach_session(&s, &mtx);
@@ -6890,12 +6930,13 @@ int main() {
                     return true;
                 }
             };
-            void* handle = dlopen("build/NOVAAlign.clap", RTLD_NOW);
+            std::string clap_path = resolve_clap_bundle_path();
+            void* handle = dlopen(clap_path.c_str(), RTLD_NOW);
             bool ti_ok = false;
             std::string ti_det;
             if (handle) {
                 auto* entry = reinterpret_cast<const qa_clap_plugin_entry_t*>(dlsym(handle, "clap_entry"));
-                if (entry && entry->init("build/NOVAAlign.clap")) {
+                if (entry && entry->init(clap_path.c_str())) {
                     auto* fac = static_cast<const qa_clap_factory_t*>(entry->get_factory("clap.plugin-factory"));
                     qa_clap_host_t host{};
                     host.clap_version = {1, 2, 0};
@@ -7763,13 +7804,14 @@ int main() {
                 return resp;
             };
 
-            void* handle = dlopen("build/NOVAAlign.clap", RTLD_NOW | RTLD_LOCAL);
+            std::string clap_path = resolve_clap_bundle_path();
+            void* handle = dlopen(clap_path.c_str(), RTLD_NOW | RTLD_LOCAL);
             bool ext_ok = false;
             bool fd_clean_ok = false;
             std::string det;
             if (handle) {
                 auto* entry = reinterpret_cast<const qa_clap_plugin_entry_t*>(dlsym(handle, "clap_entry"));
-                if (entry && entry->init("build/NOVAAlign.clap")) {
+                if (entry && entry->init(clap_path.c_str())) {
                     auto* fac = static_cast<const qa_clap_factory_t*>(entry->get_factory("clap.plugin-factory"));
                     qa_clap_host_t host{};
                     host.clap_version = {1, 2, 0};

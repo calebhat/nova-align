@@ -57,6 +57,10 @@ Commands:
   comp-auto [--layer ID]         Run guide-aware phrase auto-comp
   snap-guide [options]           Snap vocal pitch to active guide
   export-layers [options]        Export comped/aligned layers to Bitwig
+  repair-word --input <wav> --output <wav> [--start S] [--end S] [--word TXT] [--key K] [--scale S] [--backend auto|audiocpp|dsp] [--json]
+                                 Zero-re-record lyric/pitch/click vocal surgery (Vulkan0 SVC/Vevo2 or DSP fallback)
+  belt-harmony --input <wav> --output <wav> --interval +3rd|+5th|+8va [--key K] [--scale S] [--drive F] [--presence-db F] [--backend auto|audiocpp|dsp] [--json]
+                                 House-friendly quiet take -> formant-preserved belt/harmony double (Vulkan0 or DSP fallback)
   pull | align | comp | save | export-midi | render
   headless [--dereverb] [--denoise] [app flags...]
                                  Run headless batch alignment (optional offline dereverb pre-clean)
@@ -2007,6 +2011,1198 @@ def handle_audit_audio(rest: list[str]) -> int:
     return 0 if res.get("ok") else 1
 
 
+# ---------------------------------------------------------------------------
+# Zero-Re-Record Vocal Surgery & House-Friendly Belt Harmony Doubler
+# (audiocpp_cli Vulkan0 SoulX-Singer-SVC / Vevo2 hook + deterministic DSP fallback)
+# ---------------------------------------------------------------------------
+
+_NOTE_PC_MAP = {
+    "C": 0, "C#": 1, "DB": 1, "D": 2, "D#": 3, "EB": 3, "E": 4, "FB": 4,
+    "E#": 5, "F": 5, "F#": 6, "GB": 6, "G": 7, "G#": 8, "AB": 8, "A": 9,
+    "A#": 10, "BB": 10, "B": 11, "CB": 11,
+}
+_SCALE_INTERVALS = {
+    "major": (0, 2, 4, 5, 7, 9, 11),
+    "ionian": (0, 2, 4, 5, 7, 9, 11),
+    "minor": (0, 2, 3, 5, 7, 8, 10),
+    "aeolian": (0, 2, 3, 5, 7, 8, 10),
+    "harmonic_minor": (0, 2, 3, 5, 7, 8, 11),
+    "dorian": (0, 2, 3, 5, 7, 9, 10),
+    "mixolydian": (0, 2, 4, 5, 7, 9, 10),
+    "pentatonic_minor": (0, 3, 5, 7, 10),
+    "pentatonic_major": (0, 2, 4, 7, 9),
+    "chromatic": tuple(range(12)),
+}
+
+
+def _default_audiocpp_cli_candidates() -> list[Path]:
+    cands: list[Path] = []
+    nova_root = find_nova_repo_root()
+    if nova_root:
+        cands.append(nova_root / "tools" / "audio.cpp" / "build-vk" / "bin" / "audiocpp_cli")
+    return cands
+
+
+def _default_models_dir_candidates() -> list[Path]:
+    cands: list[Path] = []
+    nova_root = find_nova_repo_root()
+    if nova_root and (nova_root / "models").is_dir():
+        cands.append(nova_root / "models")
+    return cands
+
+
+def _parse_key_and_scale(key_str: str | None, scale_str: str | None = None) -> tuple[int, str, list[int]]:
+    raw = (key_str or "C").strip()
+    sc = (scale_str or "").strip().lower().replace("-", "_").replace(" ", "_")
+    root_tok = raw
+    if not sc:
+        low = raw.lower()
+        if low.endswith(" major") or low.endswith("maj"):
+            sc = "major"
+            root_tok = raw.rsplit(" ", 1)[0] if " " in raw else raw[:-3]
+        elif low.endswith(" minor") or low.endswith("min"):
+            sc = "minor"
+            root_tok = raw.rsplit(" ", 1)[0] if " " in raw else raw[:-3]
+        elif len(raw) >= 2 and raw[-1] == "m" and raw[:-1].upper() in _NOTE_PC_MAP:
+            sc = "minor"
+            root_tok = raw[:-1]
+        else:
+            sc = "minor" if low.endswith("m") else "major"
+    root_tok = root_tok.strip().replace("♭", "b").replace("♯", "#").upper()
+    root_pc = _NOTE_PC_MAP.get(root_tok, 0)
+    if sc not in _SCALE_INTERVALS:
+        sc = "major" if sc.startswith("maj") else "minor"
+    return root_pc, sc, list(_SCALE_INTERVALS[sc])
+
+
+def _note_name_to_midi(note_str: str) -> float | None:
+    s = note_str.strip().replace("♭", "b").replace("♯", "#")
+    if not s:
+        return None
+    if len(s) >= 2 and s[1] in ("b", "B", "#"):
+        name = s[:2].upper()
+        oct_s = s[2:]
+    else:
+        name = s[:1].upper()
+        oct_s = s[1:]
+    pc = _NOTE_PC_MAP.get(name)
+    if pc is None:
+        return None
+    try:
+        octave = int(oct_s)
+    except ValueError:
+        return None
+    return float((octave + 1) * 12 + pc)
+
+
+def _find_audiocpp_cli() -> Path | None:
+    env_cli = os.environ.get("NOVA_AUDIOCPP_CLI", "").strip()
+    if env_cli:
+        p = Path(env_cli).expanduser()
+        if p.is_file() and os.access(p, os.X_OK):
+            return p
+    for cand in _default_audiocpp_cli_candidates():
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    which_cli = shutil.which("audiocpp_cli")
+    return Path(which_cli) if which_cli else None
+
+
+def _pick_gguf_or_dir(base: Path) -> str | None:
+    if not base.exists():
+        return None
+    if base.is_file():
+        if base.suffix.lower() in (".gguf", ".safetensors") and not base.name.endswith(".part"):
+            return str(base.resolve())
+        return None
+    if base.is_dir():
+        ggufs = sorted(
+            p for p in base.rglob("*.gguf")
+            if p.is_file() and not p.name.endswith(".part")
+        )
+        # Prefer Q8_0 for lower VRAM, otherwise F16 / first GGUF
+        for p in ggufs:
+            if "q8_0" in p.name.lower():
+                return str(p.resolve())
+        if ggufs:
+            return str(ggufs[0].resolve())
+        if any(base.glob("*.safetensors")):
+            return str(base.resolve())
+    return None
+
+
+def discover_vocal_surgery_models() -> dict:
+    """Discover real audio.cpp SVC / Vevo2 models without misidentifying unrelated models."""
+    models_roots: list[Path] = []
+    env_dir = os.environ.get("NOVA_MODELS_DIR", "").strip()
+    if env_dir:
+        models_roots.append(Path(env_dir).expanduser())
+    for cand in _default_models_dir_candidates():
+        if cand not in models_roots:
+            models_roots.append(cand)
+
+    svc_model: str | None = None
+    env_svc = os.environ.get("NOVA_SVC_MODEL", "").strip()
+    if env_svc:
+        svc_model = _pick_gguf_or_dir(Path(env_svc).expanduser())
+
+    vevo2_model: str | None = None
+    env_vevo2 = os.environ.get("NOVA_VEVO2_MODEL", "").strip()
+    if env_vevo2:
+        vevo2_model = _pick_gguf_or_dir(Path(env_vevo2).expanduser())
+
+    yingmusic_model: str | None = None
+    for root in models_roots:
+        if not root.is_dir():
+            continue
+        for entry in sorted(root.iterdir()):
+            low = entry.name.lower()
+            if not svc_model and "soulx" in low and "svc" in low:
+                svc_model = _pick_gguf_or_dir(entry)
+            if not vevo2_model and "vevo2" in low:
+                vevo2_model = _pick_gguf_or_dir(entry)
+            if not yingmusic_model and "yingmusic" in low:
+                yingmusic_model = _pick_gguf_or_dir(entry)
+
+    cli_path = _find_audiocpp_cli()
+    return {
+        "audiocpp_cli": str(cli_path) if cli_path else None,
+        "soulx_singer_svc": svc_model,
+        "vevo2": vevo2_model,
+        "yingmusic_singer_plus": yingmusic_model,
+        "models_roots": [str(r) for r in models_roots],
+    }
+
+
+def _read_wav_float(path: Path) -> tuple["object", int, int]:
+    """Read PCM16/24/32 or IEEE float32 WAV into float32 array shape (frames, channels)."""
+    import numpy as np
+    import struct
+
+    raw_bytes = path.read_bytes()
+    if len(raw_bytes) < 44 or raw_bytes[:4] != b"RIFF" or raw_bytes[8:12] != b"WAVE":
+        raise ValueError(f"Unsupported or invalid WAV file: {path}")
+
+    pos = 12
+    fmt_tag = 1
+    channels = 1
+    sr = 48000
+    bits = 16
+    data_chunk = b""
+    while pos + 8 <= len(raw_bytes):
+        cid = raw_bytes[pos:pos + 4]
+        csz = struct.unpack_from("<I", raw_bytes, pos + 4)[0]
+        pos += 8
+        cbody = raw_bytes[pos:pos + csz]
+        pos += csz + (csz & 1)
+        if cid == b"fmt " and len(cbody) >= 16:
+            fmt_tag, channels, sr, _, _, bits = struct.unpack_from("<HHIIHH", cbody, 0)
+            if fmt_tag == 0xFFFE and len(cbody) >= 40:
+                subfmt = struct.unpack_from("<H", cbody, 24)[0]
+                fmt_tag = subfmt
+        elif cid == b"data":
+            data_chunk = cbody
+            break
+
+    if not data_chunk or channels < 1 or sr < 1:
+        raise ValueError(f"WAV missing audio data chunk: {path}")
+
+    if fmt_tag == 3 and bits == 32:
+        arr = np.frombuffer(data_chunk, dtype="<f4").astype(np.float32)
+        sampwidth = 4
+    elif fmt_tag == 3 and bits == 64:
+        arr = np.frombuffer(data_chunk, dtype="<f8").astype(np.float32)
+        sampwidth = 4
+    elif bits == 16:
+        arr = np.frombuffer(data_chunk, dtype="<i2").astype(np.float32) / 32768.0
+        sampwidth = 2
+    elif bits == 24:
+        b = np.frombuffer(data_chunk, dtype=np.uint8)
+        n = (len(b) // 3) * 3
+        triplets = b[:n].reshape(-1, 3).astype(np.int32)
+        vals = triplets[:, 0] | (triplets[:, 1] << 8) | (triplets[:, 2] << 16)
+        vals = np.where(vals >= 0x800000, vals - 0x1000000, vals)
+        arr = vals.astype(np.float32) / 8388608.0
+        sampwidth = 3
+    elif bits == 32:
+        arr = np.frombuffer(data_chunk, dtype="<i4").astype(np.float32) / 2147483648.0
+        sampwidth = 4
+    elif bits == 8:
+        arr = (np.frombuffer(data_chunk, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        sampwidth = 2
+    else:
+        raise ValueError(f"Unsupported WAV format tag={fmt_tag} bits={bits}: {path}")
+
+    nframes = (len(arr) // channels)
+    arr = arr[:nframes * channels].reshape(nframes, channels)
+    return np.ascontiguousarray(arr, dtype=np.float32), int(sr), int(sampwidth)
+
+
+def _write_wav_float(path: Path, audio: "object", sr: int, sampwidth: int = 3) -> None:
+    """Write float32 array shape (frames, channels) as clean PCM16 or PCM24 WAV."""
+    import numpy as np
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    x = np.asarray(audio, dtype=np.float32)
+    if x.ndim == 1:
+        x = x[:, None]
+    x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+    x = np.clip(x, -1.0, 1.0)
+    ch = int(x.shape[1])
+    sw = 3 if sampwidth >= 3 else 2
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(ch)
+        wf.setsampwidth(sw)
+        wf.setframerate(int(sr))
+        if sw == 2:
+            pcm = np.round(x * 32767.0).astype("<i2")
+            wf.writeframes(pcm.tobytes())
+        else:
+            vals = np.round(x * 8388607.0).astype(np.int32)
+            vals = np.clip(vals, -8388608, 8388607)
+            u = vals.reshape(-1) & 0xFFFFFF
+            out = np.empty((u.shape[0], 3), dtype=np.uint8)
+            out[:, 0] = (u & 0xFF).astype(np.uint8)
+            out[:, 1] = ((u >> 8) & 0xFF).astype(np.uint8)
+            out[:, 2] = ((u >> 16) & 0xFF).astype(np.uint8)
+            wf.writeframes(out.tobytes())
+
+
+def _measure_audio_metrics(audio: "object", sr: int) -> dict:
+    import numpy as np
+
+    x = np.asarray(audio, dtype=np.float32)
+    if x.size == 0:
+        return {"peak_dbfs": -120.0, "rms_dbfs": -120.0, "lufs_approx": -120.0, "clipped_samples": 0}
+    mono = np.mean(x, axis=1) if x.ndim == 2 else x
+    peak = float(np.max(np.abs(x)))
+    rms = float(np.sqrt(np.mean(np.square(x), dtype=np.float64)))
+    peak_db = 20.0 * math.log10(max(peak, 1e-6))
+    rms_db = 20.0 * math.log10(max(rms, 1e-6))
+    # Lightweight K-weighted gated loudness approximation (BS.1770-style HPF + +4 dB high-shelf)
+    freqs = np.fft.rfftfreq(max(2, len(mono)), d=1.0 / max(1, sr))
+    spec = np.fft.rfft(mono.astype(np.float64))
+    hpf = 1.0 / np.sqrt(1.0 + (38.0 / np.maximum(freqs, 1.0)) ** 4)
+    shelf = 1.0 + 0.58 * (freqs ** 2) / (freqs ** 2 + 1680.0 ** 2)
+    kw = np.fft.irfft(spec * hpf * shelf, n=len(mono))
+    blk = max(1, int(0.4 * sr))
+    step = max(1, blk // 4)
+    if len(kw) >= blk:
+        energies = []
+        for s in range(0, len(kw) - blk + 1, step):
+            e = float(np.mean(kw[s:s + blk] ** 2))
+            if e > 1e-7:
+                energies.append(e)
+        if energies:
+            abs_gate = [e for e in energies if (-0.691 + 10.0 * math.log10(e)) > -70.0]
+            if abs_gate:
+                rel_thr = (-0.691 + 10.0 * math.log10(float(np.mean(abs_gate)))) - 10.0
+                gated = [e for e in abs_gate if (-0.691 + 10.0 * math.log10(e)) >= rel_thr]
+                use_e = float(np.mean(gated if gated else abs_gate))
+                lufs = -0.691 + 10.0 * math.log10(max(use_e, 1e-12))
+            else:
+                lufs = rms_db - 0.691
+        else:
+            lufs = rms_db - 0.691
+    else:
+        lufs = -0.691 + 10.0 * math.log10(max(float(np.mean(kw ** 2)), 1e-12))
+    clipped = int(np.sum(np.abs(x) >= 0.9999))
+    return {
+        "peak_dbfs": round(peak_db, 2),
+        "rms_dbfs": round(rms_db, 2),
+        "lufs_approx": round(float(lufs), 2),
+        "clipped_samples": clipped,
+    }
+
+
+def _estimate_f0_track(mono: "object", sr: int, fmin: float = 75.0, fmax: float = 950.0) -> tuple["object", "object"]:
+    """Fast vectorized autocorrelation/CMND F0 tracker returning (f0_hz, voiced_prob) per 10ms hop."""
+    import numpy as np
+
+    hop = max(64, int(round(sr * 0.010)))
+    win = max(512, int(round(sr * 0.040)))
+    if len(mono) < win:
+        return np.zeros(1, dtype=np.float32), np.zeros(1, dtype=np.float32)
+
+    lag_min = max(2, int(sr / fmax))
+    lag_max = min(win // 2, int(sr / fmin))
+    if lag_max <= lag_min + 2:
+        return np.zeros(1, dtype=np.float32), np.zeros(1, dtype=np.float32)
+
+    n_frames = 1 + (len(mono) - win) // hop
+    f0s = np.zeros(n_frames, dtype=np.float32)
+    confs = np.zeros(n_frames, dtype=np.float32)
+    nfft = 1 << int(math.ceil(math.log2(win * 2)))
+    global_rms = float(np.sqrt(np.mean(np.square(mono)) + 1e-12))
+    gate_rms = max(1e-4, global_rms * 0.12)
+
+    for fi in range(n_frames):
+        seg = mono[fi * hop:fi * hop + win].astype(np.float64)
+        rms = float(np.sqrt(np.mean(seg * seg) + 1e-12))
+        if rms < gate_rms:
+            continue
+        seg = seg - np.mean(seg)
+        spec = np.fft.rfft(seg, n=nfft)
+        ac = np.fft.irfft(spec * np.conj(spec), n=nfft)[:lag_max + 2]
+        if ac[0] <= 1e-12:
+            continue
+        ac_norm = ac / ac[0]
+        # Normalized difference-like peak search
+        sub = ac_norm[lag_min:lag_max]
+        best_rel = int(np.argmax(sub))
+        peak = float(sub[best_rel])
+        if peak < 0.42:
+            continue
+        # Parabolic interpolation around peak
+        idx = lag_min + best_rel
+        if 1 <= idx < len(ac_norm) - 1:
+            y0, y1, y2 = ac_norm[idx - 1], ac_norm[idx], ac_norm[idx + 1]
+            denom = (y0 - 2.0 * y1 + y2)
+            delta = 0.5 * (y0 - y2) / denom if abs(denom) > 1e-9 else 0.0
+            delta = max(-0.5, min(0.5, float(delta)))
+        else:
+            delta = 0.0
+        lag = max(float(lag_min), float(idx) + delta)
+        f0s[fi] = float(sr / lag)
+        confs[fi] = float(min(1.0, peak))
+    return f0s, confs
+
+
+def _nearest_scale_midi(midi_val: float, root_pc: int, intervals: list[int]) -> float:
+    best = midi_val
+    best_dist = 99.0
+    base_oct = int(math.floor(midi_val / 12.0))
+    for oct_off in (-1, 0, 1):
+        for iv in intervals:
+            cand = float((base_oct + oct_off) * 12 + root_pc + iv)
+            d = abs(cand - midi_val)
+            if d < best_dist:
+                best_dist = d
+                best = cand
+    return best
+
+
+def _diatonic_interval_semitones(median_midi: float, interval_kind: str, root_pc: int, sc_name: str, intervals: list[int]) -> int:
+    if interval_kind == "+8va":
+        return 12
+    degree_step = 2 if interval_kind == "+3rd" else 4
+    if len(intervals) < 7 or sc_name == "chromatic":
+        return 4 if (interval_kind == "+3rd" and "maj" in sc_name) else (3 if interval_kind == "+3rd" else 7)
+    # Build extended diatonic scale around median_midi
+    scale_notes: list[int] = []
+    base_oct = int(math.floor(median_midi / 12.0))
+    for oct_off in range(-2, 4):
+        for iv in intervals:
+            scale_notes.append((base_oct + oct_off) * 12 + root_pc + iv)
+    scale_notes.sort()
+    nearest_i = min(range(len(scale_notes)), key=lambda i: abs(scale_notes[i] - median_midi))
+    target_i = min(len(scale_notes) - 1, nearest_i + degree_step)
+    st = int(scale_notes[target_i] - scale_notes[nearest_i])
+    return max(1, min(12, st))
+
+
+def _formant_pitch_shift_numpy(audio: "object", sr: int, semitones: float) -> "object":
+    """Pure-NumPy phase-vocoder pitch shift with real-cepstrum vocal formant envelope preservation."""
+    import numpy as np
+
+    if abs(semitones) < 1e-3:
+        return audio.copy()
+    ratio = float(2.0 ** (semitones / 12.0))
+    x = np.asarray(audio, dtype=np.float32)
+    orig_ndim = x.ndim
+    if orig_ndim == 1:
+        x = x[:, None]
+    n_orig, n_ch = x.shape
+    out = np.zeros_like(x)
+
+    nfft = 2048 if sr >= 32000 else 1024
+    hop_a = nfft // 4
+    hop_s = max(16, int(round(hop_a * ratio)))
+    win = np.hanning(nfft).astype(np.float64)
+    freq_bins = np.arange(nfft // 2 + 1, dtype=np.float64)
+    omega = 2.0 * np.pi * freq_bins / nfft
+    lifter_bins = max(12, int(sr / 1100.0))
+
+    for ch in range(n_ch):
+        sig = x[:, ch].astype(np.float64)
+        padded = np.pad(sig, (nfft // 2, nfft))
+        n_frames = max(1, (len(padded) - nfft) // hop_a + 1)
+        out_len = (n_frames - 1) * hop_s + nfft
+        y = np.zeros(out_len, dtype=np.float64)
+        wsum = np.zeros(out_len, dtype=np.float64)
+        prev_ph = np.zeros(nfft // 2 + 1, dtype=np.float64)
+        acc_ph = np.zeros(nfft // 2 + 1, dtype=np.float64)
+
+        for fi in range(n_frames):
+            s0 = fi * hop_a
+            frame = padded[s0:s0 + nfft]
+            if len(frame) < nfft:
+                frame = np.pad(frame, (0, nfft - len(frame)))
+            spec = np.fft.rfft(frame * win)
+            mag = np.abs(spec)
+            ph = np.angle(spec)
+            # Instantaneous phase advance
+            dph = ph - prev_ph - omega * hop_a
+            dph = dph - 2.0 * np.pi * np.round(dph / (2.0 * np.pi))
+            true_f = omega + dph / hop_a
+            acc_ph += true_f * hop_s
+            prev_ph = ph
+
+            # Cepstral spectral envelope preservation (keeps vocal formants natural)
+            log_mag = np.log(mag + 1e-7)
+            cep = np.fft.irfft(log_mag, n=nfft)
+            cep[lifter_bins:nfft - lifter_bins + 1] = 0.0
+            env = np.exp(np.fft.rfft(cep, n=nfft).real)
+            fine_mag = mag / np.maximum(env, 1e-4)
+            # Resample fine structure slightly? Time-stretch + resample preserves shifted pitch,
+            # so pre-warp envelope by 1/ratio so post-resample restores original formant frequencies.
+            src_idx = np.clip(freq_bins * ratio, 0.0, float(nfft // 2))
+            warped_env = np.interp(src_idx, freq_bins, env)
+            out_mag = np.clip(fine_mag * warped_env, 0.0, np.max(mag) * 4.0 + 1e-5)
+
+            syn = np.fft.irfft(out_mag * np.exp(1j * acc_ph), n=nfft) * win
+            d0 = fi * hop_s
+            y[d0:d0 + nfft] += syn
+            wsum[d0:d0 + nfft] += win * win
+
+        y /= np.maximum(wsum, 1e-6)
+        # Resample stretched output back to original length at exact `ratio` step
+        y = y[int(round((nfft // 2) * ratio)):]
+        src_t = np.arange(n_orig, dtype=np.float64) * ratio
+        src_t = np.clip(src_t, 0.0, max(0.0, float(len(y) - 1)))
+        pos_t = np.arange(len(y), dtype=np.float64)
+        out[:, ch] = np.interp(src_t, pos_t, y).astype(np.float32)
+
+    return out[:, 0] if orig_ndim == 1 else out
+
+
+def _formant_pitch_shift(audio: "object", sr: int, semitones: float, formant_preserved: bool = True) -> tuple["object", str]:
+    """Formant-preserved pitch shift using Rubber Band R3 (-3 -F) when available, else NumPy cepstral PV."""
+    import numpy as np
+
+    if abs(semitones) < 1e-3:
+        return audio.copy(), "none"
+    rb_bin = shutil.which("rubberband")
+    if rb_bin:
+        with tempfile.TemporaryDirectory(prefix="nova-align-rb-") as td:
+            in_w = Path(td) / "in.wav"
+            out_w = Path(td) / "out.wav"
+            _write_wav_float(in_w, audio, sr, sampwidth=3)
+            cmd = [rb_bin, "-3", "-q"]
+            if formant_preserved:
+                cmd.append("-F")
+            cmd.extend(["-p", f"{semitones:.4f}", str(in_w), str(out_w)])
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120.0, check=False)
+            if proc.returncode == 0 and out_w.is_file():
+                shifted, out_sr, _ = _read_wav_float(out_w)
+                if out_sr == sr and len(shifted) > 0:
+                    target_len = audio.shape[0]
+                    if len(shifted) > target_len:
+                        shifted = shifted[:target_len]
+                    elif len(shifted) < target_len:
+                        pad_shape = (target_len - len(shifted),) + shifted.shape[1:]
+                        shifted = np.concatenate([shifted, np.zeros(pad_shape, dtype=np.float32)], axis=0)
+                    return shifted.astype(np.float32), "rubberband-r3-formant"
+    return _formant_pitch_shift_numpy(audio, sr, semitones), "numpy-cepstral-pv"
+
+
+def _declick_audio(audio: "object") -> tuple["object", int]:
+    """Interpolate impulsive single-sample clicks/glitches (second-diff outliers > 6x local MAD)."""
+    import numpy as np
+
+    x = np.array(audio, dtype=np.float32, copy=True)
+    fixed = 0
+    for ch in range(x.shape[1]):
+        sig = x[:, ch]
+        if len(sig) < 8:
+            continue
+        d2 = np.abs(sig[:-2] - 2.0 * sig[1:-1] + sig[2:])
+        med = float(np.median(d2))
+        mad = float(np.median(np.abs(d2 - med))) * 1.4826
+        thresh = max(0.28, med + 8.0 * max(mad, 0.008))
+        hits = np.where(d2 > thresh)[0] + 1
+        # Only repair isolated impulses (not sustained loud transients/consonants)
+        for idx in hits:
+            if 2 <= idx < len(sig) - 2:
+                # Confirm local neighbors are much quieter than the spike
+                nbr = 0.5 * (float(sig[idx - 1]) + float(sig[idx + 1]))
+                if abs(float(sig[idx]) - nbr) > 0.18:
+                    sig[idx] = nbr
+                    fixed += 1
+    return x, fixed
+
+
+def _apply_fft_eq_and_hpf(
+    audio: "object",
+    sr: int,
+    *,
+    hpf_hz: float = 0.0,
+    presence_hz: float = 3600.0,
+    presence_db: float = 0.0,
+    presence_q: float = 1.1,
+    air_hz: float = 10000.0,
+    air_db: float = 0.0,
+) -> "object":
+    """Zero-phase FFT Butterworth HPF + presence peaking bell + air high-shelf."""
+    import numpy as np
+
+    x = np.asarray(audio, dtype=np.float32)
+    n = x.shape[0]
+    if n < 8:
+        return x.copy()
+    freqs = np.fft.rfftfreq(n, d=1.0 / max(1, sr))
+    gain = np.ones_like(freqs, dtype=np.float64)
+    if hpf_hz > 1.0:
+        gain *= 1.0 / np.sqrt(1.0 + (hpf_hz / np.maximum(freqs, 1e-3)) ** 4)
+    if abs(presence_db) > 1e-3:
+        log_dist = np.log2(np.maximum(freqs, 1.0) / max(presence_hz, 1.0))
+        bw = 1.0 / max(0.35, presence_q)
+        bell_db = presence_db * np.exp(-0.5 * (log_dist / (bw * 0.65)) ** 2)
+        gain *= 10.0 ** (bell_db / 20.0)
+    if abs(air_db) > 1e-3:
+        shelf = 1.0 / (1.0 + (air_hz / np.maximum(freqs, 1.0)) ** 4)
+        gain *= 10.0 ** ((air_db * shelf) / 20.0)
+
+    out = np.empty_like(x)
+    for ch in range(x.shape[1]):
+        spec = np.fft.rfft(x[:, ch].astype(np.float64))
+        out[:, ch] = np.fft.irfft(spec * gain, n=n).astype(np.float32)
+    return out
+
+
+def _tame_sibilance_band(audio: "object", sr: int, low_hz: float = 5500.0, high_hz: float = 10500.0, max_cut_db: float = 4.5) -> tuple["object", float]:
+    """Gentle dynamic sibilance tamer (keeps bright air intact while pulling harsh spikes)."""
+    import numpy as np
+
+    x = np.asarray(audio, dtype=np.float32)
+    n, chs = x.shape
+    if n < 512 or sr < 16000:
+        return x.copy(), 0.0
+    freqs = np.fft.rfftfreq(n, d=1.0 / sr)
+    band = ((freqs >= low_hz) & (freqs <= min(high_hz, sr * 0.48))).astype(np.float64)
+    out = x.copy()
+    worst_cut = 0.0
+    for ch in range(chs):
+        spec = np.fft.rfft(x[:, ch].astype(np.float64))
+        hf = np.fft.irfft(spec * band, n=n)
+        hop = max(64, int(sr * 0.010))
+        nf = max(1, n // hop)
+        rms_f = np.array([float(np.sqrt(np.mean(hf[i * hop:min(n, (i + 1) * hop)] ** 2) + 1e-12)) for i in range(nf)])
+        med_r = float(np.median(rms_f[rms_f > 1e-5])) if np.any(rms_f > 1e-5) else 0.0
+        if med_r <= 1e-5:
+            continue
+        thr = med_r * (10.0 ** (5.0 / 20.0))
+        g_env = np.ones(n, dtype=np.float64)
+        for i in range(nf):
+            if rms_f[i] > thr:
+                over_db = 20.0 * math.log10(rms_f[i] / thr)
+                cut_db = min(max_cut_db, over_db * 0.65)
+                worst_cut = max(worst_cut, cut_db)
+                g_env[i * hop:min(n, (i + 1) * hop)] = 10.0 ** (-cut_db / 20.0)
+        # Smooth envelope to avoid clicks
+        k = max(5, hop // 2)
+        ker = np.hanning(k)
+        ker /= np.sum(ker)
+        g_env = np.convolve(g_env, ker, mode="same")
+        out[:, ch] = (x[:, ch].astype(np.float64) - hf * (1.0 - g_env)).astype(np.float32)
+    return out, round(float(worst_cut), 2)
+
+
+def _soft_limit(audio: "object", ceiling_dbfs: float = -1.0) -> "object":
+    """Smooth tanh knee limiter preventing hard clipping while preserving dynamic punch."""
+    import numpy as np
+
+    x = np.asarray(audio, dtype=np.float32)
+    ceil = float(10.0 ** (ceiling_dbfs / 20.0))
+    knee = ceil * 0.85
+    mag = np.abs(x)
+    over = np.maximum(0.0, mag - knee)
+    room = max(1e-5, ceil - knee)
+    limited_mag = np.where(mag <= knee, mag, knee + room * np.tanh(over / room))
+    return (np.sign(x) * limited_mag).astype(np.float32)
+
+
+def _invoke_audiocpp_svc(
+    *,
+    mode: str,
+    src_path: Path,
+    out_path: Path,
+    ref_path: Path | None = None,
+    target_text: str | None = None,
+    shift_semitones: int = 0,
+    models: dict,
+    timeout: float = 240.0,
+) -> dict:
+    """Invoke audio.cpp audiocpp_cli on Vulkan0 using SoulX-Singer-SVC or Vevo2."""
+    cli_bin = models.get("audiocpp_cli")
+    if not cli_bin:
+        return {"ok": False, "reason": "audiocpp_cli not found"}
+
+    vevo2 = models.get("vevo2")
+    svc = models.get("soulx_singer_svc")
+    family: str | None = None
+    model_path: str | None = None
+    if mode == "repair-word":
+        if vevo2:
+            family, model_path = "vevo2", vevo2
+        elif svc:
+            family, model_path = "soulx_singer", svc
+    else:
+        if vevo2:
+            family, model_path = "vevo2", vevo2
+        elif svc:
+            family, model_path = "soulx_singer", svc
+
+    if not family or not model_path:
+        return {
+            "ok": False,
+            "reason": "no SoulX-Singer-SVC or Vevo2 GGUF model found (set NOVA_SVC_MODEL or NOVA_VEVO2_MODEL)",
+        }
+
+    ref_wav = ref_path or src_path
+    cmd = [
+        cli_bin,
+        "--task", "svc",
+        "--family", family,
+        "--model", model_path,
+        "--backend", "vulkan",
+        "--device-name", "Vulkan0",
+        "--peak-policy", "lookahead",
+        "--ceiling-dbfs", "-1",
+    ]
+    if family == "vevo2":
+        if mode == "repair-word" and target_text:
+            cmd.extend([
+                "--task-route", "style_converted_svc",
+                "--source-audio", str(src_path),
+                "--target-voice", str(ref_wav),
+                "--target-text", target_text,
+                "--use-pitch-shift", "true",
+            ])
+        else:
+            cmd.extend([
+                "--task-route", "style_preserved_svc",
+                "--source-audio", str(src_path),
+                "--target-voice", str(ref_wav),
+                "--use-pitch-shift", "true",
+            ])
+            if shift_semitones != 0:
+                cmd.extend(["--source-shift-steps", str(int(shift_semitones))])
+    else:
+        # soulx_singer SVC uses --audio + --voice-ref + seed request option
+        cmd.extend([
+            "--audio", str(src_path),
+            "--voice-ref", str(ref_wav),
+            "--request-option", "seed=2026",
+        ])
+
+    cmd.extend(["--out", str(out_path)])
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    except Exception as exc:
+        return {"ok": False, "reason": f"audiocpp_cli launch failed: {exc}", "cmd": cmd}
+    if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
+        err_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+        return {
+            "ok": False,
+            "reason": f"audiocpp_cli exited {proc.returncode}: {err_tail}",
+            "cmd": cmd,
+        }
+    return {
+        "ok": True,
+        "backend": f"audiocpp-vulkan0-{family}",
+        "family": family,
+        "model": model_path,
+        "cmd": cmd,
+    }
+
+
+def _splice_region_crossfade(orig: "object", edited: "object", s0: int, s1: int, sr: int, xfade_ms: float = 15.0) -> tuple["object", float]:
+    """Crossfade edited slice back into orig at [s0, s1] matching RMS gently and returning max boundary step."""
+    import numpy as np
+
+    out = orig.copy()
+    seg_len = max(0, s1 - s0)
+    if seg_len <= 0:
+        return out, 0.0
+    ed = np.asarray(edited, dtype=np.float32)
+    if ed.shape[0] > seg_len:
+        ed = ed[:seg_len]
+    elif ed.shape[0] < seg_len:
+        ed = np.pad(ed, ((0, seg_len - ed.shape[0]), (0, 0)))
+
+    orig_seg = orig[s0:s1]
+    rms_o = float(np.sqrt(np.mean(orig_seg * orig_seg) + 1e-10))
+    rms_e = float(np.sqrt(np.mean(ed * ed) + 1e-10))
+    if rms_o > 1e-4 and rms_e > 1e-4:
+        gain = max(0.707, min(1.414, rms_o / rms_e))
+        ed = ed * gain
+
+    xf = min(seg_len // 2, max(16, int(round(sr * xfade_ms / 1000.0))))
+    w = np.ones(seg_len, dtype=np.float32)
+    if xf > 0:
+        ramp = 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, xf, dtype=np.float32))
+        w[:xf] = ramp
+        w[-xf:] = ramp[::-1]
+    w2 = w[:, None]
+    out[s0:s1] = orig_seg * (1.0 - w2) + ed * w2
+
+    b_step = 0.0
+    if s0 > 0:
+        b_step = max(b_step, float(np.max(np.abs(out[s0] - out[s0 - 1]))))
+    if s1 < len(out):
+        b_step = max(b_step, float(np.max(np.abs(out[s1] - out[s1 - 1]))))
+    return out, round(b_step, 5)
+
+
+def repair_word_wav(
+    input_path: str,
+    output_path: str,
+    *,
+    start_s: float | None = None,
+    end_s: float | None = None,
+    word: str | None = None,
+    key: str = "C",
+    scale: str | None = None,
+    backend: str = "auto",
+    xfade_ms: float = 15.0,
+) -> dict:
+    """Repair pitch drift, impulsive clicks, and sibilance spikes inside [start_s, end_s]."""
+    import numpy as np
+
+    src = Path(input_path).expanduser().resolve()
+    dst = Path(output_path).expanduser().resolve()
+    if not src.is_file():
+        return {"ok": False, "command": "repair-word", "error": f"input file not found: {src}"}
+    backend_req = backend.strip().lower()
+    if backend_req not in ("auto", "audiocpp", "dsp"):
+        return {"ok": False, "command": "repair-word", "error": f"invalid backend: {backend}"}
+
+    audio, sr, sw = _read_wav_float(src)
+    dur_s = audio.shape[0] / float(max(1, sr))
+    t0 = 0.0 if start_s is None else max(0.0, min(dur_s, float(start_s)))
+    t1 = dur_s if end_s is None else max(t0, min(dur_s, float(end_s)))
+    if t1 - t0 < 0.01:
+        t0, t1 = 0.0, dur_s
+    s0 = max(0, int(round(t0 * sr)))
+    s1 = min(audio.shape[0], max(s0 + 1, int(round(t1 * sr))))
+    root_pc, sc_name, intervals = _parse_key_and_scale(key, scale)
+    models = discover_vocal_surgery_models()
+
+    fallback_reason: str | None = None
+    used_backend = "dsp"
+    pitch_engine = "none"
+    pitch_shift_st = 0.0
+    declicked = 0
+    sibilance_tamed_db = 0.0
+    b_step = 0.0
+
+    # Try Vulkan0 audiocpp_cli when requested/auto and real SVC/Vevo2 weights exist
+    if backend_req in ("auto", "audiocpp"):
+        with tempfile.TemporaryDirectory(prefix="nova-align-rw-") as td:
+            seg_in = Path(td) / "seg_in.wav"
+            seg_out = Path(td) / "seg_out.wav"
+            _write_wav_float(seg_in, audio[s0:s1], sr, sampwidth=sw)
+            vk_res = _invoke_audiocpp_svc(
+                mode="repair-word",
+                src_path=seg_in,
+                out_path=seg_out,
+                ref_path=src,
+                target_text=word,
+                models=models,
+            )
+            if vk_res.get("ok"):
+                rep_seg, rep_sr, _ = _read_wav_float(seg_out)
+                if rep_sr != sr and len(rep_seg) > 0:
+                    idx = np.linspace(0.0, len(rep_seg) - 1.0, num=max(1, s1 - s0))
+                    pos = np.arange(len(rep_seg), dtype=np.float64)
+                    if rep_seg.shape[1] == audio.shape[1]:
+                        rep_seg = np.column_stack([np.interp(idx, pos, rep_seg[:, c]) for c in range(rep_seg.shape[1])]).astype(np.float32)
+                    else:
+                        mono_r = np.mean(rep_seg, axis=1)
+                        resamp = np.interp(idx, pos, mono_r).astype(np.float32)
+                        rep_seg = np.repeat(resamp[:, None], audio.shape[1], axis=1)
+                elif rep_seg.shape[1] != audio.shape[1]:
+                    mono_r = np.mean(rep_seg, axis=1)
+                    rep_seg = np.repeat(mono_r[:, None], audio.shape[1], axis=1)
+                repaired, b_step = _splice_region_crossfade(audio, rep_seg, s0, s1, sr, xfade_ms=xfade_ms)
+                repaired = _soft_limit(repaired, ceiling_dbfs=-0.5)
+                _write_wav_float(dst, repaired, sr, sampwidth=sw)
+                metrics = _measure_audio_metrics(repaired, sr)
+                return {
+                    "ok": True,
+                    "command": "repair-word",
+                    "backend": vk_res["backend"],
+                    "fallback": False,
+                    "input": str(src),
+                    "output": str(dst),
+                    "start_s": round(t0, 4),
+                    "end_s": round(t1, 4),
+                    "word": word or "",
+                    "key": key,
+                    "scale": sc_name,
+                    "sample_rate": sr,
+                    "duration_s": round(dur_s, 4),
+                    "pitch_shift_st": 0.0,
+                    "pitch_engine": vk_res["family"],
+                    "declicked_samples": 0,
+                    "sibilance_tamed_db": 0.0,
+                    "max_boundary_step": b_step,
+                    "models": models,
+                    **metrics,
+                }
+            fallback_reason = str(vk_res.get("reason") or "audiocpp unavailable")
+            if backend_req == "audiocpp":
+                return {
+                    "ok": False,
+                    "command": "repair-word",
+                    "backend": "audiocpp",
+                    "fallback": False,
+                    "error": fallback_reason,
+                    "models": models,
+                }
+
+    # Deterministic DSP fallback: declick -> subtle HPF -> voiced pitch-drift snap -> de-ess -> crossfade
+    seg = audio[s0:s1].copy()
+    seg, declicked = _declick_audio(seg)
+    seg = _apply_fft_eq_and_hpf(seg, sr, hpf_hz=75.0)
+    mono_seg = np.mean(seg, axis=1)
+    f0s, confs = _estimate_f0_track(mono_seg, sr)
+    voiced = f0s[confs >= 0.45]
+    if len(voiced) >= 2:
+        med_hz = float(np.median(voiced))
+        med_midi = 69.0 + 12.0 * math.log2(max(med_hz, 20.0) / 440.0)
+        target_midi = _nearest_scale_midi(med_midi, root_pc, intervals)
+        raw_shift = target_midi - med_midi
+        # Gently pull pitch toward scale target while avoiding unnatural jumps on unvoiced edges
+        pitch_shift_st = max(-2.5, min(2.5, raw_shift * 0.90))
+        if abs(pitch_shift_st) >= 0.04:
+            shifted, pitch_engine = _formant_pitch_shift(seg, sr, pitch_shift_st, formant_preserved=True)
+            # Blend weighted by voiced frame envelope so consonants remain crisp
+            hop = max(64, int(round(sr * 0.010)))
+            v_env = np.zeros(len(seg), dtype=np.float32)
+            for fi, cf in enumerate(confs):
+                if cf >= 0.45:
+                    a = fi * hop
+                    b = min(len(seg), a + hop * 2)
+                    v_env[a:b] = np.maximum(v_env[a:b], min(1.0, float(cf) * 1.15))
+            k = max(9, int(sr * 0.012))
+            ker = np.hanning(k).astype(np.float32)
+            ker /= np.sum(ker)
+            v_env = np.clip(np.convolve(v_env, ker, mode="same"), 0.0, 1.0)[:, None]
+            seg = seg * (1.0 - v_env) + shifted * v_env
+    seg, sibilance_tamed_db = _tame_sibilance_band(seg, sr)
+    repaired, b_step = _splice_region_crossfade(audio, seg, s0, s1, sr, xfade_ms=xfade_ms)
+    repaired = _soft_limit(repaired, ceiling_dbfs=-0.5)
+    _write_wav_float(dst, repaired, sr, sampwidth=sw)
+    metrics = _measure_audio_metrics(repaired, sr)
+    return {
+        "ok": True,
+        "command": "repair-word",
+        "backend": used_backend,
+        "fallback": bool(fallback_reason),
+        "fallback_reason": fallback_reason,
+        "input": str(src),
+        "output": str(dst),
+        "start_s": round(t0, 4),
+        "end_s": round(t1, 4),
+        "word": word or "",
+        "key": key,
+        "scale": sc_name,
+        "sample_rate": sr,
+        "duration_s": round(dur_s, 4),
+        "pitch_shift_st": round(float(pitch_shift_st), 3),
+        "pitch_engine": pitch_engine,
+        "declicked_samples": int(declicked),
+        "sibilance_tamed_db": float(sibilance_tamed_db),
+        "max_boundary_step": b_step,
+        "models": models,
+        **metrics,
+    }
+
+
+def _normalize_belt_interval(interval: str) -> str:
+    raw = interval.strip().lower().replace(" ", "")
+    if raw in ("+3rd", "+3", "3rd", "3", "third", "+third"):
+        return "+3rd"
+    if raw in ("+5th", "+5", "5th", "5", "fifth", "+fifth"):
+        return "+5th"
+    if raw in ("+8va", "+8", "8va", "8", "oct", "octave", "+oct", "+octave"):
+        return "+8va"
+    raise ValueError(f"unsupported interval '{interval}' (expected +3rd, +5th, or +8va)")
+
+
+def belt_harmony_wav(
+    input_path: str,
+    output_path: str,
+    *,
+    interval: str = "+3rd",
+    key: str = "C",
+    scale: str | None = None,
+    backend: str = "auto",
+    drive: float = 0.35,
+    presence_db: float = 3.5,
+    air_db: float = 2.5,
+    hpf_hz: float = 160.0,
+    gain_db: float = -3.5,
+    ceiling_note: str | None = None,
+) -> dict:
+    """Turn a quiet house-friendly take into a formant-preserved belt/harmony double."""
+    import numpy as np
+
+    src = Path(input_path).expanduser().resolve()
+    dst = Path(output_path).expanduser().resolve()
+    if not src.is_file():
+        return {"ok": False, "command": "belt-harmony", "error": f"input file not found: {src}"}
+    backend_req = backend.strip().lower()
+    if backend_req not in ("auto", "audiocpp", "dsp"):
+        return {"ok": False, "command": "belt-harmony", "error": f"invalid backend: {backend}"}
+    try:
+        iv_norm = _normalize_belt_interval(interval)
+    except ValueError as exc:
+        return {"ok": False, "command": "belt-harmony", "error": str(exc)}
+
+    audio, sr, sw = _read_wav_float(src)
+    dur_s = audio.shape[0] / float(max(1, sr))
+    root_pc, sc_name, intervals = _parse_key_and_scale(key, scale)
+    mono = np.mean(audio, axis=1)
+    f0s, confs = _estimate_f0_track(mono, sr)
+    voiced = f0s[confs >= 0.45]
+    if len(voiced) > 0:
+        med_hz = float(np.median(voiced))
+        med_midi = 69.0 + 12.0 * math.log2(max(med_hz, 20.0) / 440.0)
+    else:
+        med_midi = 60.0
+
+    shift_st = _diatonic_interval_semitones(med_midi, iv_norm, root_pc, sc_name, intervals)
+    ceiling_capped = False
+    target_midi = med_midi + shift_st
+    if ceiling_note:
+        ceil_m = _note_name_to_midi(ceiling_note)
+        if ceil_m is not None:
+            while target_midi > ceil_m + 0.05 and shift_st > 0:
+                target_midi -= 12.0
+                shift_st -= 12
+                ceiling_capped = True
+
+    models = discover_vocal_surgery_models()
+    fallback_reason: str | None = None
+    used_backend = "dsp"
+    pitch_engine = "none"
+    work_audio: object | None = None
+
+    if backend_req in ("auto", "audiocpp"):
+        with tempfile.TemporaryDirectory(prefix="nova-align-bh-") as td:
+            in_for_vk = src
+            if models.get("soulx_singer_svc") and not models.get("vevo2") and shift_st != 0:
+                shifted_pre, _ = _formant_pitch_shift(audio, sr, float(shift_st), formant_preserved=True)
+                in_for_vk = Path(td) / "shifted_src.wav"
+                _write_wav_float(in_for_vk, shifted_pre, sr, sampwidth=sw)
+            vk_out = Path(td) / "belt_vk.wav"
+            vk_res = _invoke_audiocpp_svc(
+                mode="belt-harmony",
+                src_path=in_for_vk,
+                out_path=vk_out,
+                ref_path=src,
+                shift_semitones=shift_st,
+                models=models,
+            )
+            if vk_res.get("ok"):
+                work_audio, vk_sr, _ = _read_wav_float(vk_out)
+                if vk_sr != sr and len(work_audio) > 0:
+                    idx = np.linspace(0.0, len(work_audio) - 1.0, num=audio.shape[0])
+                    pos = np.arange(len(work_audio), dtype=np.float64)
+                    mono_r = np.mean(work_audio, axis=1)
+                    resamp = np.interp(idx, pos, mono_r).astype(np.float32)
+                    work_audio = np.repeat(resamp[:, None], audio.shape[1], axis=1)
+                elif work_audio.shape[1] != audio.shape[1]:
+                    mono_r = np.mean(work_audio, axis=1)
+                    work_audio = np.repeat(mono_r[:, None], audio.shape[1], axis=1)
+                used_backend = vk_res["backend"]
+                pitch_engine = vk_res["family"]
+            else:
+                fallback_reason = str(vk_res.get("reason") or "audiocpp unavailable")
+                if backend_req == "audiocpp":
+                    return {
+                        "ok": False,
+                        "command": "belt-harmony",
+                        "backend": "audiocpp",
+                        "fallback": False,
+                        "error": fallback_reason,
+                        "models": models,
+                    }
+
+    if work_audio is None:
+        work_audio, pitch_engine = _formant_pitch_shift(audio, sr, float(shift_st), formant_preserved=True)
+
+    # Belt polish chain: HPF mud clear -> parallel tanh harmonic lift -> presence + air EQ -> tuck -> soft limit
+    hpf_eff = max(20.0, float(hpf_hz))
+    drv = max(0.0, min(1.0, float(drive)))
+    belt = _apply_fft_eq_and_hpf(work_audio, sr, hpf_hz=hpf_eff)
+    if drv > 1e-4:
+        sat_gain = 1.2 + drv * 3.8
+        # Gentle asymmetric soft-clip for chesty 2nd/3rd harmonic excitement without harsh fuzz
+        wet = np.tanh(belt * sat_gain + 0.08 * np.square(belt * sat_gain)) / max(0.6, math.tanh(sat_gain * 0.7))
+        belt = belt * (1.0 - drv * 0.55) + wet * (drv * 0.55)
+    belt = _apply_fft_eq_and_hpf(
+        belt,
+        sr,
+        presence_hz=3800.0,
+        presence_db=float(presence_db),
+        presence_q=1.1,
+        air_hz=10000.0,
+        air_db=float(air_db),
+    )
+    belt = belt * float(10.0 ** (float(gain_db) / 20.0))
+    belt = _soft_limit(belt, ceiling_dbfs=-1.0)
+    _write_wav_float(dst, belt, sr, sampwidth=sw)
+    metrics = _measure_audio_metrics(belt, sr)
+    return {
+        "ok": True,
+        "command": "belt-harmony",
+        "backend": used_backend,
+        "fallback": bool(fallback_reason),
+        "fallback_reason": fallback_reason,
+        "input": str(src),
+        "output": str(dst),
+        "interval": iv_norm,
+        "interval_semitones": int(shift_st),
+        "ceiling_capped": ceiling_capped,
+        "key": key,
+        "scale": sc_name,
+        "drive": round(drv, 3),
+        "presence_db": round(float(presence_db), 2),
+        "air_db": round(float(air_db), 2),
+        "hpf_hz": round(hpf_eff, 1),
+        "gain_db": round(float(gain_db), 2),
+        "sample_rate": sr,
+        "duration_s": round(dur_s, 4),
+        "detected_median_midi": round(float(med_midi), 2),
+        "target_median_midi": round(float(target_midi), 2),
+        "pitch_engine": pitch_engine,
+        "models": models,
+        **metrics,
+    }
+
+
+def handle_repair_word(rest: list[str]) -> int:
+    input_path: str | None = None
+    output_path: str | None = None
+    start_s: float | None = None
+    end_s: float | None = None
+    word: str | None = None
+    key = "C"
+    scale: str | None = None
+    backend = "auto"
+    xfade_ms = 15.0
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("--input", "-i") and i + 1 < len(rest):
+            input_path = rest[i + 1]; i += 2
+        elif a in ("--output", "--out", "-o") and i + 1 < len(rest):
+            output_path = rest[i + 1]; i += 2
+        elif a == "--start" and i + 1 < len(rest):
+            start_s = float(rest[i + 1]); i += 2
+        elif a == "--end" and i + 1 < len(rest):
+            end_s = float(rest[i + 1]); i += 2
+        elif a in ("--word", "--target-text", "--text") and i + 1 < len(rest):
+            word = rest[i + 1]; i += 2
+        elif a == "--key" and i + 1 < len(rest):
+            key = rest[i + 1]; i += 2
+        elif a == "--scale" and i + 1 < len(rest):
+            scale = rest[i + 1]; i += 2
+        elif a == "--backend" and i + 1 < len(rest):
+            backend = rest[i + 1]; i += 2
+        elif a == "--xfade-ms" and i + 1 < len(rest):
+            xfade_ms = float(rest[i + 1]); i += 2
+        elif a == "--json":
+            i += 1
+        else:
+            i += 1
+    if not input_path or not output_path:
+        print(json.dumps({"ok": False, "command": "repair-word", "error": "usage: nova-align repair-word --input <wav> --output <wav> [--start S] [--end S] [--word TXT] [--key K] [--scale S] [--backend auto|audiocpp|dsp] [--json]"}))
+        return 2
+    res = repair_word_wav(
+        input_path,
+        output_path,
+        start_s=start_s,
+        end_s=end_s,
+        word=word,
+        key=key,
+        scale=scale,
+        backend=backend,
+        xfade_ms=xfade_ms,
+    )
+    print(json.dumps(res))
+    return 0 if res.get("ok") else 1
+
+
+def handle_belt_harmony(rest: list[str]) -> int:
+    input_path: str | None = None
+    output_path: str | None = None
+    interval = "+3rd"
+    key = "C"
+    scale: str | None = None
+    backend = "auto"
+    drive = 0.35
+    presence_db = 3.5
+    air_db = 2.5
+    hpf_hz = 160.0
+    gain_db = -3.5
+    ceiling_note: str | None = None
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("--input", "-i") and i + 1 < len(rest):
+            input_path = rest[i + 1]; i += 2
+        elif a in ("--output", "--out", "-o") and i + 1 < len(rest):
+            output_path = rest[i + 1]; i += 2
+        elif a == "--interval" and i + 1 < len(rest):
+            interval = rest[i + 1]; i += 2
+        elif a == "--key" and i + 1 < len(rest):
+            key = rest[i + 1]; i += 2
+        elif a == "--scale" and i + 1 < len(rest):
+            scale = rest[i + 1]; i += 2
+        elif a == "--backend" and i + 1 < len(rest):
+            backend = rest[i + 1]; i += 2
+        elif a == "--drive" and i + 1 < len(rest):
+            drive = float(rest[i + 1]); i += 2
+        elif a == "--presence-db" and i + 1 < len(rest):
+            presence_db = float(rest[i + 1]); i += 2
+        elif a == "--air-db" and i + 1 < len(rest):
+            air_db = float(rest[i + 1]); i += 2
+        elif a == "--hpf-hz" and i + 1 < len(rest):
+            hpf_hz = float(rest[i + 1]); i += 2
+        elif a == "--gain-db" and i + 1 < len(rest):
+            gain_db = float(rest[i + 1]); i += 2
+        elif a == "--ceiling-note" and i + 1 < len(rest):
+            ceiling_note = rest[i + 1]; i += 2
+        elif a == "--json":
+            i += 1
+        else:
+            i += 1
+    if not input_path or not output_path:
+        print(json.dumps({"ok": False, "command": "belt-harmony", "error": "usage: nova-align belt-harmony --input <wav> --output <wav> --interval +3rd|+5th|+8va [--key K] [--scale S] [--drive F] [--presence-db F] [--gain-db F] [--ceiling-note NOTE] [--backend auto|audiocpp|dsp] [--json]"}))
+        return 2
+    res = belt_harmony_wav(
+        input_path,
+        output_path,
+        interval=interval,
+        key=key,
+        scale=scale,
+        backend=backend,
+        drive=drive,
+        presence_db=presence_db,
+        air_db=air_db,
+        hpf_hz=hpf_hz,
+        gain_db=gain_db,
+        ceiling_note=ceiling_note,
+    )
+    print(json.dumps(res))
+    return 0 if res.get("ok") else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     app_bin = find_app_bin()
     args = list(sys.argv[1:] if argv is None else argv)
@@ -2024,6 +3220,10 @@ def main(argv: list[str] | None = None) -> int:
         return handle_preclean(rest)
     if cmd == "audit-audio":
         return handle_audit_audio(rest)
+    if cmd == "repair-word":
+        return handle_repair_word(rest)
+    if cmd == "belt-harmony":
+        return handle_belt_harmony(rest)
     if cmd == "status":
         res = send_app_ipc({"cmd": "status"})
         clap_sock = find_live_clap_socket()

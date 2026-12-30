@@ -424,25 +424,55 @@ bool WorkbenchUI::init(int width, int height, bool hidden_offscreen) {
     cursor_ew_resize_ = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_EW_RESIZE);
     cursor_move_ = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_MOVE);
 
-    std::string fp_reg = find_font_path(false);
-    std::string fp_bold = find_font_path(true);
-    if (!fp_reg.empty()) {
-        font_reg_ = TTF_OpenFont(fp_reg.c_str(), 13.5f);
-        font_small_ = TTF_OpenFont(fp_reg.c_str(), 12.0f);
-        font_choir_next_ = TTF_OpenFont(fp_reg.c_str(), 18.0f);
+    font_path_reg_ = find_font_path(false);
+    font_path_bold_ = find_font_path(true);
+    int dw = width, dh = height;
+    SDL_GetWindowSizeInPixels(window_, &dw, &dh);
+    float init_scale = std::clamp(static_cast<float>(dw) / std::max(1, width), 1.0f, 3.0f);
+    reload_fonts_for_scale(init_scale);
+    return true;
+}
+
+void WorkbenchUI::reload_fonts_for_scale(float scale) {
+    float s = std::clamp(scale, 1.0f, 3.0f);
+    for (auto& kv : text_cache_) {
+        if (kv.second.tex_id) glDeleteTextures(1, &kv.second.tex_id);
     }
-    if (!fp_bold.empty()) {
-        font_bold_ = TTF_OpenFont(fp_bold.c_str(), 13.5f);
-        font_small_bold_ = TTF_OpenFont(fp_bold.c_str(), 12.0f);
-        font_choir_cur_ = TTF_OpenFont(fp_bold.c_str(), 28.0f);
-        font_choir_med_ = TTF_OpenFont(fp_bold.c_str(), 22.0f);
+    text_cache_.clear();
+    text_w_cache_.clear();
+
+    if (font_choir_next_ && font_choir_next_ != font_reg_) TTF_CloseFont(font_choir_next_);
+    font_choir_next_ = nullptr;
+    if (font_choir_med_ && font_choir_med_ != font_choir_cur_ && font_choir_med_ != font_bold_ && font_choir_med_ != font_reg_) {
+        TTF_CloseFont(font_choir_med_);
+    }
+    font_choir_med_ = nullptr;
+    if (font_choir_cur_ && font_choir_cur_ != font_bold_ && font_choir_cur_ != font_reg_) TTF_CloseFont(font_choir_cur_);
+    font_choir_cur_ = nullptr;
+    if (font_small_bold_ && font_small_bold_ != font_small_) TTF_CloseFont(font_small_bold_);
+    font_small_bold_ = nullptr;
+    if (font_small_) { TTF_CloseFont(font_small_); font_small_ = nullptr; }
+    if (font_bold_ && font_bold_ != font_reg_) TTF_CloseFont(font_bold_);
+    font_bold_ = nullptr;
+    if (font_reg_) { TTF_CloseFont(font_reg_); font_reg_ = nullptr; }
+
+    font_scale_ = s;
+    if (!font_path_reg_.empty()) {
+        font_reg_ = TTF_OpenFont(font_path_reg_.c_str(), 13.5f * s);
+        font_small_ = TTF_OpenFont(font_path_reg_.c_str(), 12.0f * s);
+        font_choir_next_ = TTF_OpenFont(font_path_reg_.c_str(), 18.0f * s);
+    }
+    if (!font_path_bold_.empty()) {
+        font_bold_ = TTF_OpenFont(font_path_bold_.c_str(), 13.5f * s);
+        font_small_bold_ = TTF_OpenFont(font_path_bold_.c_str(), 12.0f * s);
+        font_choir_cur_ = TTF_OpenFont(font_path_bold_.c_str(), 28.0f * s);
+        font_choir_med_ = TTF_OpenFont(font_path_bold_.c_str(), 22.0f * s);
     }
     if (!font_bold_) font_bold_ = font_reg_;
     if (!font_small_bold_) font_small_bold_ = font_small_;
     if (!font_choir_cur_) font_choir_cur_ = font_bold_;
     if (!font_choir_med_) font_choir_med_ = font_choir_cur_;
     if (!font_choir_next_) font_choir_next_ = font_reg_;
-    return true;
 }
 
 bool WorkbenchUI::start_async_job(const std::string& label,
@@ -2054,6 +2084,12 @@ float WorkbenchUI::y_to_midi(float y, RectF canvas) const {
 void WorkbenchUI::begin_2d() {
     int dw = win_w_, dh = win_h_;
     SDL_GetWindowSizeInPixels(window_, &dw, &dh);
+    float cur_scale = std::clamp(static_cast<float>(dw) / std::max(1, win_w_), 1.0f, 3.0f);
+    if (std::fabs(cur_scale - font_scale_) > 0.05f && font_reg_) {
+        reload_fonts_for_scale(cur_scale);
+    }
+    clip_stack_.clear();
+    glDisable(GL_SCISSOR_TEST);
     glViewport(0, 0, dw, dh);
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
@@ -2069,19 +2105,43 @@ void WorkbenchUI::begin_2d() {
 }
 
 void WorkbenchUI::push_clip(float x, float y, float w, float h) {
+    RectF nr{x, y, std::max(0.0f, w), std::max(0.0f, h)};
+    if (!clip_stack_.empty()) {
+        const RectF& p = clip_stack_.back();
+        float x0 = std::max(p.x, nr.x);
+        float y0 = std::max(p.y, nr.y);
+        float x1 = std::min(p.x + p.w, nr.x + nr.w);
+        float y1 = std::min(p.y + p.h, nr.y + nr.h);
+        nr = {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
+    }
+    clip_stack_.push_back(nr);
     int dw = win_w_, dh = win_h_;
     SDL_GetWindowSizeInPixels(window_, &dw, &dh);
     float sx = static_cast<float>(dw) / std::max(1, win_w_);
     float sy = static_cast<float>(dh) / std::max(1, win_h_);
     glEnable(GL_SCISSOR_TEST);
-    glScissor(static_cast<GLint>(std::round(x * sx)),
-              static_cast<GLint>(std::round(dh - (y + h) * sy)),
-              static_cast<GLsizei>(std::max(0.0f, std::round(w * sx))),
-              static_cast<GLsizei>(std::max(0.0f, std::round(h * sy))));
+    glScissor(static_cast<GLint>(std::round(nr.x * sx)),
+              static_cast<GLint>(std::round(dh - (nr.y + nr.h) * sy)),
+              static_cast<GLsizei>(std::max(0.0f, std::round(nr.w * sx))),
+              static_cast<GLsizei>(std::max(0.0f, std::round(nr.h * sy))));
 }
 
 void WorkbenchUI::pop_clip() {
-    glDisable(GL_SCISSOR_TEST);
+    if (!clip_stack_.empty()) clip_stack_.pop_back();
+    if (clip_stack_.empty()) {
+        glDisable(GL_SCISSOR_TEST);
+        return;
+    }
+    const RectF& nr = clip_stack_.back();
+    int dw = win_w_, dh = win_h_;
+    SDL_GetWindowSizeInPixels(window_, &dw, &dh);
+    float sx = static_cast<float>(dw) / std::max(1, win_w_);
+    float sy = static_cast<float>(dh) / std::max(1, win_h_);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(static_cast<GLint>(std::round(nr.x * sx)),
+              static_cast<GLint>(std::round(dh - (nr.y + nr.h) * sy)),
+              static_cast<GLsizei>(std::max(0.0f, std::round(nr.w * sx))),
+              static_cast<GLsizei>(std::max(0.0f, std::round(nr.h * sy))));
 }
 
 void WorkbenchUI::fill_rect(float x, float y, float w, float h, Color4 c) {
@@ -2274,7 +2334,7 @@ float WorkbenchUI::measure_text_w_font(TTF_Font* font, const char* key_pfx, cons
     if (it != text_w_cache_.end()) return it->second;
     int w = 0, h = 0;
     TTF_GetStringSize(font, text.c_str(), text.size(), &w, &h);
-    float fw = static_cast<float>(w);
+    float fw = static_cast<float>(w) / std::max(1.0f, font_scale_);
     if (text_w_cache_.size() > 2800) text_w_cache_.clear();
     text_w_cache_.emplace(std::move(key), fw);
     return fw;
@@ -2287,17 +2347,55 @@ float WorkbenchUI::measure_text_w(const std::string& text, bool small, bool bold
     return measure_text_w_font(font, pfx, text);
 }
 
-std::string WorkbenchUI::truncate_to_width(const std::string& text, float max_w, bool small, bool bold) {
-    if (text.empty() || max_w <= 10.0f) return "";
-    if (measure_text_w(text, small, bold) <= max_w) return text;
+std::string WorkbenchUI::truncate_to_width_font(TTF_Font* font, const char* key_pfx, const std::string& text, float max_w) {
+    if (text.empty() || max_w <= 6.0f) return "";
+    if (!font) return text;
+    if (measure_text_w_font(font, key_pfx, text) <= max_w) return text;
+    const char* ell = TTF_FontHasGlyph(font, 0x2026) ? "\xE2\x80\xA6" : "...";
+    float ell_w = measure_text_w_font(font, key_pfx, ell);
+    if (ell_w > max_w) return "";
     std::string out = text;
-    while (out.size() > 2 && measure_text_w(out + "…", small, bold) > max_w) {
+    while (!out.empty() && measure_text_w_font(font, key_pfx, out + ell) > max_w) {
         while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0u) == 0x80u) {
             out.pop_back();
         }
         if (!out.empty()) out.pop_back();
     }
-    return out + "..";
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out.empty() ? std::string(ell) : (out + ell);
+}
+
+std::string WorkbenchUI::truncate_to_width(const std::string& text, float max_w, bool small, bool bold) {
+    TTF_Font* font = small ? (bold ? font_small_bold_ : font_small_) : (bold ? font_bold_ : font_reg_);
+    if (!font) return text;
+    const char* pfx = small ? (bold ? "SB:" : "S:") : (bold ? "B:" : "R:");
+    return truncate_to_width_font(font, pfx, text, max_w);
+}
+
+std::string WorkbenchUI::truncate_keep_suffix(const std::string& text, float max_w, bool small, bool bold) {
+    if (text.empty() || max_w <= 10.0f) return "";
+    if (measure_text_w(text, small, bold) <= max_w) return text;
+    TTF_Font* font = small ? (bold ? font_small_bold_ : font_small_) : (bold ? font_bold_ : font_reg_);
+    const char* ell = (font && TTF_FontHasGlyph(font, 0x2026)) ? "\xE2\x80\xA6" : "...";
+    // Preserve trailing take/channel suffix such as " L-4", " R-3", "-2", "_v2", " (2)"
+    size_t split = text.find_last_of(" -_");
+    if (split != std::string::npos && split > 2 && text.size() - split <= 7) {
+        if (split >= 2 && (text[split - 1] == 'L' || text[split - 1] == 'R') && text[split - 2] == ' ') {
+            split -= 2;
+        }
+        std::string suf = text.substr(split);
+        float suf_w = measure_text_w(std::string(ell) + suf, small, bold);
+        if (suf_w < max_w - 16.0f) {
+            std::string pre = text.substr(0, split);
+            while (!pre.empty() && measure_text_w(pre + ell + suf, small, bold) > max_w) {
+                while (!pre.empty() && (static_cast<unsigned char>(pre.back()) & 0xC0u) == 0x80u) pre.pop_back();
+                if (!pre.empty()) pre.pop_back();
+            }
+            while (!pre.empty() && pre.back() == ' ') pre.pop_back();
+            if (!pre.empty()) return pre + ell + suf;
+        }
+    }
+    return truncate_to_width(text, max_w, small, bold);
 }
 
 void WorkbenchUI::draw_text_font(TTF_Font* font, const char* key_pfx, const std::string& text, float x, float y, Color4 c) {
@@ -2340,10 +2438,11 @@ void WorkbenchUI::draw_text_font(TTF_Font* font, const char* key_pfx, const std:
     glEnable(GL_TEXTURE_2D);
     glBindTexture(GL_TEXTURE_2D, it->second.tex_id);
     glColor4f(c.r, c.g, c.b, c.a);
-    float rx = std::round(x);
-    float ry = std::round(y);
-    float rw = static_cast<float>(it->second.w);
-    float rh = static_cast<float>(it->second.h);
+    float inv_s = 1.0f / std::max(1.0f, font_scale_);
+    float rx = std::round(x * font_scale_) * inv_s;
+    float ry = std::round(y * font_scale_) * inv_s;
+    float rw = static_cast<float>(it->second.w) * inv_s;
+    float rh = static_cast<float>(it->second.h) * inv_s;
     glBegin(GL_QUADS);
     glTexCoord2f(0.0f, 0.0f); glVertex2f(rx, ry);
     glTexCoord2f(1.0f, 0.0f); glVertex2f(rx + rw, ry);
@@ -2527,10 +2626,12 @@ void WorkbenchUI::draw_select(const std::string& id, RectF r, const std::string&
         if (is_open) {
             open_select_id_.clear();
             select_open_anim_ = 0.0f;
+            select_sb_dragging_ = false;
         } else {
             open_select_id_ = id;
             select_open_anim_ = snap_animations_ ? 1.0f : 0.0f;
             select_scroll_y_ = 0.0f;
+            select_sb_dragging_ = false;
         }
         select_just_toggled_ = true;
     }
@@ -2568,27 +2669,37 @@ void WorkbenchUI::render_active_select_overlay() {
 
     const float item_h = 28.0f;
     const float pad_v = 6.0f;
-    const float max_popup_w = std::min(520.0f, std::max(160.0f, static_cast<float>(win_w_) - 24.0f));
+    const float max_popup_w = std::min(540.0f, std::max(160.0f, static_cast<float>(win_w_) - 24.0f));
+    float full_h = static_cast<float>(ov.options.size()) * item_h + pad_v * 2.0f;
+    float space_below = static_cast<float>(win_h_) - (ov.trigger_rect.y + ov.trigger_rect.h + 13.0f);
+    float space_above = ov.trigger_rect.y - 13.0f;
+    bool open_up = (space_below < std::min(full_h, 420.0f) && space_above > space_below);
+    float avail_h = std::max(96.0f, open_up ? space_above : space_below);
+    float max_menu_h = std::min(std::min(420.0f, static_cast<float>(win_h_) - 24.0f), avail_h);
+    if (full_h > max_menu_h + 1.0f) {
+        // Snap scrolling viewport to exact whole rows so bottom row is never sliced in half
+        int vis_rows = std::max(3, static_cast<int>(std::floor((max_menu_h - pad_v * 2.0f) / item_h)));
+        max_menu_h = static_cast<float>(vis_rows) * item_h + pad_v * 2.0f;
+    }
+    float target_h = std::min(full_h, max_menu_h);
+    bool has_sb = (full_h > target_h + 1.0f);
+    float sb_pad = has_sb ? (SCROLLBAR_W + 9.0f) : 0.0f;
+
     float max_opt_w = std::max(ov.trigger_rect.w, ov.menu_min_w);
     for (const auto& opt : ov.options) {
         float lw = measure_text_w(opt.label, true, true);
-        float sw = opt.sublabel.empty() ? 0.0f : (std::min(120.0f, measure_text_w(opt.sublabel, true, false)) + 16.0f);
-        float w = 28.0f + lw + 18.0f + sw;
+        float sw = opt.sublabel.empty() ? 0.0f : (std::min(168.0f, measure_text_w(opt.sublabel, true, false)) + 16.0f);
+        float w = 36.0f + lw + 18.0f + sw + sb_pad;
         max_opt_w = std::max(max_opt_w, w);
     }
-    float menu_w = std::clamp(max_opt_w, 128.0f, max_popup_w);
-    float full_h = static_cast<float>(ov.options.size()) * item_h + pad_v * 2.0f;
-    float max_menu_h = std::min(420.0f, static_cast<float>(win_h_) - 40.0f);
-    float target_h = std::min(full_h, max_menu_h);
+    float menu_w = std::clamp(max_opt_w, 136.0f, max_popup_w);
     float draw_h = std::max(24.0f, target_h * (0.25f + 0.75f * ease));
-
-    float space_below = static_cast<float>(win_h_) - (ov.trigger_rect.y + ov.trigger_rect.h + 10.0f);
-    bool open_up = (space_below < target_h && ov.trigger_rect.y > target_h + 12.0f);
 
     float menu_x = std::clamp(ov.trigger_rect.x, 8.0f, std::max(8.0f, static_cast<float>(win_w_) - menu_w - 8.0f));
     float menu_y = open_up
         ? (ov.trigger_rect.y - 5.0f - draw_h)
         : (ov.trigger_rect.y + ov.trigger_rect.h + 5.0f);
+    menu_y = std::clamp(menu_y, 8.0f, std::max(8.0f, static_cast<float>(win_h_) - draw_h - 8.0f));
 
     RectF menu_r{menu_x, menu_y, menu_w, draw_h};
 
@@ -2599,16 +2710,19 @@ void WorkbenchUI::render_active_select_overlay() {
     stroke_rounded_rect(menu_r.x, menu_r.y, menu_r.w, menu_r.h, 9.0f,
                         {ov.accent.r * 0.55f + 0.16f, ov.accent.g * 0.55f + 0.18f, ov.accent.b * 0.55f + 0.22f, 0.90f * ease}, 1.2f);
 
-    float max_sc = std::max(0.0f, full_h - target_h);
-    select_scroll_y_ = std::clamp(select_scroll_y_, 0.0f, max_sc);
+    select_max_scroll_ = std::max(0.0f, full_h - target_h);
+    select_scroll_y_ = std::clamp(select_scroll_y_, 0.0f, select_max_scroll_);
+    RectF sb_track{menu_r.x + menu_r.w - SCROLLBAR_W - 4.0f, menu_r.y + 6.0f, SCROLLBAR_W, std::max(16.0f, menu_r.h - 12.0f)};
+    bool over_sb = has_sb && sb_track.contains(mouse_x_, mouse_y_);
 
     push_clip(menu_r.x + 2.0f, menu_r.y + 2.0f, menu_r.w - 4.0f, menu_r.h - 4.0f);
     int chosen = -1;
     for (int i = 0; i < static_cast<int>(ov.options.size()); ++i) {
         float iy = menu_r.y + pad_v + static_cast<float>(i) * item_h - select_scroll_y_;
-        RectF ir{menu_r.x + 5.0f, iy, menu_r.w - 10.0f, item_h - 2.0f};
+        RectF ir{menu_r.x + 5.0f, iy, menu_r.w - 10.0f - sb_pad, item_h - 2.0f};
+        if (ir.y + ir.h < menu_r.y || ir.y > menu_r.y + menu_r.h) continue;
         bool is_cur = (i == ov.current_index) || ov.options[i].checked;
-        bool hov = menu_r.contains(mouse_x_, mouse_y_) && ir.contains(mouse_x_, mouse_y_);
+        bool hov = !over_sb && !select_sb_dragging_ && menu_r.contains(mouse_x_, mouse_y_) && ir.contains(mouse_x_, mouse_y_);
         float rht = animate_scalar("sr:" + ov.id + ":" + std::to_string(i), hov ? 1.0f : 0.0f, 24.0f);
 
         if (is_cur || rht > 0.02f) {
@@ -2627,12 +2741,12 @@ void WorkbenchUI::render_active_select_overlay() {
         std::string fit_sub;
         float sub_alloc = 0.0f;
         if (!ov.options[i].sublabel.empty()) {
-            float sub_cap = std::min(120.0f, ir.w * 0.32f);
+            float sub_cap = std::min(168.0f, ir.w * 0.42f);
             fit_sub = truncate_to_width(ov.options[i].sublabel, sub_cap, true, false);
             sub_alloc = measure_text_w(fit_sub, true, false) + 12.0f;
         }
-        float lbl_max_w = std::max(ir.w * 0.64f - 28.0f, ir.w - 30.0f - sub_alloc);
-        std::string fit_lbl = truncate_to_width(ov.options[i].label, std::max(30.0f, lbl_max_w), true, is_cur);
+        float lbl_max_w = std::max(30.0f, ir.w - 32.0f - sub_alloc);
+        std::string fit_lbl = truncate_to_width(ov.options[i].label, lbl_max_w, true, is_cur);
         Color4 tc = is_cur ? Color4{COL_TEXT.r, COL_TEXT.g, COL_TEXT.b, ease}
                            : Color4{COL_TEXT_SUB.r + (COL_TEXT.r - COL_TEXT_SUB.r) * rht,
                                     COL_TEXT_SUB.g + (COL_TEXT.g - COL_TEXT_SUB.g) * rht,
@@ -2649,18 +2763,69 @@ void WorkbenchUI::render_active_select_overlay() {
             chosen = i;
         }
     }
+
+    // Subtle scroll fade edges & visible interactive scrollbar when menu overflows max height
+    if (has_sb) {
+        if (select_scroll_y_ > 1.0f) {
+            fill_rounded_rect_grad(menu_r.x + 2.0f, menu_r.y + 2.0f, menu_r.w - 4.0f - sb_pad, 14.0f, 0.0f,
+                                   {COL_POPOVER.r, COL_POPOVER.g, COL_POPOVER.b, 0.90f * ease},
+                                   {COL_POPOVER.r, COL_POPOVER.g, COL_POPOVER.b, 0.0f});
+        }
+        if (select_scroll_y_ < select_max_scroll_ - 1.0f) {
+            fill_rounded_rect_grad(menu_r.x + 2.0f, menu_r.y + menu_r.h - 14.0f, menu_r.w - 4.0f - sb_pad, 12.0f, 0.0f,
+                                   {COL_POPOVER.r, COL_POPOVER.g, COL_POPOVER.b, 0.0f},
+                                   {COL_POPOVER.r, COL_POPOVER.g, COL_POPOVER.b, 0.85f * ease});
+        }
+    }
     pop_clip();
+
+    // Draw high-contrast interactive scrollbar outside item clip so thumb is unmistakably visible
+    if (has_sb) {
+        fill_rounded_rect(sb_track.x, sb_track.y, sb_track.w, sb_track.h, 3.5f, {0.14f, 0.18f, 0.25f, 0.94f * ease});
+        float thumb_h = std::clamp(sb_track.h * (target_h / std::max(1.0f, full_h)), 28.0f, sb_track.h);
+        float travel = std::max(1.0f, sb_track.h - thumb_h);
+        float thumb_y = sb_track.y + (select_scroll_y_ / std::max(1.0f, select_max_scroll_)) * travel;
+        RectF thumb{sb_track.x + 1.0f, thumb_y, std::max(5.0f, sb_track.w - 2.0f), thumb_h};
+        if (mouse_just_pressed_ && !select_just_toggled_) {
+            if (thumb.contains(mouse_x_, mouse_y_)) {
+                select_sb_dragging_ = true;
+                select_sb_drag_off_ = mouse_y_ - thumb_y;
+            } else if (sb_track.contains(mouse_x_, mouse_y_)) {
+                float u = std::clamp((mouse_y_ - sb_track.y - thumb_h * 0.5f) / travel, 0.0f, 1.0f);
+                select_scroll_y_ = u * select_max_scroll_;
+                select_sb_dragging_ = true;
+                select_sb_drag_off_ = thumb_h * 0.5f;
+            }
+        }
+        if (select_sb_dragging_) {
+            if (mouse_down_) {
+                float u = std::clamp((mouse_y_ - select_sb_drag_off_ - sb_track.y) / travel, 0.0f, 1.0f);
+                select_scroll_y_ = u * select_max_scroll_;
+                thumb.y = sb_track.y + u * travel;
+            } else {
+                select_sb_dragging_ = false;
+            }
+        }
+        Color4 tc = select_sb_dragging_ ? ov.accent
+                  : (over_sb ? Color4{0.58f, 0.78f, 0.94f, 0.98f * ease}
+                             : Color4{0.46f, 0.64f, 0.82f, 0.95f * ease});
+        fill_rounded_rect(thumb.x, thumb.y, thumb.w, thumb.h, 2.5f, tc);
+    } else {
+        select_sb_dragging_ = false;
+    }
 
     if (chosen >= 0) {
         auto cb = ov.on_select;
         open_select_id_.clear();
         select_open_anim_ = 0.0f;
+        select_sb_dragging_ = false;
         suppress_mouse_until_release_ = true;
         if (cb) cb(chosen);
-    } else if (mouse_just_pressed_ && !select_just_toggled_ &&
+    } else if (mouse_just_pressed_ && !select_just_toggled_ && !select_sb_dragging_ &&
                !menu_r.contains(mouse_x_, mouse_y_) && !ov.trigger_rect.contains(mouse_x_, mouse_y_)) {
         open_select_id_.clear();
         select_open_anim_ = 0.0f;
+        select_sb_dragging_ = false;
         suppress_mouse_until_release_ = true;
     }
 }
@@ -3174,7 +3339,7 @@ bool WorkbenchUI::process_event(const SDL_Event& ev) {
             alt_held_ = (mods & SDL_KMOD_ALT) != 0;
 
             if (is_select_open()) {
-                select_scroll_y_ = std::max(0.0f, select_scroll_y_ - ev.wheel.y * 32.0f);
+                select_scroll_y_ = std::clamp(select_scroll_y_ - ev.wheel.y * 32.0f, 0.0f, select_max_scroll_);
                 break;
             }
 
@@ -3337,6 +3502,7 @@ bool WorkbenchUI::process_event(const SDL_Event& ev) {
             } else if (sym == SDLK_ESCAPE && is_select_open()) {
                 open_select_id_.clear();
                 select_open_anim_ = 0.0f;
+                select_sb_dragging_ = false;
             } else if (sym == SDLK_ESCAPE && output_picker_open_) {
                 output_picker_open_ = false;
             } else if (sym == SDLK_V && !ctrl_held_ && !alt_held_ && !sg_edit_lyric_active_) {
@@ -3676,21 +3842,32 @@ void WorkbenchUI::render_top_bar() {
     // Zone 2 (Center): Guided 3-Mode Workflow Switcher (Comp hidden in Menu!)
     // -----------------------------------------------------------------------
     {
-        struct ViewTab { ViewMode mode; const char* label; Color4 accent; const char* tip; const char* key; };
+        struct ViewTab { ViewMode mode; const char* label; const char* short_lbl; Color4 accent; const char* tip; const char* key; };
         const bool show_comp_tab = (vm == ViewMode::SwipeComp);
         static const ViewTab ALL_TABS[4] = {
-            {ViewMode::SingGuide,  "1 Guide & Sing", COL_EMERALD, "Follow lyrics & edit melody notes.", "1"},
-            {ViewMode::PitchBlobs, "2 Tune Vocal",   COL_VIOLET,  "Chop, bend & smooth recorded vocals.", "2"},
-            {ViewMode::AlignLanes, "3 Align Layers", COL_CYAN,    "Time-lock doubles & harmonies to Guide.", "3"},
-            {ViewMode::SwipeComp,  "4 Comp",         COL_AMBER,   "Pick best phrases across multiple takes.", "4"},
+            {ViewMode::SingGuide,  "1 Guide & Sing", "1 Guide", COL_EMERALD, "Follow lyrics & edit melody notes.", "1"},
+            {ViewMode::PitchBlobs, "2 Tune Vocal",   "2 Tune",  COL_VIOLET,  "Chop, bend & smooth recorded vocals.", "2"},
+            {ViewMode::AlignLanes, "3 Align Layers", "3 Align", COL_CYAN,    "Time-lock doubles & harmonies to Guide.", "3"},
+            {ViewMode::SwipeComp,  "4 Comp",         "4 Comp",  COL_AMBER,   "Pick best phrases across multiple takes.", "4"},
         };
         const int tab_count = show_comp_tab ? 4 : 3;
-        const float seg_w = show_comp_tab ? 104.0f : 114.0f;
         const float pad = 3.0f;
+        const float zone_l = left_end + 10.0f;
+        const float zone_r = right_start - 10.0f;
+        const float avail_center = std::max(120.0f, zone_r - zone_l);
+        const float ideal_seg_w = show_comp_tab ? 104.0f : 114.0f;
+        const float seg_w = std::clamp((avail_center - pad * 2.0f) / static_cast<float>(tab_count), 54.0f, ideal_seg_w);
+        bool use_short_lbl = false;
+        for (int i = 0; i < tab_count; ++i) {
+            if (measure_text_w(ALL_TABS[i].label, true, true) + 12.0f > seg_w) {
+                use_short_lbl = true;
+                break;
+            }
+        }
         const float track_w = seg_w * static_cast<float>(tab_count) + pad * 2.0f;
         const float ideal_cx = (static_cast<float>(win_w_) - track_w) * 0.5f;
-        const float track_x = std::clamp(ideal_cx, left_end + 14.0f,
-                                         std::max(left_end + 14.0f, right_start - track_w - 14.0f));
+        const float max_tx = std::max(zone_l, zone_r - track_w);
+        const float track_x = std::clamp(ideal_cx, zone_l, max_tx);
 
         RectF track{track_x, by, track_w, bh};
         fill_rounded_rect(track.x, track.y, track.w, track.h, 8.0f, {0.055f, 0.064f, 0.084f, 1.0f});
@@ -3735,8 +3912,10 @@ void WorkbenchUI::render_top_bar() {
                 fill_rounded_rect(sr.x + 1.0f, sr.y + 1.0f, sr.w - 2.0f, sr.h - 2.0f, 5.0f,
                                   {1.0f, 1.0f, 1.0f, 0.05f * ht});
             }
-            float tw = measure_text_w(ALL_TABS[i].label, true, is_act);
-            draw_text(ALL_TABS[i].label, sr.x + (sr.w - tw) * 0.5f, sr.y + (sr.h - 14.0f) * 0.5f - 0.5f,
+            const char* raw_lbl = use_short_lbl ? ALL_TABS[i].short_lbl : ALL_TABS[i].label;
+            std::string fit_lbl = truncate_to_width(raw_lbl, std::max(12.0f, sr.w - 8.0f), true, is_act);
+            float tw = measure_text_w(fit_lbl, true, is_act);
+            draw_text(fit_lbl, sr.x + (sr.w - tw) * 0.5f, sr.y + (sr.h - 14.0f) * 0.5f - 0.5f,
                       is_act ? COL_TEXT : lerp_col(COL_TEXT_DIM, COL_TEXT_SUB, ht), true, is_act);
             if (hov && mouse_just_pressed_) {
                 if (ALL_TABS[i].mode != ViewMode::SwipeComp && session_->comp_solo) {
@@ -3904,46 +4083,60 @@ void WorkbenchUI::render_mode_strip(RectF area) {
     const ViewMode vm = session_->view_mode;
 
     if (vm == ViewMode::PitchBlobs) {
+        const bool compact_pb = (area.w < 700.0f);
+        float rx = area.x + area.w - 12.0f;
+        const float vl_w = compact_pb ? 96.0f : 126.0f;
+        const float ab_w = compact_pb ? 62.0f : 74.0f;
+        RectF vl_r{rx - vl_w, by, vl_w, bh};
+        rx = vl_r.x - 6.0f;
+        RectF ab_r{rx - ab_w, by, ab_w, bh};
+        const float left_limit = ab_r.x - 8.0f;
+
         float lx = area.x + 12.0f;
-        fill_rounded_rect(lx, by, 214.0f, bh, 6.0f, {0.045f, 0.055f, 0.076f, 1.0f});
-        stroke_rounded_rect(lx, by, 214.0f, bh, 6.0f, COL_BORDER, 1.0f);
-        const char* T_LABELS[3] = {"Grab V", "Slice C", "Range T"};
+        const float t_btn_w = compact_pb ? 54.0f : 68.0f;
+        const float tool_w = t_btn_w * 3.0f + 10.0f;
+        fill_rounded_rect(lx, by, tool_w, bh, 6.0f, {0.045f, 0.055f, 0.076f, 1.0f});
+        stroke_rounded_rect(lx, by, tool_w, bh, 6.0f, COL_BORDER, 1.0f);
+        const char* T_LABELS[3] = {compact_pb ? "Grab" : "Grab V", compact_pb ? "Slice" : "Slice C", compact_pb ? "Range" : "Range T"};
         const PianoRollTool T_KINDS[3] = {PianoRollTool::Grabber, PianoRollTool::Slicer, PianoRollTool::TimeRange};
         const Color4 T_COLS[3] = {COL_CYAN, COL_AMBER, COL_VIOLET};
         for (int ti = 0; ti < 3; ++ti) {
-            RectF tr{lx + 2.0f + ti * 70.0f, by + 2.0f, 68.0f, bh - 4.0f};
+            RectF tr{lx + 2.0f + ti * (t_btn_w + 2.0f), by + 2.0f, t_btn_w, bh - 4.0f};
             if (draw_button("pb_tool_" + std::to_string(ti), tr, T_LABELS[ti], editor_tool_ == T_KINDS[ti], T_COLS[ti], true, can_hit)) {
                 editor_tool_ = T_KINDS[ti];
             }
         }
-        lx += 224.0f;
+        lx += tool_w + 8.0f;
         draw_line(lx, by + 5.0f, lx, by + bh - 5.0f, {0.26f, 0.30f, 0.38f, 0.55f}, 1.0f);
-        lx += 10.0f;
+        lx += 8.0f;
 
-        RectF sg_r{lx, by, 108.0f, bh};
-        if (draw_button("snap_guide_btn", sg_r, "Snap to Guide", false, COL_EMERALD, true, can_hit)) {
+        const float sg_w = compact_pb ? 78.0f : 108.0f;
+        const float bws_w = compact_pb ? 68.0f : 86.0f;
+        float rem_l = left_limit - lx;
+        float eff_sg_w = std::min(sg_w, std::max(54.0f, rem_l - 6.0f - 52.0f));
+        RectF sg_r{lx, by, eff_sg_w, bh};
+        if (draw_button("snap_guide_btn", sg_r, compact_pb ? "Snap" : "Snap to Guide", false, COL_EMERALD, true, can_hit)) {
             pending_action_ = "snap_to_guide";
         }
         register_tooltip("pb_snap_g", sg_r, "Snap to Guide", "Locks selected or full take notes to your Guide melody.");
-        lx += 114.0f;
+        lx += eff_sg_w + 6.0f;
 
-        RectF bws_r{lx, by, 86.0f, bh};
-        if (draw_button("pb_bw_sync", bws_r, "DAW Sync", auto_punch_bitwig_, COL_EMERALD, true, can_hit)) {
-            auto_punch_bitwig_ = !auto_punch_bitwig_;
-            set_status(auto_punch_bitwig_
-                ? "DAW Sync ON — edited vocal sections punch in-place onto your DAW track."
-                : "DAW Sync OFF — edits stay inside NOVA Align until Return to DAW.");
+        float eff_bws_w = std::min(bws_w, std::max(46.0f, left_limit - lx));
+        if (eff_bws_w >= 46.0f) {
+            RectF bws_r{lx, by, eff_bws_w, bh};
+            if (draw_button("pb_bw_sync", bws_r, (eff_bws_w < 68.0f) ? "Sync" : "DAW Sync", auto_punch_bitwig_, COL_EMERALD, true, can_hit)) {
+                auto_punch_bitwig_ = !auto_punch_bitwig_;
+                set_status(auto_punch_bitwig_
+                    ? "DAW Sync ON — edited vocal sections punch in-place onto your DAW track."
+                    : "DAW Sync OFF — edits stay inside NOVA Align until Return to DAW.");
+            }
+            register_tooltip("pb_bw_sync_t", bws_r, "Live DAW Section Sync",
+                             "Punches ONLY the edited bar section back into your DAW when playback stops.");
+            lx += eff_bws_w + 8.0f;
         }
-        register_tooltip("pb_bw_sync_t", bws_r, "Live DAW Section Sync",
-                         "Punches ONLY the edited bar section back into your DAW when playback stops.");
-        lx += 96.0f;
 
         // Right-aligned A/B Raw + View & Layers dropdown
-        float rx = area.x + area.w - 12.0f;
-        RectF vl_r{rx - 126.0f, by, 126.0f, bh};
-        rx = vl_r.x - 6.0f;
-        RectF ab_r{rx - 74.0f, by, 74.0f, bh};
-        if (draw_button("bypass", ab_r, session_->bypass_processed ? "RAW" : "A/B Raw",
+        if (draw_button("bypass", ab_r, session_->bypass_processed ? "RAW" : (compact_pb ? "A/B" : "A/B Raw"),
                         session_->bypass_processed, COL_AMBER, true, can_hit)) {
             session_->bypass_processed = !session_->bypass_processed;
             if (audio_) audio_->bump_session_audio_gen();
@@ -3959,7 +4152,7 @@ void WorkbenchUI::render_mode_strip(RectF area) {
             {"Overlay: Clean Grid",     cur_ov == 2 ? "Active" : "Solo view"},
             {"+ Clone Safe Harmony",    "Diatonic"}
         };
-        draw_select("sel_pb_view", vl_r, "View & Layers", vl_opts, cur_ov + 2,
+        draw_select("sel_pb_view", vl_r, compact_pb ? "View" : "View & Layers", vl_opts, cur_ov + 2,
                     [this](int idx) {
                         if (idx == 0 || idx == 1) {
                             float factor = (idx == 0) ? 0.78f : 1.25f;
@@ -4002,27 +4195,35 @@ void WorkbenchUI::render_mode_strip(RectF area) {
         }
     } else if (vm == ViewMode::AlignLanes) {
         const bool eff_edit_markers = (align_pin_tool_ == AlignPinTool::EditMarkers) ^ ctrl_held_;
+        const bool compact_al = (area.w < 680.0f);
+        float rx = area.x + area.w - 12.0f;
+        RectF ab_r{rx - (compact_al ? 60.0f : 74.0f), by, compact_al ? 60.0f : 74.0f, bh};
+        RectF ar{ab_r.x - (compact_al ? 82.0f : 96.0f), by, compact_al ? 76.0f : 90.0f, bh};
+
         float lx = area.x + 12.0f;
-        draw_text("ALIGN LAYERS", lx, by + 6.5f, COL_TEXT_SUB, true, true);
-        lx += measure_text_w("ALIGN LAYERS", true, true) + 12.0f;
+        const char* hdr_lbl = compact_al ? "ALIGN" : "ALIGN LAYERS";
+        draw_text(hdr_lbl, lx, by + 6.5f, COL_TEXT_SUB, true, true);
+        lx += measure_text_w(hdr_lbl, true, true) + 10.0f;
         draw_line(lx, by + 5.0f, lx, by + bh - 5.0f, {0.26f, 0.30f, 0.38f, 0.55f}, 1.0f);
-        lx += 10.0f;
+        lx += 8.0f;
 
         // Segmented 2-mode Warp Marker pill (holding Ctrl flips the lit pill live!)
-        const float pill_w = 216.0f;
+        const float max_pill_w = std::max(120.0f, ar.x - lx - 10.0f);
+        const float pill_w = std::min(compact_al ? 176.0f : 216.0f, max_pill_w);
+        const float half_pw = (pill_w - 6.0f) * 0.5f;
         fill_rounded_rect(lx, by, pill_w, bh, 6.0f, {0.045f, 0.055f, 0.076f, 1.0f});
         stroke_rounded_rect(lx, by, pill_w, bh, 6.0f,
                             eff_edit_markers ? Color4{COL_AMBER.r, COL_AMBER.g, COL_AMBER.b, 0.55f}
                                              : Color4{COL_CYAN.r, COL_CYAN.g, COL_CYAN.b, 0.45f}, 1.0f);
-        RectF str_r{lx + 2.0f, by + 2.0f, 106.0f, bh - 4.0f};
-        RectF edt_r{lx + 110.0f, by + 2.0f, 104.0f, bh - 4.0f};
-        if (draw_button("align_tool_stretch", str_r, "Stretch Audio", !eff_edit_markers, COL_CYAN, true, can_hit)) {
+        RectF str_r{lx + 2.0f, by + 2.0f, half_pw, bh - 4.0f};
+        RectF edt_r{lx + 4.0f + half_pw, by + 2.0f, half_pw, bh - 4.0f};
+        if (draw_button("align_tool_stretch", str_r, (half_pw < 86.0f) ? "Stretch" : "Stretch Audio", !eff_edit_markers, COL_CYAN, true, can_hit)) {
             align_pin_tool_ = AlignPinTool::StretchAudio;
             set_status("Marker Tool -> Stretch Audio (drag marker to time-warp phrase; hold Ctrl to edit markers).");
         }
         register_tooltip("al_tool_str_t", str_r, "Stretch Audio",
                          "Drag a marker to stretch audio between neighbors with fixed source anchor.", "Ctrl");
-        if (draw_button("align_tool_edit", edt_r, "Edit Markers", eff_edit_markers, COL_AMBER, true, can_hit)) {
+        if (draw_button("align_tool_edit", edt_r, (half_pw < 86.0f) ? "Markers" : "Edit Markers", eff_edit_markers, COL_AMBER, true, can_hit)) {
             align_pin_tool_ = AlignPinTool::EditMarkers;
             set_status("Marker Tool -> Edit Markers (click empty waveform to add, drag to slip without stretching).");
         }
@@ -4030,14 +4231,11 @@ void WorkbenchUI::render_mode_strip(RectF area) {
                          "Click to drop a marker or drag to slip it along the audio without stretching.", "Ctrl");
         lx += pill_w + 10.0f;
 
-        float rx = area.x + area.w - 12.0f;
-        RectF ab_r{rx - 74.0f, by, 74.0f, bh};
-        if (draw_button("bypass", ab_r, session_->bypass_processed ? "RAW" : "A/B Raw",
+        if (draw_button("bypass", ab_r, session_->bypass_processed ? "RAW" : (compact_al ? "A/B" : "A/B Raw"),
                         session_->bypass_processed, COL_AMBER, true, can_hit)) {
             session_->bypass_processed = !session_->bypass_processed;
             if (audio_) audio_->bump_session_audio_gen();
         }
-        RectF ar{ab_r.x - 96.0f, by, 90.0f, bh};
         if (draw_button("align_all", ar, "Align All", true, COL_EMERALD, true, can_hit)) {
             pending_action_ = "align_all";
         }
@@ -4048,9 +4246,8 @@ void WorkbenchUI::render_mode_strip(RectF area) {
                       ctrl_held_ ? COL_AMBER : COL_TEXT_DIM, true, ctrl_held_);
         }
     } else {
-        // ViewMode::SwipeComp (optional multi-take comping view)
-        draw_text("MULTI-TAKE COMP  ·  Drag across takes to pick the best phrases",
-                  area.x + 14.0f, by + 6.5f, COL_TEXT_SUB, true, true);
+        // ViewMode::SwipeComp (optional multi-take comping view) — right cluster computed first so hint never collides!
+        const bool compact_cp = (area.w < 720.0f);
         float rx = area.x + area.w - 12.0f;
         std::vector<std::string> layers = {"lead"};
         if (const VocalVariation* v = session_->vocal_guide.active_variation()) {
@@ -4069,7 +4266,27 @@ void WorkbenchUI::render_mode_strip(RectF area) {
             cl_opts.push_back({layers[i], ""});
             if (active_comp_layer_ == layers[i]) cl_cur = static_cast<int>(i);
         }
-        RectF cl_r{rx - 130.0f, by, 130.0f, bh};
+        const float cl_w = compact_cp ? 104.0f : 130.0f;
+        const float sc_w = compact_cp ? 82.0f : 96.0f;
+        const float ab_w = compact_cp ? 82.0f : 94.0f;
+        const float ag_w = compact_cp ? 102.0f : 136.0f;
+        RectF cl_r{rx - cl_w, by, cl_w, bh};
+        rx = cl_r.x - 6.0f;
+        RectF sc_r{rx - sc_w, by, sc_w, bh};
+        rx = sc_r.x - 6.0f;
+        RectF ab_r{rx - ab_w, by, ab_w, bh};
+        rx = ab_r.x - 6.0f;
+        RectF ag_r{rx - ag_w, by, ag_w, bh};
+
+        const float hint_max_w = ag_r.x - (area.x + 14.0f) - 10.0f;
+        if (hint_max_w >= 88.0f) {
+            const char* hint_raw = (hint_max_w >= 340.0f)
+                ? "MULTI-TAKE COMP  ·  Drag across takes to pick the best phrases"
+                : "MULTI-TAKE COMP";
+            draw_text(truncate_to_width(hint_raw, hint_max_w, true, true),
+                      area.x + 14.0f, by + 6.5f, COL_TEXT_SUB, true, true);
+        }
+
         draw_select("sel_comp_layer", cl_r, "Part: " + layers[cl_cur], cl_opts, cl_cur,
                     [this, layers](int idx) {
                         if (idx >= 0 && idx < static_cast<int>(layers.size())) {
@@ -4086,21 +4303,15 @@ void WorkbenchUI::render_mode_strip(RectF area) {
                             set_status("Comping layer: " + active_comp_layer_);
                         }
                     }, COL_VIOLET, 186.0f);
-        rx = cl_r.x - 6.0f;
-        RectF sc_r{rx - 96.0f, by, 96.0f, bh};
         if (draw_button("solo_comp_btn", sc_r, session_->comp_solo ? "Comp: Solo" : "Comp: Mix",
                         session_->comp_solo, COL_AMBER, true, can_hit)) {
             session_->comp_solo = !session_->comp_solo;
             if (audio_) audio_->bump_session_audio_gen();
         }
-        rx = sc_r.x - 6.0f;
-        RectF ab_r{rx - 94.0f, by, 94.0f, bh};
-        if (draw_button("auto_comp_btn", ab_r, "Auto by Bar", false, COL_CYAN, true, can_hit)) {
+        if (draw_button("auto_comp_btn", ab_r, compact_cp ? "By Bar" : "Auto by Bar", false, COL_CYAN, true, can_hit)) {
             pending_action_ = "auto_comp";
         }
-        rx = ab_r.x - 6.0f;
-        RectF ag_r{rx - 136.0f, by, 136.0f, bh};
-        if (draw_button("auto_comp_guide_btn", ag_r, "Auto-Comp (Guide)", true, COL_EMERALD, true, can_hit)) {
+        if (draw_button("auto_comp_guide_btn", ag_r, compact_cp ? "Auto-Comp" : "Auto-Comp (Guide)", true, COL_EMERALD, true, can_hit)) {
             pending_action_ = "auto_comp_guide";
         }
     }
@@ -4195,6 +4406,15 @@ void WorkbenchUI::render_sidebar() {
     float takes_view_h = std::clamp(n_takes_vis > 0 ? takes_content_h : 54.0f, 54.0f, 200.0f);
     takes_list_rect_ = {0.0f, takes_top, SIDEBAR_W, takes_view_h};
     takes_max_scroll_ = std::max(0.0f, takes_content_h - takes_view_h);
+    if (session_->selected_take_idx != last_selected_take_idx_) {
+        last_selected_take_idx_ = session_->selected_take_idx;
+        if (last_selected_take_idx_ >= 0 && last_selected_take_idx_ < static_cast<int>(session_->takes.size())) {
+            float sel_top = 2.0f + static_cast<float>(last_selected_take_idx_) * (card_h + card_gap);
+            float sel_bot = sel_top + card_h + 4.0f;
+            if (sel_top < takes_scroll_y_) takes_scroll_y_ = sel_top - 2.0f;
+            else if (sel_bot > takes_scroll_y_ + takes_view_h) takes_scroll_y_ = sel_bot - takes_view_h;
+        }
+    }
     takes_scroll_y_ = std::clamp(takes_scroll_y_, 0.0f, takes_max_scroll_);
 
     bool has_takes_sb = (takes_max_scroll_ > 1.0f);
@@ -4330,7 +4550,7 @@ void WorkbenchUI::render_sidebar() {
     y += 26.0f;
 
     auto draw_adv_track_card = [&]() {
-        float adv_t_h = (!tk.is_guide && tk.track_mode != TrackMode::VocalMono) ? 124.0f : 96.0f;
+        float adv_t_h = tk.is_guide ? 62.0f : ((tk.track_mode != TrackMode::VocalMono) ? 124.0f : 96.0f);
         fill_rounded_rect(11.0f, y, outer_w, adv_t_h, 8.0f, COL_SURFACE);
         stroke_rounded_rect(11.0f, y, outer_w, adv_t_h, 8.0f, {COL_BORDER.r, COL_BORDER.g, COL_BORDER.b, 0.55f}, 1.0f);
         float half_w = (sw - 8.0f) * 0.5f;
@@ -4433,11 +4653,12 @@ void WorkbenchUI::render_sidebar() {
         // Compact scope selector row
         draw_text("SCOPE", ix, sy + 2.0f, COL_TEXT_DIM, true, true);
         std::string sel_lbl = has_sel ? (std::to_string(pb_sel_cnt) + " Sel") : "Sel";
+        float sel_w = std::max(44.0f, measure_text_w(sel_lbl, true, true) + 12.0f);
         struct ScopePill { int id; const char* lbl; float w; bool enabled; Color4 col; };
         ScopePill pills[3] = {
             {0, "Global", 46.0f, true, COL_AMBER},
             {1, "Track",  42.0f, true, COL_EMERALD},
-            {2, sel_lbl.c_str(), 44.0f, has_sel, COL_CYAN},
+            {2, sel_lbl.c_str(), sel_w, has_sel, COL_CYAN},
         };
         float total_pw = pills[0].w + pills[1].w + pills[2].w + 6.0f;
         float px_p = ix + sw - total_pw;
@@ -4524,7 +4745,7 @@ void WorkbenchUI::render_sidebar() {
             if (chord_line.empty()) chord_line = "No chords detected yet";
             draw_text(truncate_to_width(chord_line, sw, true, true), ix, y + 28.0f, COL_TEXT, true, true);
             draw_text("Drag green note pills to edit single notes", ix, y + 52.0f, COL_TEXT_DIM, true, false);
-            draw_text("(Shift = cents), or drag amber frame to", ix, y + 68.0f, COL_TEXT_DIM, true, false);
+            draw_text("(Shift = cents), or drag cyan frame to", ix, y + 68.0f, COL_TEXT_DIM, true, false);
             draw_text("transpose chord & re-voice via dropdown.", ix, y + 84.0f, COL_TEXT_DIM, true, false);
             y += sec3_h + 8.0f;
         } else {
@@ -4853,11 +5074,12 @@ void WorkbenchUI::render_ruler(RectF area) {
                     draw_line(ax, area.y + loop_lane_h, ax, area.y + area.h,
                               {COL_AMBER.r, COL_AMBER.g, COL_AMBER.b, 0.72f}, 1.2f);
                 }
+                // Keep cue anchor triangle tucked at bottom of ruler lane so it never overlaps "Bar N" text
                 glColor4f(COL_AMBER.r, COL_AMBER.g, COL_AMBER.b, 0.94f);
                 glBegin(GL_TRIANGLES);
-                glVertex2f(ax - 5.0f, area.y + loop_lane_h + 0.5f);
-                glVertex2f(ax + 5.0f, area.y + loop_lane_h + 0.5f);
-                glVertex2f(ax, area.y + loop_lane_h + 7.5f);
+                glVertex2f(ax - 4.5f, area.y + area.h - 0.5f);
+                glVertex2f(ax + 4.5f, area.y + area.h - 0.5f);
+                glVertex2f(ax, area.y + area.h - 6.5f);
                 glEnd();
             }
         }
@@ -4926,20 +5148,38 @@ void WorkbenchUI::render_align_lanes(RectF area) {
 
     if (session_->takes.empty()) {
         const bool can_empty_hit = !modal_overlay_open() && !suppress_mouse_until_release_;
-        float cy = lanes_area.y + lanes_area.h * 0.40f;
         std::string h1 = "LOAD VOCAL TAKES OR COMP LAYERS";
-        std::string h2 = "Import WAV/FLAC files, Arm Track Capture to transfer from your DAW, or drop files onto this window (not the DAW rack)";
-        draw_text(h1, lanes_area.x + (lanes_area.w - measure_text_w(h1, false, true)) * 0.5f, cy, COL_CYAN, false, true);
-        draw_text(h2, lanes_area.x + (lanes_area.w - measure_text_w(h2, true, false)) * 0.5f, cy + 26.0f, COL_TEXT_DIM, true, false);
+        std::string h2a = "Import WAV/FLAC files or Arm Track Capture to transfer from your DAW,";
+        std::string h2b = "or drop audio files directly onto this window.";
+        std::string h1_fit = truncate_to_width(h1, lanes_area.w - 32.0f, false, true);
         float bw_imp = 176.0f, bw_cap = 152.0f, bw_pull = 156.0f, bw_comp = 156.0f;
         float tot_w = bw_imp + bw_cap + bw_pull + bw_comp + 24.0f;
-        float bx = lanes_area.x + (lanes_area.w - tot_w) * 0.5f;
-        float by_btn = cy + 54.0f;
-        if (draw_button("empty_import_audio", {bx, by_btn, bw_imp, 30.0f}, "Import Audio / Comp...", true, COL_CYAN, true, can_empty_hit)) {
+        bool wrap_2x2 = (tot_w + 32.0f > lanes_area.w);
+        float cy = lanes_area.y + lanes_area.h * (wrap_2x2 ? 0.32f : 0.38f);
+        draw_text(h1_fit, lanes_area.x + (lanes_area.w - measure_text_w(h1_fit, false, true)) * 0.5f, cy, COL_CYAN, false, true);
+        draw_text(h2a, lanes_area.x + (lanes_area.w - measure_text_w(h2a, true, false)) * 0.5f, cy + 26.0f, COL_TEXT_DIM, true, false);
+        draw_text(h2b, lanes_area.x + (lanes_area.w - measure_text_w(h2b, true, false)) * 0.5f, cy + 43.0f, COL_TEXT_DIM, true, false);
+        float by_btn = cy + 70.0f;
+        RectF r_imp, r_cap, r_pull, r_comp;
+        if (!wrap_2x2) {
+            float bx = lanes_area.x + (lanes_area.w - tot_w) * 0.5f;
+            r_imp  = {bx, by_btn, bw_imp, 30.0f}; bx += bw_imp + 8.0f;
+            r_cap  = {bx, by_btn, bw_cap, 30.0f}; bx += bw_cap + 8.0f;
+            r_pull = {bx, by_btn, bw_pull, 30.0f}; bx += bw_pull + 8.0f;
+            r_comp = {bx, by_btn, bw_comp, 30.0f};
+        } else {
+            float cw = std::min(190.0f, std::max(120.0f, (lanes_area.w - 48.0f) * 0.5f));
+            float row_w = cw * 2.0f + 10.0f;
+            float bx0 = lanes_area.x + (lanes_area.w - row_w) * 0.5f;
+            r_imp  = {bx0, by_btn, cw, 30.0f};
+            r_cap  = {bx0 + cw + 10.0f, by_btn, cw, 30.0f};
+            r_pull = {bx0, by_btn + 38.0f, cw, 30.0f};
+            r_comp = {bx0 + cw + 10.0f, by_btn + 38.0f, cw, 30.0f};
+        }
+        if (draw_button("empty_import_audio", r_imp, "Import Audio / Comp...", true, COL_CYAN, true, can_empty_hit)) {
             pending_action_ = "open_import_takes_dialog";
         }
-        bx += bw_imp + 8.0f;
-        if (draw_button("empty_arm_cap", {bx, by_btn, bw_cap, 30.0f}, "Arm Track Capture", session_->capture_mode == CaptureMode::ManualArm, COL_ROSE, true, can_empty_hit)) {
+        if (draw_button("empty_arm_cap", r_cap, "Arm Track Capture", session_->capture_mode == CaptureMode::ManualArm, COL_ROSE, true, can_empty_hit)) {
             session_->capture_mode = CaptureMode::ManualArm;
             if (audio_) {
                 audio_->set_capture_armed(true);
@@ -4947,12 +5187,10 @@ void WorkbenchUI::render_align_lanes(RectF area) {
             }
             set_status("Track Capture Armed — press Play in your DAW to transfer track audio cleanly into NOVA Align.");
         }
-        bx += bw_cap + 8.0f;
-        if (draw_button("empty_pull_track", {bx, by_btn, bw_pull, 30.0f}, "Pull Current Track", false, COL_EMERALD, true, can_empty_hit)) {
+        if (draw_button("empty_pull_track", r_pull, "Pull Current Track", false, COL_EMERALD, true, can_empty_hit)) {
             pending_action_ = "pull_current_track";
         }
-        bx += bw_pull + 8.0f;
-        if (draw_button("empty_pull_comp", {bx, by_btn, bw_comp, 30.0f}, "Pull Comp Takes", false, COL_AMBER, true, can_empty_hit)) {
+        if (draw_button("empty_pull_comp", r_comp, "Pull Comp Takes", false, COL_AMBER, true, can_empty_hit)) {
             pending_action_ = "pull_comp_takes";
         }
         pop_clip();
@@ -5588,12 +5826,20 @@ void WorkbenchUI::render_pitch_blobs(RectF area) {
         std::snprintf(lbl_lo, sizeof(lbl_lo), "%s%d %s", note_name_pc(cap_lo_m), (cap_lo_m / 12) - 1, mod_mode ? "MOD" : "SWEET");
         std::snprintf(lbl_hi, sizeof(lbl_hi), "%s%d %s", note_name_pc(cap_hi_m), (cap_hi_m / 12) - 1, mod_mode ? "BELT" : "CAP");
         if (y_lo >= grid.y && y_lo <= grid.y + grid.h) {
+            float lw = measure_text_w(lbl_lo, true, true) + 10.0f;
+            float lx = grid.x + grid.w - lw - 6.0f;
+            float ly = std::clamp(y_lo - 15.0f, grid.y + 2.0f, grid.y + grid.h - 16.0f);
             draw_line(grid.x, y_lo, grid.x + grid.w, y_lo, {COL_AMBER.r, COL_AMBER.g, COL_AMBER.b, 0.45f}, 1.2f);
-            draw_text(lbl_lo, grid.x + grid.w - 64.0f, y_lo - 13.0f, {COL_AMBER.r, COL_AMBER.g, COL_AMBER.b, 0.85f}, true, true);
+            fill_rounded_rect(lx, ly, lw, 14.0f, 3.0f, {0.06f, 0.05f, 0.04f, 0.85f});
+            draw_text(lbl_lo, lx + 5.0f, ly + 0.5f, {COL_AMBER.r, COL_AMBER.g, COL_AMBER.b, 0.92f}, true, true);
         }
         if (y_hi >= grid.y && y_hi <= grid.y + grid.h) {
+            float hw = measure_text_w(lbl_hi, true, true) + 10.0f;
+            float hx = grid.x + grid.w - hw - 6.0f;
+            float hy = std::clamp(y_hi - 15.0f, grid.y + 2.0f, grid.y + grid.h - 16.0f);
             draw_line(grid.x, y_hi, grid.x + grid.w, y_hi, {COL_ROSE.r, COL_ROSE.g, COL_ROSE.b, 0.50f}, 1.2f);
-            draw_text(lbl_hi, grid.x + grid.w - 64.0f, y_hi - 13.0f, {COL_ROSE.r, COL_ROSE.g, COL_ROSE.b, 0.90f}, true, true);
+            fill_rounded_rect(hx, hy, hw, 14.0f, 3.0f, {0.08f, 0.04f, 0.05f, 0.85f});
+            draw_text(lbl_hi, hx + 5.0f, hy + 0.5f, {COL_ROSE.r, COL_ROSE.g, COL_ROSE.b, 0.94f}, true, true);
         }
     }
 
@@ -5727,10 +5973,12 @@ void WorkbenchUI::render_pitch_blobs(RectF area) {
                 stroke_rounded_rect(bbr.x, bbr.y, bbr.w, bbr.h, 6.0f,
                                     lerp_col({0.38f, 0.64f, 0.78f, 0.68f}, sel_br ? COL_CYAN : COL_TEXT, bht),
                                     sel_br ? 1.7f : 1.1f);
-                if (bbr.w >= 32.0f) {
+                if (bbr.w >= 38.0f) {
+                    float gdb = (std::fabs(bb.gain_db) < 0.5f) ? 0.0f : bb.gain_db;
                     char blbl[24];
-                    std::snprintf(blbl, sizeof(blbl), "BR %+.0f", bb.gain_db);
-                    draw_text(blbl, bbr.x + 5.0f, bbr.y + (bbr.h - 13.0f) * 0.5f,
+                    std::snprintf(blbl, sizeof(blbl), "BR %+.0f", gdb);
+                    std::string bfit = truncate_to_width(blbl, std::max(14.0f, bbr.w - 8.0f), true, sel_br);
+                    draw_text(bfit, bbr.x + 4.0f, bbr.y + (bbr.h - 13.0f) * 0.5f,
                               lerp_col(COL_TEXT_SUB, COL_TEXT, bht), true, sel_br);
                 }
                 if (hov_br && mouse_just_pressed_) {
@@ -6310,18 +6558,20 @@ void WorkbenchUI::render_pitch_blobs(RectF area) {
             int cur_ti = session_->selected_take_idx;
             if (selected_chord_note_idx_ >= 0 && selected_chord_note_idx_ < static_cast<int>(cb.notes.size())) {
                 auto& cn = cb.notes[selected_chord_note_idx_];
-                RectF mb{grid.x + 10.0f, grid.y + 8.0f, std::min(610.0f, grid.w - 388.0f), 32.0f};
+                RectF mb{grid.x + 10.0f, grid.y + 8.0f, std::min(610.0f, std::max(320.0f, grid.w - 20.0f)), 32.0f};
                 draw_shadow_rect(mb.x, mb.y, mb.w, mb.h, 8.0f, 8.0f, 0.36f);
                 fill_rounded_rect_grad(mb.x, mb.y, mb.w, mb.h, 8.0f, COL_POPOVER, lift_col(COL_POPOVER, -0.02f));
                 stroke_rounded_rect(mb.x, mb.y, mb.w, mb.h, 8.0f, {COL_CYAN.r, COL_CYAN.g, COL_CYAN.b, 0.85f}, 1.2f);
                 float live_m = cn.orig_midi + cn.pitch_offset_st + cb.pitch_shift_st;
                 int nm = static_cast<int>(std::round(live_m));
                 int cents = static_cast<int>(std::round((live_m - static_cast<float>(nm)) * 100.0f));
+                const float btn_grp_w = 296.0f;
+                float bx = std::max(mb.x + 120.0f, mb.x + mb.w - btn_grp_w);
+                float info_max_w = std::max(40.0f, bx - (mb.x + 10.0f) - 8.0f);
                 char info[128];
                 std::snprintf(info, sizeof(info), "NOTE %s%d (%+dc)  %+.2fst  %+.1fdB",
                               note_name_pc(nm), (nm / 12) - 1, cents, cn.pitch_offset_st, cn.gain_db);
-                draw_text(truncate_to_width(info, 286.0f, true, true), mb.x + 10.0f, mb.y + 8.5f, COL_TEXT, true, true);
-                float bx = mb.x + mb.w - 300.0f;
+                draw_text(truncate_to_width(info, info_max_w, true, true), mb.x + 10.0f, mb.y + 8.5f, COL_TEXT, true, true);
                 if (draw_button("cn_snap", {bx, mb.y + 5.0f, 68.0f, 22.0f}, "Snap 0c", false, COL_EMERALD, true)) {
                     push_undo_snapshot();
                     cn.pitch_offset_st = std::round(cn.orig_midi + cn.pitch_offset_st) - cn.orig_midi;
@@ -6343,24 +6593,33 @@ void WorkbenchUI::render_pitch_blobs(RectF area) {
                     refresh_chord_label_from_notes(cb, session_->key_root_pc, session_->scale_kind);
                     re_render_take_idx_ = cur_ti; needs_re_render_take_ = true;
                 }
-                if (draw_button("cn_rst", {bx + 236.0f, mb.y + 5.0f, 56.0f, 22.0f}, "Reset", false, COL_AMBER, true)) {
+                if (draw_button("cn_rst", {bx + 236.0f, mb.y + 5.0f, 54.0f, 22.0f}, "Reset", false, COL_AMBER, true)) {
                     push_undo_snapshot();
                     cn.pitch_offset_st = 0.0f; cn.gain_db = 0.0f; cn.muted = false;
                     refresh_chord_label_from_notes(cb, session_->key_root_pc, session_->scale_kind);
                     re_render_take_idx_ = cur_ti; needs_re_render_take_ = true;
                 }
             } else {
-                RectF mb{grid.x + 10.0f, grid.y + 8.0f, std::min(656.0f, grid.w - 388.0f), 32.0f};
+                RectF mb{grid.x + 10.0f, grid.y + 8.0f, std::min(656.0f, std::max(360.0f, grid.w - 20.0f)), 32.0f};
                 draw_shadow_rect(mb.x, mb.y, mb.w, mb.h, 8.0f, 8.0f, 0.36f);
                 fill_rounded_rect_grad(mb.x, mb.y, mb.w, mb.h, 8.0f, COL_POPOVER, lift_col(COL_POPOVER, -0.02f));
                 stroke_rounded_rect(mb.x, mb.y, mb.w, mb.h, 8.0f, {COL_AMBER.r, COL_AMBER.g, COL_AMBER.b, 0.85f}, 1.2f);
                 int live_r = ((cb.root_pc + static_cast<int>(std::round(cb.pitch_shift_st))) % 12 + 12) % 12;
                 std::string csym = !cb.display_symbol.empty() ? cb.display_symbol
                                  : format_chord_symbol_aware(live_r, cb.bass_pc, cb.quality, session_->key_root_pc, session_->scale_kind);
+                const bool compact_cb = (mb.w < 610.0f);
+                const float sel_w = compact_cb ? 104.0f : 118.0f;
+                const float tune_w = compact_cb ? 46.0f : 54.0f;
+                const float asgn_w = compact_cb ? 56.0f : 68.0f;
+                const float db_w = compact_cb ? 40.0f : 46.0f;
+                const float rst_w = compact_cb ? 46.0f : 54.0f;
+                const float btn_grp_w = sel_w + tune_w + asgn_w + db_w * 2.0f + rst_w + 26.0f;
+                float bx = std::max(mb.x + 8.0f, mb.x + mb.w - btn_grp_w - 6.0f);
+                float info_max_w = std::max(36.0f, bx - (mb.x + 10.0f) - 8.0f);
                 char info[128];
                 std::snprintf(info, sizeof(info), "CHORD %s (%zu)  %+.0fst  %+.1fdB",
                               csym.c_str(), cb.notes.size(), cb.pitch_shift_st, cb.gain_db);
-                draw_text(truncate_to_width(info, 224.0f, true, true), mb.x + 10.0f, mb.y + 8.5f, COL_TEXT, true, true);
+                draw_text(truncate_to_width(info, info_max_w, true, true), mb.x + 10.0f, mb.y + 8.5f, COL_TEXT, true, true);
 
                 // Styled Chord Voicing Select Dropdown (ALL 10 qualities — replaces MAJ/MIN/7/SUS4!)
                 static const std::vector<SelectOption> QUAL_OPTS = {
@@ -6372,9 +6631,9 @@ void WorkbenchUI::render_pitch_blobs(RectF area) {
                 };
                 static const char* QSUF_UI[10] = {"", "m", "5", "maj7", "m7", "7", "sus2", "sus4", "dim", "aug"};
                 int cur_q = std::clamp(cb.quality, 0, 9);
-                float bx = mb.x + mb.w - 416.0f;
-                draw_select("sel_chord_quality", {bx, mb.y + 4.0f, 118.0f, 24.0f},
-                            "Voice: " + QUAL_OPTS[cur_q].label, QUAL_OPTS, cur_q,
+                std::string voice_lbl = compact_cb ? QUAL_OPTS[cur_q].label : ("Voice: " + QUAL_OPTS[cur_q].label);
+                draw_select("sel_chord_quality", {bx, mb.y + 4.0f, sel_w, 24.0f},
+                            voice_lbl, QUAL_OPTS, cur_q,
                             [this, cur_ti, cur_ci, live_r](int idx) {
                                 if (cur_ti >= 0 && cur_ti < static_cast<int>(session_->takes.size())) {
                                     auto& t = session_->takes[cur_ti];
@@ -6387,9 +6646,9 @@ void WorkbenchUI::render_pitch_blobs(RectF area) {
                                         needs_re_render_take_ = true;
                                     }
                                 }
-                            }, COL_VIOLET, 178.0f);
-
-                if (draw_button("cg_tune", {bx + 124.0f, mb.y + 4.0f, 54.0f, 24.0f}, "Tune", false, COL_EMERALD, true)) {
+                            }, COL_VIOLET, 196.0f);
+                bx += sel_w + 5.0f;
+                if (draw_button("cg_tune", {bx, mb.y + 4.0f, tune_w, 24.0f}, "Tune", false, COL_EMERALD, true)) {
                     push_undo_snapshot();
                     for (auto& cn : cb.notes) {
                         cn.pitch_offset_st = std::round(cn.orig_midi) - cn.orig_midi;
@@ -6397,20 +6656,24 @@ void WorkbenchUI::render_pitch_blobs(RectF area) {
                     refresh_chord_label_from_notes(cb, session_->key_root_pc, session_->scale_kind);
                     re_render_take_idx_ = cur_ti; needs_re_render_take_ = true;
                 }
-                if (draw_button("cg_assign", {bx + 182.0f, mb.y + 4.0f, 68.0f, 24.0f}, "Assign", poly_assign_mode_, COL_AMBER, true)) {
+                bx += tune_w + 4.0f;
+                if (draw_button("cg_assign", {bx, mb.y + 4.0f, asgn_w, 24.0f}, "Assign", poly_assign_mode_, COL_AMBER, true)) {
                     poly_assign_mode_ = !poly_assign_mode_;
                 }
-                if (draw_button("cg_m", {bx + 254.0f, mb.y + 4.0f, 46.0f, 24.0f}, "-2dB", false, COL_CYAN, true)) {
+                bx += asgn_w + 4.0f;
+                if (draw_button("cg_m", {bx, mb.y + 4.0f, db_w, 24.0f}, "-2dB", false, COL_CYAN, true)) {
                     push_undo_snapshot();
                     cb.gain_db = std::clamp(cb.gain_db - 2.0f, -18.0f, 12.0f);
                     re_render_take_idx_ = cur_ti; needs_re_render_take_ = true;
                 }
-                if (draw_button("cg_p", {bx + 304.0f, mb.y + 4.0f, 46.0f, 24.0f}, "+2dB", false, COL_EMERALD, true)) {
+                bx += db_w + 4.0f;
+                if (draw_button("cg_p", {bx, mb.y + 4.0f, db_w, 24.0f}, "+2dB", false, COL_EMERALD, true)) {
                     push_undo_snapshot();
                     cb.gain_db = std::clamp(cb.gain_db + 2.0f, -18.0f, 12.0f);
                     re_render_take_idx_ = cur_ti; needs_re_render_take_ = true;
                 }
-                if (draw_button("cg_r", {bx + 354.0f, mb.y + 4.0f, 54.0f, 24.0f}, "Reset", false, COL_ROSE, true)) {
+                bx += db_w + 4.0f;
+                if (draw_button("cg_r", {bx, mb.y + 4.0f, rst_w, 24.0f}, "Reset", false, COL_ROSE, true)) {
                     push_undo_snapshot();
                     cb.pitch_shift_st = 0.0f; cb.gain_db = 0.0f;
                     for (auto& cn : cb.notes) { cn.pitch_offset_st = 0.0f; cn.gain_db = 0.0f; cn.muted = false; }
@@ -6555,11 +6818,13 @@ void WorkbenchUI::render_pitch_blobs(RectF area) {
     if (session_->takes.empty()) {
         const bool can_empty_hit = !modal_overlay_open() && !suppress_mouse_until_release_;
         std::string h1 = "LOAD VOCAL TAKES TO TUNE PITCH";
-        std::string h2 = "Import WAV/FLAC files, Arm Track Capture to transfer from your DAW, or drop files onto this window (not the DAW rack)";
+        std::string h2a = "Import WAV/FLAC files or Arm Track Capture to transfer from your DAW,";
+        std::string h2b = "or drop audio files directly onto this window.";
         float bw_imp = 176.0f, bw_cap = 152.0f, bw_pull = 156.0f, bw_comp = 156.0f;
         float tot_w = bw_imp + bw_cap + bw_pull + bw_comp + 24.0f;
-        float card_w = std::min(grid.w - 32.0f, std::max(tot_w + 44.0f, measure_text_w(h2, true, false) + 44.0f));
-        float card_h = 136.0f;
+        bool wrap_2x2 = (tot_w + 64.0f > grid.w);
+        float card_w = std::min(grid.w - 32.0f, wrap_2x2 ? 460.0f : std::max(tot_w + 44.0f, measure_text_w(h2a, true, false) + 44.0f));
+        float card_h = wrap_2x2 ? 192.0f : 152.0f;
         float card_x = grid.x + (grid.w - card_w) * 0.5f;
         float card_y = grid.y + (grid.h - card_h) * 0.44f;
         draw_shadow_rect(card_x, card_y, card_w, card_h, 12.0f, 14.0f, 0.42f);
@@ -6567,17 +6832,33 @@ void WorkbenchUI::render_pitch_blobs(RectF area) {
                                {0.052f, 0.064f, 0.090f, 0.94f}, {0.042f, 0.050f, 0.072f, 0.94f});
         stroke_rounded_rect(card_x, card_y, card_w, card_h, 12.0f, {0.22f, 0.28f, 0.38f, 0.85f}, 1.15f);
 
-        float cy = card_y + 22.0f;
-        draw_text(h1, grid.x + (grid.w - measure_text_w(h1, false, true)) * 0.5f, cy, COL_CYAN, false, true);
-        std::string h2_fit = truncate_to_width(h2, card_w - 28.0f, true, false);
-        draw_text(h2_fit, grid.x + (grid.w - measure_text_w(h2_fit, true, false)) * 0.5f, cy + 26.0f, COL_TEXT_DIM, true, false);
-        float bx = grid.x + (grid.w - tot_w) * 0.5f;
-        float by_btn = cy + 56.0f;
-        if (draw_button("pb_empty_import_audio", {bx, by_btn, bw_imp, 30.0f}, "Import Audio / Comp...", true, COL_CYAN, true, can_empty_hit)) {
+        float cy = card_y + 20.0f;
+        std::string h1_fit = truncate_to_width(h1, card_w - 28.0f, false, true);
+        draw_text(h1_fit, grid.x + (grid.w - measure_text_w(h1_fit, false, true)) * 0.5f, cy, COL_CYAN, false, true);
+        std::string h2a_fit = truncate_to_width(h2a, card_w - 28.0f, true, false);
+        std::string h2b_fit = truncate_to_width(h2b, card_w - 28.0f, true, false);
+        draw_text(h2a_fit, grid.x + (grid.w - measure_text_w(h2a_fit, true, false)) * 0.5f, cy + 25.0f, COL_TEXT_DIM, true, false);
+        draw_text(h2b_fit, grid.x + (grid.w - measure_text_w(h2b_fit, true, false)) * 0.5f, cy + 41.0f, COL_TEXT_DIM, true, false);
+        float by_btn = cy + 68.0f;
+        RectF r_imp, r_cap, r_pull, r_comp;
+        if (!wrap_2x2) {
+            float bx = grid.x + (grid.w - tot_w) * 0.5f;
+            r_imp  = {bx, by_btn, bw_imp, 30.0f}; bx += bw_imp + 8.0f;
+            r_cap  = {bx, by_btn, bw_cap, 30.0f}; bx += bw_cap + 8.0f;
+            r_pull = {bx, by_btn, bw_pull, 30.0f}; bx += bw_pull + 8.0f;
+            r_comp = {bx, by_btn, bw_comp, 30.0f};
+        } else {
+            float cw = std::max(120.0f, (card_w - 42.0f) * 0.5f);
+            float bx0 = card_x + 16.0f;
+            r_imp  = {bx0, by_btn, cw, 30.0f};
+            r_cap  = {bx0 + cw + 10.0f, by_btn, cw, 30.0f};
+            r_pull = {bx0, by_btn + 38.0f, cw, 30.0f};
+            r_comp = {bx0 + cw + 10.0f, by_btn + 38.0f, cw, 30.0f};
+        }
+        if (draw_button("pb_empty_import_audio", r_imp, "Import Audio / Comp...", true, COL_CYAN, true, can_empty_hit)) {
             pending_action_ = "open_import_takes_dialog";
         }
-        bx += bw_imp + 8.0f;
-        if (draw_button("pb_empty_arm_cap", {bx, by_btn, bw_cap, 30.0f}, "Arm Track Capture", session_->capture_mode == CaptureMode::ManualArm, COL_ROSE, true, can_empty_hit)) {
+        if (draw_button("pb_empty_arm_cap", r_cap, "Arm Track Capture", session_->capture_mode == CaptureMode::ManualArm, COL_ROSE, true, can_empty_hit)) {
             session_->capture_mode = CaptureMode::ManualArm;
             if (audio_) {
                 audio_->set_capture_armed(true);
@@ -6585,12 +6866,10 @@ void WorkbenchUI::render_pitch_blobs(RectF area) {
             }
             set_status("Track Capture Armed — press Play in your DAW to transfer track audio cleanly into NOVA Align.");
         }
-        bx += bw_cap + 8.0f;
-        if (draw_button("pb_empty_pull_track", {bx, by_btn, bw_pull, 30.0f}, "Pull Current Track", false, COL_EMERALD, true, can_empty_hit)) {
+        if (draw_button("pb_empty_pull_track", r_pull, "Pull Current Track", false, COL_EMERALD, true, can_empty_hit)) {
             pending_action_ = "pull_current_track";
         }
-        bx += bw_pull + 8.0f;
-        if (draw_button("pb_empty_pull_comp", {bx, by_btn, bw_comp, 30.0f}, "Pull Comp Takes", false, COL_AMBER, true, can_empty_hit)) {
+        if (draw_button("pb_empty_pull_comp", r_comp, "Pull Comp Takes", false, COL_AMBER, true, can_empty_hit)) {
             pending_action_ = "pull_comp_takes";
         }
     } else if (audio_) {
@@ -6765,12 +7044,14 @@ void WorkbenchUI::render_sing_guide(RectF area) {
     const float tby = dock.y + 6.0f;
     const float tbh = 28.0f;
     const bool can_tb = !modal_overlay_open() && !sg_edit_lyric_active_;
+    const bool compact_sg = (dock.w < 1180.0f);
+    const bool ultra_compact_sg = (dock.w < 1010.0f);
     float lx = dock.x + 12.0f;
 
     // 1. Guide ON/OFF pill + Guide Vol slider
     const bool guide_pitch_on = vg.is_hear_lead_enabled();
     {
-        RectF gp_r{lx, tby, 74.0f, tbh};
+        RectF gp_r{lx, tby, ultra_compact_sg ? 58.0f : (compact_sg ? 62.0f : 74.0f), tbh};
         bool hov = can_tb && gp_r.contains(mouse_x_, mouse_y_);
         float ht = animate_scalar("h:sg_gp", hov ? 1.0f : 0.0f, 20.0f);
         float at = animate_scalar("a:sg_gp", guide_pitch_on ? 1.0f : 0.0f, 18.0f);
@@ -6795,7 +7076,7 @@ void WorkbenchUI::render_sing_guide(RectF area) {
 
     {
         float g_db = audio_ ? audio_->guide_gain_db() : vg.guide_gain_db;
-        RectF vol_r{lx, tby, 104.0f, tbh};
+        RectF vol_r{lx, tby, ultra_compact_sg ? 78.0f : (compact_sg ? 88.0f : 104.0f), tbh};
         sg_guide_vol_rect_ = vol_r;
         bool vol_hov = can_tb && vol_r.contains(mouse_x_, mouse_y_);
         bool vol_act = (active_slider_id_ == "sg_guide_vol");
@@ -6830,20 +7111,24 @@ void WorkbenchUI::render_sing_guide(RectF area) {
         fill_circle(thumb_x, tr_y + 2.0f, vol_act ? 2.4f : 2.0f, bar_c, 10);
         draw_text("Vol", vol_r.x + 8.0f, vol_r.y + 2.5f, guide_pitch_on ? COL_TEXT_SUB : COL_TEXT_DIM, true, true);
         char vb[20];
-        std::snprintf(vb, sizeof(vb), "%+.0f dB", std::fabs(g_db) < 0.05f ? 0.0f : g_db);
+        int g_db_i = static_cast<int>(std::llround(g_db));
+        if (g_db_i == 0) std::snprintf(vb, sizeof(vb), "0 dB");
+        else std::snprintf(vb, sizeof(vb), "%+d dB", g_db_i);
         float vw = measure_text_w(vb, true, true);
         draw_text(vb, vol_r.x + vol_r.w - vw - 8.0f, vol_r.y + 2.5f, bar_c, true, true);
-        lx += vol_r.w + 8.0f;
+        lx += vol_r.w + 6.0f;
     }
 
     draw_line(lx, tby + 4.0f, lx, tby + tbh - 4.0f, {0.26f, 0.30f, 0.38f, 0.55f}, 1.0f);
-    lx += 9.0f;
+    lx += 7.0f;
 
     // 2. Piano-Roll Tools: Grab [V] · Slice [C] · Range [T]
-    fill_rounded_rect(lx, tby, 214.0f, tbh, 6.0f, {0.045f, 0.055f, 0.076f, 1.0f});
-    stroke_rounded_rect(lx, tby, 214.0f, tbh, 6.0f, COL_BORDER, 1.0f);
+    const float sg_t_bw = ultra_compact_sg ? 51.0f : (compact_sg ? 54.0f : 68.0f);
+    const float sg_tool_w = sg_t_bw * 3.0f + 10.0f;
+    fill_rounded_rect(lx, tby, sg_tool_w, tbh, 6.0f, {0.045f, 0.055f, 0.076f, 1.0f});
+    stroke_rounded_rect(lx, tby, sg_tool_w, tbh, 6.0f, COL_BORDER, 1.0f);
     {
-        const char* T_LABELS[3] = {"Grab V", "Slice C", "Range T"};
+        const char* T_LABELS[3] = {compact_sg ? "Grab" : "Grab V", compact_sg ? "Slice" : "Slice C", compact_sg ? "Range" : "Range T"};
         const PianoRollTool T_KINDS[3] = {PianoRollTool::Grabber, PianoRollTool::Slicer, PianoRollTool::TimeRange};
         const Color4 T_COLS[3] = {COL_CYAN, COL_AMBER, COL_VIOLET};
         const char* T_TIPS[3] = {
@@ -6852,7 +7137,7 @@ void WorkbenchUI::render_sing_guide(RectF area) {
             "Drag a time span to select notes; press S to slice both boundaries."
         };
         for (int ti = 0; ti < 3; ++ti) {
-            RectF tr{lx + 2.0f + ti * 70.0f, tby + 2.0f, 68.0f, tbh - 4.0f};
+            RectF tr{lx + 2.0f + ti * (sg_t_bw + 2.0f), tby + 2.0f, sg_t_bw, tbh - 4.0f};
             if (draw_button("sg_tool_" + std::to_string(ti), tr, T_LABELS[ti], editor_tool_ == T_KINDS[ti], T_COLS[ti], true, can_tb)) {
                 editor_tool_ = T_KINDS[ti];
                 set_status(std::string("Tool -> ") + T_LABELS[ti]);
@@ -6860,11 +7145,25 @@ void WorkbenchUI::render_sing_guide(RectF area) {
             register_tooltip("sg_tool_t" + std::to_string(ti), tr, T_LABELS[ti], T_TIPS[ti]);
         }
     }
-    lx += 222.0f;
+    lx += sg_tool_w + 6.0f;
     draw_line(lx, tby + 4.0f, lx, tby + tbh - 4.0f, {0.26f, 0.30f, 0.38f, 0.55f}, 1.0f);
-    lx += 9.0f;
+    lx += 7.0f;
 
-    // 3. Portamento Glide & Pitch Drift sliders
+    // Reserve exact width of right-side cluster BEFORE laying out Glide/Drift so zero collision is mathematically guaranteed!
+    const bool show_resing = sg_resynth_busy_.load(std::memory_order_acquire);
+    const float est_opt_w = ultra_compact_sg ? 56.0f : (compact_sg ? 72.0f : 88.0f);
+    const float est_sync_w = ultra_compact_sg ? 50.0f : (compact_sg ? 64.0f : 86.0f);
+    std::string est_part_lbl = "Lead";
+    if (active_layer) est_part_lbl = short_layer_label(active_layer->id, active_layer->name);
+    const float max_part_w = compact_sg ? 112.0f : 160.0f;
+    const float est_part_w = std::clamp(measure_text_w(est_part_lbl, true, true) + 34.0f, 66.0f, max_part_w);
+    const char* hg_lbl = ultra_compact_sg ? "Hum->G" : (compact_sg ? "Hum -> G" : "Hum -> Guide");
+    const float est_hg_w = std::max(ultra_compact_sg ? 60.0f : 74.0f, measure_text_w(hg_lbl, true, true) + 16.0f);
+    const float est_res_w = show_resing ? (measure_text_w("Resinging...", true, true) + 28.0f) : 0.0f;
+    const float reserved_right = est_opt_w + 6.0f + est_sync_w + 6.0f + est_part_w + 6.0f + est_hg_w + 6.0f + est_res_w + 18.0f;
+    const float max_left_x = dock.x + dock.w - reserved_right;
+
+    // 3. Portamento Glide & Pitch Drift sliders (dynamically sized to stay strictly left of right cluster!)
     {
         auto read_sg_avg = [&](auto getter, float fallback) -> float {
             if (!active_layer) return fallback;
@@ -6908,10 +7207,11 @@ void WorkbenchUI::render_sing_guide(RectF area) {
             }
         };
 
-        const float sl_w = (dock.w < 1380.0f) ? 110.0f : 138.0f;
+        const float avail_sl = std::max(108.0f, max_left_x - lx - 10.0f);
+        const float sl_w = std::clamp((avail_sl - 6.0f) * 0.5f, 52.0f, (dock.w < 1380.0f) ? 106.0f : 138.0f);
         float cur_glide = read_sg_avg([](const VocalSyllable& s) { return s.glide_ms; }, 75.0f);
         RectF gl_r{lx, tby, sl_w, tbh};
-        if (draw_slider("sg_glide", gl_r, "Glide", cur_glide, 0.0f, 240.0f, "%.0f ms", COL_CYAN, can_tb)) {
+        if (draw_slider("sg_glide", gl_r, "Glide", cur_glide, 0.0f, 240.0f, (sl_w < 84.0f) ? "%.0f" : "%.0f ms", COL_CYAN, can_tb)) {
             write_sg_all_or_sel([&](VocalSyllable& s) { s.glide_ms = cur_glide; });
             sg_glide_drift_dirty_ = true;
         }
@@ -6921,7 +7221,7 @@ void WorkbenchUI::render_sing_guide(RectF area) {
 
         float cur_drift = read_sg_avg([](const VocalSyllable& s) { return s.drift_pct; }, 100.0f);
         RectF dr_r{lx, tby, sl_w, tbh};
-        if (draw_slider("sg_drift", dr_r, "Drift", cur_drift, 0.0f, 180.0f, "%.0f%%", COL_VIOLET, can_tb)) {
+        if (draw_slider("sg_drift", dr_r, "Drift", cur_drift, 0.0f, 180.0f, (sl_w < 78.0f) ? "%.0f" : "%.0f%%", COL_VIOLET, can_tb)) {
             write_sg_all_or_sel([&](VocalSyllable& s) { s.drift_pct = cur_drift; });
             sg_glide_drift_dirty_ = true;
         }
@@ -6929,7 +7229,7 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                          "Scales organic laryngeal micro-wander, onset scoop, and vibrato (0% flat).");
         lx += sl_w + 8.0f;
 
-        if (!sg_selected_notes_.empty()) {
+        if (!sg_selected_notes_.empty() && lx + 42.0f <= max_left_x) {
             std::string sc_lbl = std::to_string(sg_selected_notes_.size()) + " sel";
             draw_text(sc_lbl, lx, tby + 6.5f, COL_CYAN, true, true);
         }
@@ -7007,9 +7307,9 @@ void WorkbenchUI::render_sing_guide(RectF area) {
             push_out(d, sd, "Audio");
         }
 
-        RectF opt_r{rx_tb - 88.0f, tby, 88.0f, tbh};
+        RectF opt_r{rx_tb - est_opt_w, tby, est_opt_w, tbh};
         rx_tb = opt_r.x - 6.0f;
-        draw_select("sel_sg_setup", opt_r, rec_now ? "Rec" : "Options", opt_items, active_out_idx,
+        draw_select("sel_sg_setup", opt_r, rec_now ? "Rec" : (ultra_compact_sg ? "Opts" : "Options"), opt_items, active_out_idx,
                     [this, opt_entries, has_sung_vocal](int idx) {
                         if (idx < 0 || idx >= static_cast<int>(opt_entries.size())) return;
                         const auto& e = opt_entries[static_cast<size_t>(idx)];
@@ -7128,9 +7428,9 @@ void WorkbenchUI::render_sing_guide(RectF area) {
 
     // 4b. DAW Sync toggle
     {
-        RectF bws_r{rx_tb - 86.0f, tby, 86.0f, tbh};
+        RectF bws_r{rx_tb - est_sync_w, tby, est_sync_w, tbh};
         rx_tb = bws_r.x - 6.0f;
-        if (draw_button("sg_bw_sync", bws_r, "DAW Sync", auto_punch_bitwig_, COL_EMERALD, true, can_tb)) {
+        if (draw_button("sg_bw_sync", bws_r, compact_sg ? "Sync" : "DAW Sync", auto_punch_bitwig_, COL_EMERALD, true, can_tb)) {
             auto_punch_bitwig_ = !auto_punch_bitwig_;
             set_status(auto_punch_bitwig_
                 ? "DAW Sync ON — edited phrases punch in-place onto 'Vocal Guide (Align)' in your DAW."
@@ -7182,7 +7482,7 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                 p_entries.push_back({PartKind::Draft, v.id});
             }
         }
-        float pw = std::clamp(measure_text_w(cur_btn_lbl, true, true) + 34.0f, 74.0f, 160.0f);
+        float pw = std::clamp(measure_text_w(cur_btn_lbl, true, true) + 34.0f, 66.0f, max_part_w);
         RectF pt_r{rx_tb - pw, tby, pw, tbh};
         rx_tb = pt_r.x - 6.0f;
         draw_select("sel_sg_part", pt_r, cur_btn_lbl, p_opts, cur_sel,
@@ -7208,10 +7508,9 @@ void WorkbenchUI::render_sing_guide(RectF area) {
 
     // 4c2. One-click Hum -> Guide transcription button
     {
-        const float hgw = std::max(100.0f, measure_text_w("Hum -> Guide", true, true) + 18.0f);
-        RectF hg_r{rx_tb - hgw, tby, hgw, tbh};
+        RectF hg_r{rx_tb - est_hg_w, tby, est_hg_w, tbh};
         rx_tb = hg_r.x - 6.0f;
-        if (draw_button("sg_hum_to_guide", hg_r, "Hum -> Guide", false, COL_CYAN, true, can_tb)) {
+        if (draw_button("sg_hum_to_guide", hg_r, hg_lbl, false, COL_CYAN, true, can_tb)) {
             pending_action_ = "sg_hum_to_guide";
         }
         register_tooltip("sg_hum_guide_t", hg_r, "Hum / Take -> Guide",
@@ -7525,7 +7824,7 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                     float nw = measure_text_w_font(nf, "CN18:", next_str);
                     float max_nw = card.w - nb_w - 46.0f;
                     if (nw > max_nw) {
-                        next_str = truncate_to_width(next_str, max_nw, false, false);
+                        next_str = truncate_to_width_font(nf, "CN18:", next_str, max_nw);
                         nw = measure_text_w_font(nf, "CN18:", next_str);
                     }
                     float row_tot = nb_w + 12.0f + nw;
@@ -7542,10 +7841,19 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                 draw_text(end_lbl, card.x + (card.w - ew) * 0.5f, card.y + 78.0f, COL_TEXT_DIM, true, true);
             }
         } else {
-            const char* hint = "Hum a melody, click Guide from Audio File, or double-click the grid below to sketch notes — hit SPACE to play!";
             TTF_Font* nf = font_choir_next_ ? font_choir_next_ : font_reg_;
-            float hw = measure_text_w_font(nf, "CN18:", hint);
-            draw_text_font(nf, "CN18:", hint, card.x + (card.w - hw) * 0.5f, card.y + 39.0f, COL_TEXT_DIM);
+            const char* hint_long = "Hum a melody, click Guide from Audio File, or double-click the grid below to sketch notes — hit SPACE to play!";
+            float hw_long = measure_text_w_font(nf, "CN18:", hint_long);
+            if (hw_long <= card.w - 36.0f) {
+                draw_text_font(nf, "CN18:", hint_long, card.x + (card.w - hw_long) * 0.5f, card.y + 39.0f, COL_TEXT_DIM);
+            } else {
+                const char* h1 = "Hum a melody, click Guide from Audio File, or double-click the grid below.";
+                const char* h2 = "Hit SPACE to play and follow the guide!";
+                std::string s1 = truncate_to_width_font(nf, "CN18:", h1, card.w - 36.0f);
+                std::string s2 = truncate_to_width_font(nf, "CN18:", h2, card.w - 36.0f);
+                draw_text_font(nf, "CN18:", s1, card.x + (card.w - measure_text_w_font(nf, "CN18:", s1)) * 0.5f, card.y + 26.0f, COL_TEXT_DIM);
+                draw_text_font(nf, "CN18:", s2, card.x + (card.w - measure_text_w_font(nf, "CN18:", s2)) * 0.5f, card.y + 52.0f, COL_TEXT_DIM);
+            }
         }
     }
 
@@ -7647,17 +7955,22 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                 int bar_num = (b / 4) + 1;
                 char bb[16];
                 std::snprintf(bb, sizeof(bb), "Bar %d", bar_num);
-                draw_text(bb, bx + 5.0f, sg_ruler.y + 5.0f, COL_TEXT, true, true);
-                for (const auto& cb : session_->chords_by_bar) {
-                    if (cb.first == bar_num && !cb.second.empty()) {
-                        float cw = measure_text_w(cb.second, true, true) + 9.0f;
-                        float cx = bx + measure_text_w(bb, true, true) + 11.0f;
-                        if (cx + cw < sg_ruler.x + sg_ruler.w - 6.0f) {
-                            fill_rounded_rect(cx, sg_ruler.y + 4.0f, cw, 16.0f, 4.0f, {0.10f, 0.14f, 0.22f, 0.92f});
-                            stroke_rounded_rect(cx, sg_ruler.y + 4.0f, cw, 16.0f, 4.0f, {COL_CYAN.r, COL_CYAN.g, COL_CYAN.b, 0.46f}, 1.0f);
-                            draw_text(cb.second, cx + 4.5f, sg_ruler.y + 5.0f, COL_CYAN, true, true);
+                float btw = measure_text_w(bb, true, true);
+                float tx = bx + 5.0f;
+                if (tx < sg_ruler.x + 4.0f) tx = sg_ruler.x + 4.0f;
+                if (tx + btw <= sg_ruler.x + sg_ruler.w - 4.0f) {
+                    draw_text(bb, tx, sg_ruler.y + 2.0f, COL_TEXT, true, true);
+                    for (const auto& cb : session_->chords_by_bar) {
+                        if (cb.first == bar_num && !cb.second.empty()) {
+                            float cw = measure_text_w(cb.second, true, true) + 9.0f;
+                            float cx = tx + btw + 7.0f;
+                            if (cx + cw < sg_ruler.x + sg_ruler.w - 6.0f) {
+                                fill_rounded_rect(cx, sg_ruler.y + 2.0f, cw, 15.0f, 4.0f, {0.10f, 0.14f, 0.22f, 0.92f});
+                                stroke_rounded_rect(cx, sg_ruler.y + 2.0f, cw, 15.0f, 4.0f, {COL_CYAN.r, COL_CYAN.g, COL_CYAN.b, 0.46f}, 1.0f);
+                                draw_text(cb.second, cx + 4.5f, sg_ruler.y + 2.5f, COL_CYAN, true, true);
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
             }
@@ -7668,21 +7981,22 @@ void WorkbenchUI::render_sing_guide(RectF area) {
                 const float ax = beat_to_x(anchor_b);
                 if (ax >= sg_ruler.x - 6.0f && ax <= sg_ruler.x + sg_ruler.w + 6.0f) {
                     if (!playhead_visible || std::fabs(ax - playhead_x) > 3.0f) {
-                        draw_line(ax, sg_ruler.y, ax, sg_ruler.y + sg_ruler.h,
+                        draw_line(ax, sg_ruler.y + 15.0f, ax, sg_ruler.y + sg_ruler.h,
                                   {COL_AMBER.r, COL_AMBER.g, COL_AMBER.b, 0.72f}, 1.2f);
                     }
                     glColor4f(COL_AMBER.r, COL_AMBER.g, COL_AMBER.b, 0.94f);
                     glBegin(GL_TRIANGLES);
-                    glVertex2f(ax - 5.0f, sg_ruler.y + 0.5f);
-                    glVertex2f(ax + 5.0f, sg_ruler.y + 0.5f);
-                    glVertex2f(ax, sg_ruler.y + 7.5f);
+                    glVertex2f(ax - 5.0f, sg_ruler.y + sg_ruler.h - 0.5f);
+                    glVertex2f(ax + 5.0f, sg_ruler.y + sg_ruler.h - 0.5f);
+                    glVertex2f(ax, sg_ruler.y + sg_ruler.h - 7.5f);
                     glEnd();
                 }
             }
         }
         if (playhead_visible) {
-            fill_rect(playhead_x - 4.5f, sg_ruler.y + sg_ruler.h - 9.0f, 9.0f, 9.0f, COL_CYAN);
-            draw_line(playhead_x, sg_ruler.y, playhead_x, sg_ruler.y + sg_ruler.h, {COL_CYAN.r, COL_CYAN.g, COL_CYAN.b, 0.72f}, 1.5f);
+            // Keep playhead cap tucked into bottom ruler strip so it never covers Bar N labels above!
+            draw_line(playhead_x, sg_ruler.y + 16.0f, playhead_x, sg_ruler.y + sg_ruler.h, {COL_CYAN.r, COL_CYAN.g, COL_CYAN.b, 0.85f}, 1.6f);
+            fill_rect(playhead_x - 4.0f, sg_ruler.y + sg_ruler.h - 6.0f, 8.0f, 6.0f, COL_CYAN);
         }
         pop_clip();
 
@@ -8541,10 +8855,12 @@ void WorkbenchUI::render_sing_guide(RectF area) {
         }
 
         // Pass 2: Render Sheet-Music Below-Note Lyric Labels (ZERO ".." truncation + Smart Anti-Overlap Stagger!)
+        std::vector<SheetLyricLabelPlacement> lyric_placements;
         if (!below_label_inputs.empty()) {
-            auto placements = layout_sheet_music_lyric_labels(
+            lyric_placements = layout_sheet_music_lyric_labels(
                 below_label_inputs, grid.x, grid.x + grid.w, grid.y, grid.y + grid.h,
                 18.0f, 4.5f, 3.0f);
+            const auto& placements = lyric_placements;
 
             auto accent_for = [&](int pi, int si) -> Color4 {
                 for (size_t k = 0; k < below_label_inputs.size(); ++k) {
@@ -8602,14 +8918,31 @@ void WorkbenchUI::render_sing_guide(RectF area) {
             }
         }
 
-        // Render Live Floating Edit Tooltip cleanly on top of notes & lyric pills
+        // Render Live Floating Edit Tooltip cleanly on top — nudge clear of placed lyric pills!
         if (tooltip.active) {
             float tw = measure_text_w(tooltip.text, true, true) + 16.0f;
+            float th = 22.0f;
             float tx = std::clamp(tooltip.x, grid.x + 6.0f, std::max(grid.x + 6.0f, grid.x + grid.w - tw - 6.0f));
-            float ty = std::clamp(tooltip.y, grid.y + 24.0f, grid.y + grid.h - 28.0f);
-            draw_shadow_rect(tx, ty, tw, 22.0f, 6.0f, 6.0f, 0.40f);
-            fill_rounded_rect(tx, ty, tw, 22.0f, 6.0f, {0.06f, 0.085f, 0.13f, 0.97f});
-            stroke_rounded_rect(tx, ty, tw, 22.0f, 6.0f, tooltip.col, 1.35f);
+            float ty = std::clamp(tooltip.y, grid.y + 24.0f, grid.y + grid.h - th - 6.0f);
+            auto hits_lyric = [&](float cand_y) -> bool {
+                for (const auto& lp : lyric_placements) {
+                    if (tx < lp.pill_x + lp.pill_w + 3.0f && tx + tw > lp.pill_x - 3.0f &&
+                        cand_y < lp.pill_y + lp.pill_h + 2.0f && cand_y + th > lp.pill_y - 2.0f) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            if (hits_lyric(ty)) {
+                const float offsets[6] = {-26.0f, -50.0f, 46.0f, 70.0f, -74.0f, 94.0f};
+                for (float off : offsets) {
+                    float cy = std::clamp(tooltip.y + off, grid.y + 24.0f, grid.y + grid.h - th - 6.0f);
+                    if (!hits_lyric(cy)) { ty = cy; break; }
+                }
+            }
+            draw_shadow_rect(tx, ty, tw, th, 6.0f, 6.0f, 0.40f);
+            fill_rounded_rect(tx, ty, tw, th, 6.0f, {0.06f, 0.085f, 0.13f, 0.97f});
+            stroke_rounded_rect(tx, ty, tw, th, 6.0f, tooltip.col, 1.35f);
             draw_text(tooltip.text, tx + 8.0f, ty + 4.0f, tooltip.col, true, true);
         }
     }
@@ -9154,18 +9487,22 @@ void WorkbenchUI::render_swipe_comp(RectF area) {
             glEnd();
         }
 
-        std::string lbl = "T" + std::to_string(ti + 1) + " · " + truncate_to_width(tk.name, 130.0f, true, true);
-        if (tk.trashed) lbl += " [TRASH]";
+        std::string pfx = "T" + std::to_string(ti + 1) + " · ";
+        std::string suf;
+        if (tk.trashed) suf = " [TRASH]";
         else if (tk.guide_score.scored_syllables > 0) {
             char scb[32];
             std::snprintf(scb, sizeof(scb), " · %.0f%%", tk.guide_score.pitch_pct);
-            lbl += scb;
+            suf = scb;
         }
+        const float lbl_box_w = std::clamp(lane.w * 0.34f, 198.0f, 248.0f);
+        float name_max_w = std::max(44.0f, lbl_box_w - 14.0f - measure_text_w(pfx, true, true) - measure_text_w(suf, true, true));
+        std::string lbl = pfx + truncate_keep_suffix(tk.name, name_max_w, true, true) + suf;
         float hx = lane.x + 8.0f;
-        fill_rounded_rect(hx, lane.y + 6.0f, 198.0f, 19.0f, 4.0f, {0.06f, 0.075f, 0.105f, 0.90f});
-        draw_text(truncate_to_width(lbl, 186.0f, true, true), hx + 6.0f, lane.y + 8.0f,
+        fill_rounded_rect(hx, lane.y + 6.0f, lbl_box_w, 19.0f, 4.0f, {0.06f, 0.075f, 0.105f, 0.90f});
+        draw_text(truncate_to_width(lbl, lbl_box_w - 10.0f, true, true), hx + 6.0f, lane.y + 8.0f,
                   tk.trashed ? COL_TEXT_DIM : Color4{tk.color_r, tk.color_g, tk.color_b, 1.0f}, true, true);
-        hx += 202.0f;
+        hx += lbl_box_w + 4.0f;
 
         // Per-take Vector Star & Trash toggles right on SwipeComp take headers (zero tofu boxes!)
         if (draw_icon_button("comp_star_" + std::to_string(ti), {hx, lane.y + 5.0f, 26.0f, 21.0f}, 0,

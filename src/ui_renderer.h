@@ -134,6 +134,9 @@ private:
     float measure_text_w_font(TTF_Font* font, const char* key_pfx, const std::string& text);
     float text_line_h(bool small = false, bool bold = false) const;
     std::string truncate_to_width(const std::string& text, float max_w, bool small = false, bool bold = false);
+    std::string truncate_to_width_font(TTF_Font* font, const char* key_pfx, const std::string& text, float max_w);
+    std::string truncate_keep_suffix(const std::string& text, float max_w, bool small = false, bool bold = false);
+    void reload_fonts_for_scale(float scale);
     void push_clip(float x, float y, float w, float h);
     void pop_clip();
 
@@ -256,6 +259,10 @@ private:
     TTF_Font* font_choir_cur_ = nullptr;
     TTF_Font* font_choir_med_ = nullptr;
     TTF_Font* font_choir_next_ = nullptr;
+    float font_scale_ = 1.0f;
+    std::string font_path_reg_;
+    std::string font_path_bold_;
+    std::vector<RectF> clip_stack_;
     bool snap_animations_ = false;
     bool any_anim_active_ = false;
     double last_render_cpu_ms_ = 0.0;
@@ -273,6 +280,9 @@ private:
     std::string open_select_id_;
     float select_open_anim_ = 0.0f;
     float select_scroll_y_ = 0.0f;
+    float select_max_scroll_ = 0.0f;
+    bool select_sb_dragging_ = false;
+    float select_sb_drag_off_ = 0.0f;
     ActiveSelectOverlay pending_select_overlay_{};
     bool has_pending_select_overlay_ = false;
     bool select_just_toggled_ = false;
@@ -315,6 +325,7 @@ private:
     // Scrollable regions (persisted across frames, clamped against content height)
     float takes_scroll_y_ = 0.0f;
     float takes_max_scroll_ = 0.0f;
+    int last_selected_take_idx_ = -1;
     RectF takes_list_rect_{};
 
     float inspector_scroll_y_ = 0.0f;

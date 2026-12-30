@@ -61,7 +61,7 @@ int resolve_bitwig_agent_port() {
 // Minimal NDJSON-over-TCP RPC call to bitwig-agent on 127.0.0.1:$BITWIG_AGENT_PORT (default 61172)
 bool bitwig_rpc(const std::string& method, const std::string& params_json,
                 std::string& out_response, int timeout_ms = 8000) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return false;
 
     struct timeval tv{};
@@ -145,7 +145,7 @@ bool bitwig_udp_rpc(const std::string& method, const std::string& params_json,
     std::string token = read_udp_bridge_token();
     if (token.empty()) return false;
 
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return false;
 
     sockaddr_in local{};
@@ -1428,19 +1428,23 @@ bool query_session_context_file_key(int32_t& out_root_pc, int32_t& out_scale_kin
     fs::path ctx = fs::path(home) / ".local" / "state" / "nova" / "session-context.json";
     std::error_code ec;
     if (!fs::exists(ctx, ec) || ec) return false;
+    int64_t mtime_ns = 0;
     if (inout_mtime_ns != nullptr) {
         auto ft = fs::last_write_time(ctx, ec);
         if (ec) return false;
-        int64_t mtime_ns = static_cast<int64_t>(
+        mtime_ns = static_cast<int64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(ft.time_since_epoch()).count());
         if (mtime_ns == *inout_mtime_ns) return false;
-        *inout_mtime_ns = mtime_ns;
     }
     std::ifstream ifs(ctx);
     if (!ifs) return false;
     std::stringstream ss;
     ss << ifs.rdbuf();
-    return parse_daw_key_json(ss.str(), out_root_pc, out_scale_kind);
+    if (!parse_daw_key_json(ss.str(), out_root_pc, out_scale_kind)) return false;
+    if (inout_mtime_ns != nullptr) {
+        *inout_mtime_ns = mtime_ns;
+    }
+    return true;
 }
 
 void sync_session_context_from_nova(Session& session) {
@@ -1481,7 +1485,13 @@ bool auto_resolve_session_key(Session& session, const std::vector<float>* audio_
         session.scale_kind = s;
         return true;
     }
-    // Standalone / non-bridge DAW fallback: estimate key directly from backing bed or vocal take audio
+    // Prefer NOVA's authoritative session-context.json before noisy audio key estimation!
+    if (query_session_context_file_key(r, s, nullptr)) {
+        session.key_root_pc = r;
+        session.scale_kind = s;
+        return true;
+    }
+    // Standalone / non-bridge fallback: estimate key directly from backing bed or vocal take audio
     const std::vector<float>* src = nullptr;
     if (audio_hint && !audio_hint->empty()) {
         src = audio_hint;
@@ -1496,11 +1506,6 @@ bool auto_resolve_session_key(Session& session, const std::vector<float>* audio_
         }
     }
     if (src && detect_key_from_audio(*src, SAMPLE_RATE, r, s)) {
-        session.key_root_pc = r;
-        session.scale_kind = s;
-        return true;
-    }
-    if (query_session_context_file_key(r, s, nullptr)) {
         session.key_root_pc = r;
         session.scale_kind = s;
         return true;

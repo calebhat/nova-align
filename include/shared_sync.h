@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 
 namespace nova_align {
 
@@ -100,9 +102,10 @@ struct AlignSharedSync {
     InBlockStamp in_stamps[ALIGN_IN_STAMPS];
 
     // Bidirectional inline nova.align.session.v3 JSON state sync (CLAP <-> App)
-    // Seqlock protocol around state_json + state_json_len:
-    //   writer increments state_seq odd before memcpy, even after memcpy.
-    //   reader retries up to 3x if odd or seq1 != seq2.
+    // Multi-writer seqlock protocol around state_json + state_json_len:
+    //   writer acquires even -> odd via atomic CAS loop (yield + short backoff),
+    //   copies payload + len, then releases odd -> even.
+    //   reader retries up to 16x with yield + bounded exponential backoff.
     std::atomic<uint32_t> state_generation;
     std::atomic<uint32_t> state_seq;
     std::atomic<uint32_t> clap_state_dirty; // Set by CLAP IPC or st_load; cleared by App
@@ -114,29 +117,58 @@ struct AlignSharedSync {
 
 inline bool shm_write_state_json(AlignSharedSync* shm, const std::string& json) {
     if (!shm || json.empty() || json.size() >= ALIGN_STATE_JSON_CAP) return false;
-    uint32_t s = shm->state_seq.load(std::memory_order_relaxed);
-    if ((s & 1u) != 0u) ++s;
-    shm->state_seq.store(s + 1u, std::memory_order_release);
+    uint32_t expected = shm->state_seq.load(std::memory_order_acquire);
+    bool acquired = false;
+    for (int spin = 0; spin < 320; ++spin) {
+        if ((expected & 1u) != 0u) {
+            if (spin < 64) {
+                std::this_thread::yield();
+            } else if (spin < 192) {
+                std::this_thread::sleep_for(std::chrono::microseconds(25));
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+            expected = shm->state_seq.load(std::memory_order_acquire);
+            continue;
+        }
+        if (shm->state_seq.compare_exchange_weak(
+                expected, expected + 1u,
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            acquired = true;
+            break;
+        }
+    }
+    if (!acquired) return false;
     std::atomic_thread_fence(std::memory_order_acq_rel);
     std::memcpy(shm->state_json, json.data(), json.size());
     shm->state_json[json.size()] = '\0';
     shm->state_json_len.store(static_cast<uint32_t>(json.size()), std::memory_order_release);
     std::atomic_thread_fence(std::memory_order_release);
-    shm->state_seq.store(s + 2u, std::memory_order_release);
+    shm->state_seq.store(expected + 2u, std::memory_order_release);
     return true;
 }
 
 inline bool shm_read_state_json(const AlignSharedSync* shm, std::string& out_json, uint32_t* out_gen = nullptr) {
     out_json.clear();
     if (!shm) return false;
-    for (int attempt = 0; attempt < 3; ++attempt) {
+    uint32_t backoff_us = 10u;
+    for (int attempt = 0; attempt < 16; ++attempt) {
         uint32_t seq1 = shm->state_seq.load(std::memory_order_acquire);
-        if ((seq1 & 1u) != 0u) continue;
+        if ((seq1 & 1u) != 0u) {
+            if (attempt < 4) {
+                std::this_thread::yield();
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(backoff_us));
+                backoff_us = std::min<uint32_t>(backoff_us * 2u, 250u);
+            }
+            continue;
+        }
         uint32_t len = shm->state_json_len.load(std::memory_order_acquire);
         uint32_t gen = shm->state_generation.load(std::memory_order_acquire);
         if (len == 0u || len >= ALIGN_STATE_JSON_CAP) {
             uint32_t seq2 = shm->state_seq.load(std::memory_order_acquire);
             if (seq1 == seq2) return false;
+            std::this_thread::yield();
             continue;
         }
         std::string tmp(len, '\0');
@@ -147,6 +179,12 @@ inline bool shm_read_state_json(const AlignSharedSync* shm, std::string& out_jso
             out_json = std::move(tmp);
             if (out_gen) *out_gen = gen;
             return true;
+        }
+        if (attempt < 4) {
+            std::this_thread::yield();
+        } else {
+            std::this_thread::sleep_for(std::chrono::microseconds(backoff_us));
+            backoff_us = std::min<uint32_t>(backoff_us * 2u, 250u);
         }
     }
     return false;

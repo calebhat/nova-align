@@ -226,6 +226,9 @@ public:
     // Bidirectional inline v3 JSON sync between CLAP SHM and Workbench Session
     void sync_state_with_clap_shm(Session& session, std::mutex& sess_mutex, bool push_app_to_clap = false);
     void touch_app_heartbeat();
+    void update_stream_power_state();
+    bool is_stream_open() const;
+    bool is_stream_paused() const { return stream_paused_.load(std::memory_order_acquire); }
     void request_guide_voice_reset();
     void ensure_guide_vocal_stretched_async(float speed);
 
@@ -282,6 +285,10 @@ private:
     };
 
     static void sdl_audio_cb(void* userdata, SDL_AudioStream* stream, int additional_amount, int total_amount);
+    bool wants_audio_stream() const;
+    void ensure_stream_active();
+    std::string resolve_playback_device_name(const std::string& preferred_name, uint32_t* out_device_id) const;
+    bool open_playback_stream_for_name_locked(const std::string& preferred_name);
     bool open_playback_stream_for_name(const std::string& preferred_name);
     void flush_active_capture_locked(double end_beat);
     void halt_all_playback_on_host_stop(); // Audio-thread-only! Off-thread callers use request_host_stop().
@@ -292,11 +299,15 @@ private:
     Session* session_ = nullptr;
     std::mutex* sess_mutex_ = nullptr;
     mutable std::mutex device_mutex_;
-    std::mutex stream_mutex_; // Guards stream_ open/reopen/destroy (never locked inside sdl_audio_cb)
+    mutable std::mutex stream_mutex_; // Guards stream_ open/reopen/destroy (never locked inside sdl_audio_cb)
     std::string shm_name_ = ALIGN_SHM_NAME;
     std::string preferred_output_device_;
     std::string active_output_device_ = "Default";
     bool audio_device_enabled_ = false;
+    std::atomic<bool> stream_paused_{true};
+    std::atomic<uint64_t> last_audio_active_ns_{0u};
+    std::atomic<bool> preview_active_atomic_{false};
+    std::atomic<bool> stop_fade_active_{false};
 
     std::atomic<bool> playing_{false};
     std::atomic<bool> loop_enabled_{false};

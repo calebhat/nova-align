@@ -8,12 +8,14 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -169,7 +171,7 @@ int resolve_main_app_bitwig_port() {
 // Cue Bitwig transport loop over $BITWIG_AGENT_PORT (default 61172) protocol 0.5 NDJSON
 void cue_bitwig_transport_loop(double start_beat, double end_beat) {
     if (end_beat <= start_beat) return;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return;
     struct timeval tv{};
     tv.tv_sec = 2;
@@ -253,7 +255,7 @@ public:
 
     void start() {
         unlink(ALIGN_IPC_SOCK);
-        fd_ = socket(AF_UNIX, SOCK_STREAM, 0);
+        fd_ = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
         if (fd_ < 0) return;
         sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
@@ -263,7 +265,6 @@ public:
             fd_ = -1;
             return;
         }
-        fcntl(fd_, F_SETFL, O_NONBLOCK);
         running_.store(true);
         th_ = std::thread([this]() { loop(); });
     }
@@ -278,7 +279,7 @@ public:
 private:
     void loop() {
         while (running_.load()) {
-            int cfd = accept(fd_, nullptr, nullptr);
+            int cfd = accept4(fd_, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
             if (cfd < 0) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
                 continue;
@@ -291,21 +292,56 @@ private:
 
             std::string cmd;
             char chunk[8192];
+            const auto deadline_r = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
             while (cmd.size() < 1024u * 1024u) {
                 ssize_t n = recv(cfd, chunk, sizeof(chunk), 0);
-                if (n <= 0) break;
-                cmd.append(chunk, static_cast<size_t>(n));
-                if (cmd.find('\n') != std::string::npos) break;
+                if (n > 0) {
+                    cmd.append(chunk, static_cast<size_t>(n));
+                    if (cmd.find('\n') != std::string::npos) break;
+                    continue;
+                }
+                if (n == 0) break;
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    auto now = std::chrono::steady_clock::now();
+                    if (now >= deadline_r) break;
+                    int wait_ms = static_cast<int>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(deadline_r - now).count());
+                    if (wait_ms <= 0) break;
+                    pollfd rpfd{};
+                    rpfd.fd = cfd;
+                    rpfd.events = POLLIN;
+                    if (poll(&rpfd, 1, wait_ms) <= 0) break;
+                    continue;
+                }
+                break;
             }
             if (!cmd.empty()) {
                 size_t nl = cmd.find('\n');
                 if (nl != std::string::npos) cmd.resize(nl);
                 std::string reply = handle(cmd);
                 size_t sent = 0;
+                const auto deadline_w = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
                 while (sent < reply.size()) {
                     ssize_t w = send(cfd, reply.data() + sent, reply.size() - sent, MSG_NOSIGNAL);
-                    if (w <= 0) break;
-                    sent += static_cast<size_t>(w);
+                    if (w > 0) {
+                        sent += static_cast<size_t>(w);
+                        continue;
+                    }
+                    if (w < 0 && errno == EINTR) continue;
+                    if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                        auto now = std::chrono::steady_clock::now();
+                        if (now >= deadline_w) break;
+                        int wait_ms = static_cast<int>(
+                            std::chrono::duration_cast<std::chrono::milliseconds>(deadline_w - now).count());
+                        if (wait_ms <= 0) break;
+                        pollfd wpfd{};
+                        wpfd.fd = cfd;
+                        wpfd.events = POLLOUT;
+                        if (poll(&wpfd, 1, wait_ms) <= 0) break;
+                        continue;
+                    }
+                    break;
                 }
             }
             close(cfd);
@@ -434,8 +470,9 @@ private:
                 if (ok && ui_) ui_->set_status("Loaded Vocal Guide via IPC (" + std::to_string(sess_.vocal_guide.variations.size()) + " variation(s)).");
             }
             if (want_live_key_resync) {
-                int32_t live_r = 0, live_s = SCALE_MINOR;
-                if (query_bitwig_key(live_r, live_s, 200)) {
+                int32_t live_r = 0, live_s = SCALE_MAJOR;
+                if (query_bitwig_key(live_r, live_s, 200) ||
+                    query_session_context_file_key(live_r, live_s, nullptr)) {
                     std::lock_guard<std::mutex> lk(mtx_);
                     if (sess_.follow_daw_key) {
                         sess_.key_root_pc = live_r;
@@ -540,8 +577,9 @@ private:
                 if (ok && ui_) ui_->set_status("Loaded stereo track bed -> " + std::filesystem::path(bpath).filename().string());
             }
             if (want_auto_key) {
-                int32_t k_root = 0, k_scale = SCALE_MINOR;
-                if (!query_bitwig_key(k_root, k_scale, 150) &&
+                int32_t k_root = 0, k_scale = SCALE_MAJOR;
+                if (query_bitwig_key(k_root, k_scale, 150) ||
+                    query_session_context_file_key(k_root, k_scale, nullptr) ||
                     detect_key_from_audio(bg_mono_copy, SAMPLE_RATE, k_root, k_scale)) {
                     std::lock_guard<std::mutex> lk(mtx_);
                     if (sess_.follow_daw_key) {
@@ -1679,10 +1717,8 @@ int main(int argc, char** argv) {
             stop.store(false, std::memory_order_release);
             worker = std::thread([this, &sess, &smtx]() {
                 int64_t last_ctx_mtime_ns = 0;
-                {
-                    int32_t init_r = 0, init_s = SCALE_MINOR;
-                    query_session_context_file_key(init_r, init_s, &last_ctx_mtime_ns);
-                }
+                int32_t cached_ctx_r = -1;
+                int32_t cached_ctx_s = SCALE_MAJOR;
                 while (!stop.load(std::memory_order_acquire)) {
                     bool forced = false;
                     {
@@ -1701,10 +1737,18 @@ int main(int argc, char** argv) {
                     }
                     if (!follow) continue;
 
-                    int32_t live_r = 0, live_s = SCALE_MINOR;
+                    int32_t live_r = 0, live_s = SCALE_MAJOR;
                     bool got = query_bitwig_key(live_r, live_s, 200);
                     if (!got) {
-                        got = query_session_context_file_key(live_r, live_s, forced ? nullptr : &last_ctx_mtime_ns);
+                        if (query_session_context_file_key(live_r, live_s, forced ? nullptr : &last_ctx_mtime_ns)) {
+                            cached_ctx_r = live_r;
+                            cached_ctx_s = live_s;
+                            got = true;
+                        } else if (cached_ctx_r >= 0) {
+                            live_r = cached_ctx_r;
+                            live_s = cached_ctx_s;
+                            got = true;
+                        }
                     }
                     if (got) {
                         std::lock_guard<std::mutex> lk(smtx);
@@ -1817,20 +1861,13 @@ int main(int argc, char** argv) {
             need_live_key_sync = session.follow_daw_key && key_override.empty();
         }
         if (need_live_key_sync) {
-            int32_t live_r = 0, live_s = SCALE_MINOR;
-            if (query_bitwig_key(live_r, live_s, 300)) {
+            int32_t live_r = 0, live_s = SCALE_MAJOR;
+            if (query_bitwig_key(live_r, live_s, 300) ||
+                query_session_context_file_key(live_r, live_s, nullptr)) {
                 std::lock_guard<std::mutex> lk(sess_mutex);
                 if (session.follow_daw_key) {
                     session.key_root_pc = live_r;
                     session.scale_kind = live_s;
-                }
-            } else {
-                Session ctx_tmp;
-                sync_session_context_from_nova(ctx_tmp);
-                std::lock_guard<std::mutex> lk(sess_mutex);
-                if (session.follow_daw_key) {
-                    session.key_root_pc = ctx_tmp.key_root_pc;
-                    session.scale_kind = ctx_tmp.scale_kind;
                 }
             }
         }

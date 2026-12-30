@@ -685,6 +685,13 @@ void check_assert(bool cond, const std::string& label, const std::string& detail
 
 int main() {
     std::filesystem::create_directories("/tmp/nova-align-qa");
+    // Isolate all SHM tests from any live running nova-align-app / Bitwig session!
+    const std::string test_shm_name = "/nova-align-sync-test-" + std::to_string(static_cast<uint64_t>(getpid()));
+    ::setenv("NOVA_ALIGN_SHM_NAME", test_shm_name.c_str(), 1);
+    struct TestShmCleanup {
+        std::string name;
+        ~TestShmCleanup() { ::shm_unlink(name.c_str()); }
+    } test_shm_cleanup{test_shm_name};
     const char* env_sample = std::getenv("NOVA_ALIGN_SAMPLE_DIR");
     const char* env_vox = std::getenv("NOVA_ALIGN_VOX_DIR");
     const std::string sample_dir = env_sample ? (std::string(env_sample) + "/") : "";
@@ -1426,8 +1433,8 @@ int main() {
                     bool act_ok = pl->activate(pl, 48000.0, 64, 512) && pl->start_processing(pl);
                     check_assert(act_ok, "activate & start_processing");
 
-                    // Map SHM to inspect transport publish and feed SPSC ring audio
-                    int shm_fd = shm_open(ALIGN_SHM_NAME, O_RDWR, 0666);
+                    // Map isolated test SHM to inspect transport publish and feed SPSC ring audio
+                    int shm_fd = shm_open(test_shm_name.c_str(), O_RDWR, 0666);
                     AlignSharedSync* shm = nullptr;
                     if (shm_fd >= 0) {
                         void* m = mmap(nullptr, sizeof(AlignSharedSync), PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
@@ -2120,7 +2127,7 @@ int main() {
                     const auto* pl1 = fac ? fac->create_plugin(fac, &host, "io.github.calebhat.nova-align") : nullptr;
                     bool ok1 = pl1 && pl1->init(pl1) && pl1->activate(pl1, 48000.0, 64, 256);
 
-                    int sfd = shm_open(ALIGN_SHM_NAME, O_RDWR, 0666);
+                    int sfd = shm_open(test_shm_name.c_str(), O_RDWR, 0666);
                     AlignSharedSync* shm = nullptr;
                     if (sfd >= 0) {
                         void* m = mmap(nullptr, sizeof(AlignSharedSync), PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
@@ -6903,7 +6910,7 @@ int main() {
                     const auto* pl = fac ? fac->create_plugin(fac, &host, "io.github.calebhat.nova-align") : nullptr;
                     if (pl && pl->init(pl)) {
                         auto* p_ti = static_cast<const qa_clap_plugin_track_info_t*>(pl->get_extension(pl, "clap.track-info/1"));
-                        int fd = shm_open(ALIGN_SHM_NAME, O_RDONLY, 0);
+                        int fd = shm_open(test_shm_name.c_str(), O_RDONLY, 0);
                         std::string init_name, updated_name;
                         if (fd >= 0) {
                             auto* shm = static_cast<const AlignSharedSync*>(
@@ -7436,6 +7443,532 @@ int main() {
             check_assert(ok_11_3,
                          "Phase 11.3 Hummed repeated same-pitch syllables format cleanly as 'F3 F3' (never 'F3F3'/'F3--F3')",
                          oss.str());
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // PHASE 12: Stage 2 Backend Hardening — Multi-Writer Seqlock Stress,
+    //           FD_CLOEXEC / close_range Leak Check, Key Sync & CLAP 1.2 Exts
+    // -------------------------------------------------------------------------
+    std::cout << "\n[PHASE 12] Multi-Writer Seqlock Stress, FD Leak Guard, Key Sync & CLAP 1.2 Extensions\n";
+    {
+        // 12.1) Multi-writer seqlock concurrent stress test (4 writers + 2 readers)
+        {
+            std::vector<uint8_t> buf(sizeof(AlignSharedSync), 0);
+            auto* s = reinterpret_cast<AlignSharedSync*>(buf.data());
+            s->magic = ALIGN_SHM_MAGIC;
+            s->version = ALIGN_SHM_VERSION;
+
+            std::atomic<bool> stop_readers{false};
+            std::atomic<uint64_t> writes_ok{0};
+            std::atomic<uint64_t> reads_ok{0};
+            std::atomic<uint64_t> torn_reads{0};
+            constexpr int WRITERS = 4;
+            constexpr int WRITES_PER_THREAD = 150;
+
+            std::vector<std::thread> readers;
+            for (int ri = 0; ri < 2; ++ri) {
+                readers.emplace_back([&]() {
+                    std::string out;
+                    while (!stop_readers.load(std::memory_order_acquire)) {
+                        uint32_t gen = 0;
+                        if (!shm_read_state_json(s, out, &gen)) continue;
+                        if (out.size() < 20 || out.front() != '{' || out.back() != '}') {
+                            torn_reads.fetch_add(1u, std::memory_order_relaxed);
+                            continue;
+                        }
+                        // Verify writer payload consistency: {"w":W,"n":N,"pad":"...","end":"W:N"}
+                        auto extract_tag = [&](const std::string& key) -> std::string {
+                            size_t p = out.find(key);
+                            if (p == std::string::npos) return "";
+                            p += key.size();
+                            size_t e = p;
+                            while (e < out.size() && out[e] != ',' && out[e] != '"' && out[e] != '}') ++e;
+                            return out.substr(p, e - p);
+                        };
+                        std::string w_s = extract_tag("\"w\":");
+                        std::string n_s = extract_tag("\"n\":");
+                        std::string end_s = extract_tag("\"end\":\"");
+                        std::string pad_tok = "T" + w_s + "_" + n_s + "_";
+                        if (w_s.empty() || n_s.empty() || end_s != (w_s + ":" + n_s) ||
+                            out.find(pad_tok) == std::string::npos) {
+                            torn_reads.fetch_add(1u, std::memory_order_relaxed);
+                        } else {
+                            reads_ok.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                    }
+                });
+            }
+
+            std::vector<std::thread> writers;
+            for (int wi = 0; wi < WRITERS; ++wi) {
+                writers.emplace_back([&, wi]() {
+                    for (int n = 0; n < WRITES_PER_THREAD; ++n) {
+                        std::string tag = "T" + std::to_string(wi) + "_" + std::to_string(n) + "_";
+                        std::string pad;
+                        pad.reserve(4096);
+                        for (int k = 0; k < 256; ++k) pad += tag;
+                        std::string json = "{\"w\":" + std::to_string(wi) +
+                                           ",\"n\":" + std::to_string(n) +
+                                           ",\"pad\":\"" + pad +
+                                           "\",\"end\":\"" + std::to_string(wi) + ":" + std::to_string(n) + "\"}";
+                        if (shm_write_state_json(s, json)) {
+                            writes_ok.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                    }
+                });
+            }
+            for (auto& wt : writers) wt.join();
+            stop_readers.store(true, std::memory_order_release);
+            for (auto& rt : readers) rt.join();
+
+            bool seq_even = ((s->state_seq.load(std::memory_order_acquire) & 1u) == 0u);
+            std::string final_json;
+            bool final_ok = shm_read_state_json(s, final_json, nullptr) &&
+                            !final_json.empty() && final_json.front() == '{' && final_json.back() == '}';
+            bool ok_12_1 = (torn_reads.load() == 0u) &&
+                           (writes_ok.load() == static_cast<uint64_t>(WRITERS * WRITES_PER_THREAD)) &&
+                           seq_even && final_ok;
+            std::ostringstream d;
+            d << "writes=" << writes_ok.load() << "/" << (WRITERS * WRITES_PER_THREAD)
+              << " reads=" << reads_ok.load() << " torn=" << torn_reads.load()
+              << " seq_even=" << seq_even;
+            check_assert(ok_12_1,
+                         "Phase 12.1 Multi-writer seqlock stress (4 writers x 150 + 2 readers, 0 torn JSON)",
+                         d.str());
+        }
+
+        // 12.2) FD_CLOEXEC + AudioPreviewEngine lazy headless state
+        {
+            const std::string iso_shm = "/nova-align-fdcheck-" + std::to_string(static_cast<uint64_t>(getpid()));
+            AudioPreviewEngine eng;
+            bool init_ok = eng.init(false, iso_shm);
+            bool no_stream = !eng.is_stream_open() && eng.is_stream_paused();
+            bool found_shm_fd = false;
+            bool shm_fd_cloexec = false;
+            std::error_code ec;
+            for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd", ec)) {
+                std::error_code lec;
+                auto tgt = std::filesystem::read_symlink(entry.path(), lec);
+                if (lec) continue;
+                if (tgt.string().find(iso_shm) != std::string::npos) {
+                    int fd = std::stoi(entry.path().filename().string());
+                    int flags = ::fcntl(fd, F_GETFD);
+                    found_shm_fd = true;
+                    shm_fd_cloexec = (flags >= 0) && ((flags & FD_CLOEXEC) != 0);
+                    break;
+                }
+            }
+            eng.shutdown();
+            ::shm_unlink(iso_shm.c_str());
+            check_assert(init_ok && no_stream && found_shm_fd && shm_fd_cloexec,
+                         "Phase 12.2 AudioPreviewEngine init(false) skips SDL stream & sets FD_CLOEXEC on SHM",
+                         "found=" + std::to_string(found_shm_fd) + " cloexec=" + std::to_string(shm_fd_cloexec));
+        }
+
+        // 12.3) Key sync: session-context.json F Major beats stale F Minor & audio estimation
+        {
+            const char* prev_home = std::getenv("HOME");
+            const std::string saved_home = prev_home ? prev_home : "";
+            const char* prev_port = std::getenv("BITWIG_AGENT_PORT");
+            const std::string saved_port = prev_port ? prev_port : "";
+
+            std::filesystem::path fake_home = std::filesystem::temp_directory_path() /
+                ("nova_align_p12_home_" + std::to_string(static_cast<uint64_t>(getpid())));
+            std::filesystem::path ctx_dir = fake_home / ".local" / "state" / "nova";
+            std::error_code ec;
+            std::filesystem::remove_all(fake_home, ec);
+            std::filesystem::create_directories(ctx_dir, ec);
+            {
+                std::ofstream ofs(ctx_dir / "session-context.json");
+                ofs << R"({"key_root":5,"key_name":"F","scale":"major","scale_id":1,"bpm":134.0})";
+            }
+            ::setenv("HOME", fake_home.c_str(), 1);
+            ::setenv("BITWIG_AGENT_PORT", "61199", 1);
+
+            Session ks;
+            ks.key_root_pc = 5;
+            ks.scale_kind = SCALE_MINOR; // stale F Minor
+            ks.follow_daw_key = true;
+            // Provide a minor-sounding backing buffer to ensure session-context.json wins over audio guess
+            std::vector<float> fmin_buf(static_cast<size_t>(SAMPLE_RATE * 2), 0.0f);
+            add_synth_vowel(fmin_buf, 0.0, 1.8, 174.61, 0.30f); // F3
+            add_synth_vowel(fmin_buf, 0.0, 1.8, 207.65, 0.25f); // Ab3 (minor 3rd)
+            add_synth_vowel(fmin_buf, 0.0, 1.8, 261.63, 0.25f); // C4
+            ks.backing_audio = fmin_buf;
+
+            bool resolved = auto_resolve_session_key(ks);
+            int32_t bad_r = 99, bad_s = 99;
+            int64_t mtime_ns = 0;
+            bool ok_mtime = query_session_context_file_key(bad_r, bad_s, &mtime_ns);
+            bool skip_same_mtime = !query_session_context_file_key(bad_r, bad_s, &mtime_ns);
+
+            if (prev_home) ::setenv("HOME", saved_home.c_str(), 1);
+            else ::unsetenv("HOME");
+            if (prev_port) ::setenv("BITWIG_AGENT_PORT", saved_port.c_str(), 1);
+            else ::unsetenv("BITWIG_AGENT_PORT");
+            std::filesystem::remove_all(fake_home, ec);
+
+            bool ok_12_3 = resolved && ks.key_root_pc == 5 && ks.scale_kind == SCALE_MAJOR &&
+                           ok_mtime && bad_r == 5 && bad_s == SCALE_MAJOR && skip_same_mtime;
+            check_assert(ok_12_3,
+                         "Phase 12.3 session-context.json F Major beats stale F Minor & audio key guess",
+                         "root=" + std::to_string(ks.key_root_pc) + " scale=" + std::to_string(ks.scale_kind));
+        }
+
+        // 12.4) CLAP 1.2 Extensions: params, remote-controls/2, latency, transport-control/2, project-location/2 & fork/exec FD leak check
+        {
+            struct qa_clap_event_header_t {
+                uint32_t size;
+                uint32_t time;
+                uint16_t space_id;
+                uint16_t type;
+                uint32_t flags;
+            };
+            struct qa_clap_event_param_value_t {
+                qa_clap_event_header_t header;
+                uint32_t param_id;
+                void* cookie;
+                int32_t note_id;
+                int16_t port_index;
+                int16_t channel;
+                int16_t key;
+                double value;
+            };
+            struct qa_clap_input_events_t {
+                void* ctx;
+                uint32_t (*size)(const qa_clap_input_events_t*);
+                const qa_clap_event_header_t* (*get)(const qa_clap_input_events_t*, uint32_t);
+            };
+            struct qa_clap_param_info_t {
+                uint32_t id;
+                uint32_t flags;
+                void* cookie;
+                char name[256];
+                char module[1024];
+                double min_value;
+                double max_value;
+                double default_value;
+            };
+            struct qa_clap_params_t {
+                uint32_t (*count)(const qa_clap_plugin_t*);
+                bool (*get_info)(const qa_clap_plugin_t*, uint32_t, qa_clap_param_info_t*);
+                bool (*get_value)(const qa_clap_plugin_t*, uint32_t, double*);
+                bool (*value_to_text)(const qa_clap_plugin_t*, uint32_t, double, char*, uint32_t);
+                bool (*text_to_value)(const qa_clap_plugin_t*, uint32_t, const char*, double*);
+                void (*flush)(const qa_clap_plugin_t*, const qa_clap_input_events_t*, const void*);
+            };
+            struct qa_clap_rc_page_t {
+                char section_name[256];
+                uint32_t page_id;
+                char page_name[256];
+                uint32_t param_ids[8];
+                bool is_for_preset;
+            };
+            struct qa_clap_rc_t {
+                uint32_t (*count)(const qa_clap_plugin_t*);
+                bool (*get)(const qa_clap_plugin_t*, uint32_t, qa_clap_rc_page_t*);
+            };
+            struct qa_clap_latency_t {
+                uint32_t (*get)(const qa_clap_plugin_t*);
+            };
+            struct qa_clap_host_tc_t {
+                void (*request_start)(const qa_clap_host_t*);
+                void (*request_stop)(const qa_clap_host_t*);
+                void (*request_continue)(const qa_clap_host_t*);
+                void (*request_pause)(const qa_clap_host_t*);
+                void (*request_toggle_play)(const qa_clap_host_t*);
+                void (*request_jump)(const qa_clap_host_t*, int64_t);
+                void (*request_loop_region)(const qa_clap_host_t*, int64_t, int64_t);
+                void (*request_toggle_loop)(const qa_clap_host_t*);
+                void (*request_enable_loop)(const qa_clap_host_t*, bool);
+                void (*request_record)(const qa_clap_host_t*, bool);
+                void (*request_toggle_record)(const qa_clap_host_t*);
+                void (*request_tempo)(const qa_clap_host_t*, double);
+                void (*request_time_signature)(const qa_clap_host_t*, uint16_t, uint16_t);
+            };
+            struct qa_clap_color_t { uint8_t alpha, red, green, blue; };
+            struct qa_clap_proj_loc_el_t {
+                uint64_t flags;
+                uint32_t kind;
+                uint32_t track_kind;
+                uint32_t index;
+                char id[1024];
+                char name[256];
+                qa_clap_color_t color;
+            };
+            struct qa_clap_proj_loc_t {
+                void (*set)(const qa_clap_plugin_t*, const qa_clap_proj_loc_el_t*, uint32_t);
+            };
+            struct qa_clap_gui_ext_t {
+                bool (*is_api_supported)(const qa_clap_plugin_t*, const char*, bool);
+                bool (*get_preferred_api)(const qa_clap_plugin_t*, const char**, bool*);
+                bool (*create)(const qa_clap_plugin_t*, const char*, bool);
+                void (*destroy)(const qa_clap_plugin_t*);
+                bool (*set_scale)(const qa_clap_plugin_t*, double);
+                bool (*get_size)(const qa_clap_plugin_t*, uint32_t*, uint32_t*);
+                bool (*can_resize)(const qa_clap_plugin_t*);
+                bool (*get_resize_hints)(const qa_clap_plugin_t*, void*);
+                bool (*adjust_size)(const qa_clap_plugin_t*, uint32_t*, uint32_t*);
+                bool (*set_size)(const qa_clap_plugin_t*, uint32_t, uint32_t);
+                bool (*set_parent)(const qa_clap_plugin_t*, const void*);
+                bool (*set_transient)(const qa_clap_plugin_t*, const void*);
+                void (*suggest_title)(const qa_clap_plugin_t*, const char*);
+                bool (*show)(const qa_clap_plugin_t*);
+                bool (*hide)(const qa_clap_plugin_t*);
+            };
+
+            struct TcState {
+                int starts = 0, stops = 0, toggles = 0, rec_on = 0, rec_off = 0, rec_toggles = 0, cb_reqs = 0;
+            };
+            static TcState s_tc;
+            s_tc = {};
+            static qa_clap_host_tc_t s_host_tc{
+                +[](const qa_clap_host_t*) { ++s_tc.starts; },
+                +[](const qa_clap_host_t*) { ++s_tc.stops; },
+                +[](const qa_clap_host_t*) {},
+                +[](const qa_clap_host_t*) {},
+                +[](const qa_clap_host_t*) { ++s_tc.toggles; },
+                +[](const qa_clap_host_t*, int64_t) {},
+                +[](const qa_clap_host_t*, int64_t, int64_t) {},
+                +[](const qa_clap_host_t*) {},
+                +[](const qa_clap_host_t*, bool) {},
+                +[](const qa_clap_host_t*, bool r) { if (r) ++s_tc.rec_on; else ++s_tc.rec_off; },
+                +[](const qa_clap_host_t*) { ++s_tc.rec_toggles; },
+                +[](const qa_clap_host_t*, double) {},
+                +[](const qa_clap_host_t*, uint16_t, uint16_t) {},
+            };
+
+            auto send_unix_p12 = [](const std::string& sock, const std::string& msg) -> std::string {
+                int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+                if (fd < 0) return "";
+                sockaddr_un addr{};
+                addr.sun_family = AF_UNIX;
+                std::strncpy(addr.sun_path, sock.c_str(), sizeof(addr.sun_path) - 1);
+                if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+                    close(fd);
+                    return "";
+                }
+                std::string line = msg + "\n";
+                (void)send(fd, line.data(), line.size(), MSG_NOSIGNAL);
+                std::string resp;
+                char rbuf[4096];
+                while (true) {
+                    ssize_t r = recv(fd, rbuf, sizeof(rbuf), 0);
+                    if (r <= 0) break;
+                    resp.append(rbuf, static_cast<size_t>(r));
+                    if (resp.find('\n') != std::string::npos) break;
+                }
+                close(fd);
+                return resp;
+            };
+
+            void* handle = dlopen("build/NOVAAlign.clap", RTLD_NOW | RTLD_LOCAL);
+            bool ext_ok = false;
+            bool fd_clean_ok = false;
+            std::string det;
+            if (handle) {
+                auto* entry = reinterpret_cast<const qa_clap_plugin_entry_t*>(dlsym(handle, "clap_entry"));
+                if (entry && entry->init("build/NOVAAlign.clap")) {
+                    auto* fac = static_cast<const qa_clap_factory_t*>(entry->get_factory("clap.plugin-factory"));
+                    qa_clap_host_t host{};
+                    host.clap_version = {1, 2, 0};
+                    host.name = "QA Ext Host";
+                    host.get_extension = +[](const qa_clap_host_t*, const char* id) -> const void* {
+                        if (id && std::strcmp(id, "clap.transport-control/2") == 0) return &s_host_tc;
+                        return nullptr;
+                    };
+                    host.request_callback = +[](const qa_clap_host_t*) { ++s_tc.cb_reqs; };
+                    const auto* pl = fac ? fac->create_plugin(fac, &host, "io.github.calebhat.nova-align") : nullptr;
+                    if (pl && pl->init(pl) && pl->activate(pl, 48000.0, 64, 256)) {
+                        auto* prm = static_cast<const qa_clap_params_t*>(pl->get_extension(pl, "clap.params"));
+                        auto* rc  = static_cast<const qa_clap_rc_t*>(pl->get_extension(pl, "clap.remote-controls/2"));
+                        auto* rcc = static_cast<const qa_clap_rc_t*>(pl->get_extension(pl, "clap.remote-controls.draft/2"));
+                        auto* lat = static_cast<const qa_clap_latency_t*>(pl->get_extension(pl, "clap.latency"));
+                        auto* loc = static_cast<const qa_clap_proj_loc_t*>(pl->get_extension(pl, "clap.project-location/2"));
+                        auto* gui = static_cast<const qa_clap_gui_ext_t*>(pl->get_extension(pl, "clap.gui"));
+
+                        bool p_info_ok = false, p_txt_ok = false, p_flush_ok = false, p_bypass_dry = false;
+                        int shm_fd = shm_open(test_shm_name.c_str(), O_RDWR, 0666);
+                        AlignSharedSync* shm = nullptr;
+                        if (shm_fd >= 0) {
+                            void* m = mmap(nullptr, sizeof(AlignSharedSync), PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
+                            if (m != MAP_FAILED) shm = static_cast<AlignSharedSync*>(m);
+                        }
+
+                        if (prm && prm->count(pl) == 3u) {
+                            qa_clap_param_info_t i0{}, i1{}, i2{};
+                            p_info_ok = prm->get_info(pl, 0, &i0) && (i0.flags & (1u << 4)) &&
+                                        prm->get_info(pl, 1, &i1) && (i1.flags & (1u << 0)) &&
+                                        prm->get_info(pl, 2, &i2) && i2.min_value == -24.0 && i2.max_value == 12.0;
+                            char txt[64]{};
+                            double tv = 0.0;
+                            p_txt_ok = prm->value_to_text(pl, 0, 1.0, txt, sizeof(txt)) && std::strcmp(txt, "On") == 0 &&
+                                       prm->value_to_text(pl, 2, -3.5, txt, sizeof(txt)) && std::strcmp(txt, "-3.5 dB") == 0 &&
+                                       prm->text_to_value(pl, 1, "on", &tv) && tv == 1.0 &&
+                                       prm->text_to_value(pl, 2, "-9.0 dB", &tv) && std::fabs(tv - (-9.0)) < 1e-6 &&
+                                       !prm->text_to_value(pl, 2, "invalid", &tv);
+
+                            qa_clap_event_param_value_t evs[3]{};
+                            for (int k = 0; k < 3; ++k) {
+                                evs[k].header.size = sizeof(qa_clap_event_param_value_t);
+                                evs[k].header.space_id = 0;
+                                evs[k].header.type = 5;
+                                evs[k].param_id = static_cast<uint32_t>(k);
+                            }
+                            evs[0].value = 1.0;  // bypass on
+                            evs[1].value = 1.0;  // sing_guide on
+                            evs[2].value = -12.0;
+                            qa_clap_input_events_t in_ev{
+                                evs,
+                                +[](const qa_clap_input_events_t*) -> uint32_t { return 3u; },
+                                +[](const qa_clap_input_events_t* l, uint32_t idx) -> const qa_clap_event_header_t* {
+                                    return &static_cast<const qa_clap_event_param_value_t*>(l->ctx)[idx].header;
+                                },
+                            };
+                            prm->flush(pl, &in_ev, nullptr);
+                            double v0 = 0.0, v1 = 0.0, v2 = 0.0;
+                            p_flush_ok = prm->get_value(pl, 0, &v0) && v0 == 1.0 &&
+                                         prm->get_value(pl, 1, &v1) && v1 == 1.0 &&
+                                         prm->get_value(pl, 2, &v2) && std::fabs(v2 - (-12.0)) < 1e-6 &&
+                                         shm && shm->bypass_raw.load() == 1u && shm->sing_guide_active.load() == 1u;
+
+                            // Process with bypass=1 while app_streaming_to_clap=1 must pass pure dry!
+                            if (shm) {
+                                shm->sing_guide_active.store(0u);
+                                std::vector<float> inL(64, 0.17f), inR(64, -0.17f), outL(64, 0.0f), outR(64, 0.0f);
+                                float* ip[2] = {inL.data(), inR.data()};
+                                float* op[2] = {outL.data(), outR.data()};
+                                qa_clap_audio_buffer_t ib{ip, nullptr, 2, 0, 0}, ob{op, nullptr, 2, 0, 0};
+                                uint32_t w = shm->ring_write.load();
+                                for (uint32_t i = 0; i < 64; ++i) {
+                                    shm->ring_l[(w + i) % ALIGN_RING_FRAMES] = 0.77f;
+                                    shm->ring_r[(w + i) % ALIGN_RING_FRAMES] = 0.77f;
+                                }
+                                shm->ring_write.store(w + 64);
+                                shm->app_streaming_to_clap.store(1u);
+                                qa_clap_process_t proc{0, 64, nullptr, &ib, &ob, 1, 1, nullptr, nullptr};
+                                pl->process(pl, &proc);
+                                p_bypass_dry = (std::fabs(outL[0] - 0.17f) < 1e-6f) && (std::fabs(outR[0] + 0.17f) < 1e-6f);
+                                shm->app_streaming_to_clap.store(0u);
+                                shm->bypass_raw.store(0u);
+                            }
+                        }
+
+                        qa_clap_rc_page_t page{};
+                        bool rc_ok = rc && (rcc == rc) && rc->count(pl) == 1u && rc->get(pl, 0, &page) &&
+                                     std::strcmp(page.page_name, "NOVA Align") == 0 &&
+                                     page.param_ids[0] == 0u && page.param_ids[1] == 1u &&
+                                     page.param_ids[2] == 2u && page.param_ids[3] == 0xFFFFFFFFu;
+                        bool lat_ok = lat && lat->get(pl) == 0u;
+
+                        bool loc_ok = false, tc_ok = false;
+                        if (loc && shm) {
+                            qa_clap_proj_loc_el_t els[3]{};
+                            els[0].kind = 1; std::strncpy(els[0].name, "Emerge", sizeof(els[0].name) - 1);
+                            els[1].kind = 2; std::strncpy(els[1].name, "Vocals", sizeof(els[1].name) - 1);
+                            els[2].kind = 3; std::strncpy(els[2].name, "Live Vocals", sizeof(els[2].name) - 1);
+                            loc->set(pl, els, 3);
+                            std::string sock = shm->ipc_sock_path;
+                            std::string info_r = send_unix_p12(sock, "{\"cmd\":\"get_info\"}");
+                            loc_ok = (std::strcmp(shm->track_name, "Live Vocals") == 0) &&
+                                     (info_r.find("\"project_name\":\"Emerge\"") != std::string::npos) &&
+                                     (info_r.find("\"track_group\":\"Vocals\"") != std::string::npos) &&
+                                     (info_r.find("\"has_transport_control\":true") != std::string::npos);
+
+                            auto r1 = send_unix_p12(sock, "{\"cmd\":\"transport.start\"}");
+                            pl->on_main_thread(pl);
+                            auto r2 = send_unix_p12(sock, "{\"cmd\":\"transport.stop\"}");
+                            pl->on_main_thread(pl);
+                            auto r3 = send_unix_p12(sock, "{\"cmd\":\"transport.toggle\"}");
+                            pl->on_main_thread(pl);
+                            auto r4 = send_unix_p12(sock, "{\"cmd\":\"transport.record\",\"recording\":true}");
+                            pl->on_main_thread(pl);
+                            auto r5 = send_unix_p12(sock, "{\"cmd\":\"transport.record\"}");
+                            pl->on_main_thread(pl);
+                            tc_ok = (r1.find("\"ok\":true") != std::string::npos) &&
+                                    (r2.find("\"ok\":true") != std::string::npos) &&
+                                    (r3.find("\"ok\":true") != std::string::npos) &&
+                                    (r4.find("\"ok\":true") != std::string::npos) &&
+                                    (r5.find("\"ok\":true") != std::string::npos) &&
+                                    s_tc.starts == 1 && s_tc.stops == 1 && s_tc.toggles == 1 &&
+                                    s_tc.rec_on == 1 && s_tc.rec_toggles == 1 && s_tc.cb_reqs >= 5;
+                        }
+
+                        // Fork/exec FD leak check through spawn_detached_workbench()
+                        if (gui && shm) {
+                            int leak_pipe[2]{-1, -1};
+                            int pr = ::pipe(leak_pipe); // intentionally WITHOUT O_CLOEXEC
+                            std::string leak_r_tgt, leak_w_tgt;
+                            if (pr == 0) {
+                                std::error_code lec;
+                                leak_r_tgt = std::filesystem::read_symlink(
+                                    "/proc/self/fd/" + std::to_string(leak_pipe[0]), lec).string();
+                                leak_w_tgt = std::filesystem::read_symlink(
+                                    "/proc/self/fd/" + std::to_string(leak_pipe[1]), lec).string();
+                            }
+                            const std::string stub_bin = "/tmp/nova-align-qa-fd-stub.sh";
+                            const std::string stub_log = "/tmp/nova-align-qa-fd-stub.log";
+                            std::filesystem::remove(stub_log);
+                            {
+                                std::ofstream sf(stub_bin);
+                                sf << "#!/bin/sh\n"
+                                   << "for f in /proc/$$/fd/*; do\n"
+                                   << "  b=$(basename \"$f\")\n"
+                                   << "  case \"$b\" in 0|1|2) continue ;; esac\n"
+                                   << "  printf '%s -> %s\\n' \"$b\" \"$(readlink \"$f\" 2>/dev/null)\"\n"
+                                   << "done > \"" << stub_log << "\"\n";
+                            }
+                            ::chmod(stub_bin.c_str(), 0755);
+                            ::setenv("NOVA_ALIGN_APP_BIN", stub_bin.c_str(), 1);
+                            shm->app_connected.store(0u, std::memory_order_release);
+                            gui->create(pl, "x11", true);
+                            gui->show(pl);
+                            for (int wi = 0; wi < 40 && !std::filesystem::exists(stub_log); ++wi) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                            std::string fd_dump;
+                            {
+                                std::ifstream lf(stub_log);
+                                std::stringstream ss;
+                                ss << lf.rdbuf();
+                                fd_dump = ss.str();
+                            }
+                            gui->hide(pl);
+                            gui->destroy(pl);
+                            ::unsetenv("NOVA_ALIGN_APP_BIN");
+                            std::filesystem::remove(stub_bin);
+                            std::filesystem::remove(stub_log);
+                            if (pr == 0) { ::close(leak_pipe[0]); ::close(leak_pipe[1]); }
+                            fd_clean_ok = (pr == 0) && !leak_r_tgt.empty() && !leak_w_tgt.empty() &&
+                                          (fd_dump.find("nova-align-sync") == std::string::npos) &&
+                                          (fd_dump.find("novaalign-clap") == std::string::npos) &&
+                                          (fd_dump.find("socket:") == std::string::npos) &&
+                                          (fd_dump.find(leak_r_tgt) == std::string::npos) &&
+                                          (fd_dump.find(leak_w_tgt) == std::string::npos);
+                        }
+
+                        if (shm) munmap(shm, sizeof(AlignSharedSync));
+                        if (shm_fd >= 0) close(shm_fd);
+                        pl->stop_processing(pl);
+                        pl->deactivate(pl);
+                        pl->destroy(pl);
+
+                        ext_ok = p_info_ok && p_txt_ok && p_flush_ok && p_bypass_dry && rc_ok && lat_ok && loc_ok && tc_ok;
+                        std::ostringstream oss;
+                        oss << "params=" << (p_info_ok && p_txt_ok && p_flush_ok && p_bypass_dry)
+                            << " rc=" << rc_ok << " lat=" << lat_ok << " loc=" << loc_ok
+                            << " tc=" << tc_ok << " fd_clean=" << fd_clean_ok;
+                        det = oss.str();
+                    }
+                    entry->deinit();
+                }
+                dlclose(handle);
+            }
+            check_assert(ext_ok && fd_clean_ok,
+                         "Phase 12.4 CLAP 1.2 params/remote-controls/latency/transport-control/project-location & close_range FD hygiene",
+                         det);
         }
     }
 

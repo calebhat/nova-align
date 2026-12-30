@@ -8619,7 +8619,21 @@ std::vector<ChoirWordSpan> assemble_choir_phrase_words(const VocalPhrase& phrase
         }
         ChoirWordSpan w;
         for (size_t k = i; k < j; ++k) {
-            std::string seg = (phrase.syllables[k].text == "-") ? "" : strip_edge_hyphens(phrase.syllables[k].text);
+            const auto& cur = phrase.syllables[k];
+            const bool is_mel = (cur.text == "-");
+            std::string seg = is_mel ? "" : strip_edge_hyphens(cur.text);
+            bool is_stut = cur.is_stutter_hit;
+            if (!is_stut && !is_mel && k + 1 < j && cur.text.size() >= 2 && cur.text.back() == '-') {
+                std::string next_clean = syl_to_lower(strip_edge_hyphens(phrase.syllables[k + 1].text));
+                std::string seg_low = syl_to_lower(seg);
+                if (!seg_low.empty() && seg_low.size() <= 3 && !next_clean.empty() &&
+                    (next_clean == seg_low || (next_clean.size() > seg_low.size() && next_clean.rfind(seg_low, 0) == 0))) {
+                    is_stut = true;
+                }
+            }
+            if (is_stut && k + 1 < j && !seg.empty()) {
+                seg += "- ";
+            }
             size_t off = w.display_word.size();
             w.display_word += seg;
             w.syl_indices.push_back(static_cast<int>(k));
@@ -8835,8 +8849,24 @@ std::vector<SheetLyricLabelPlacement> layout_sheet_music_lyric_labels(
         }
 
         // Pass 3: Fallback above-note tiers when note sits near canvas bottom edge
+        // Avoid BOTH placed labels AND other note capsules first so lyrics never jump randomly over neighbor notes.
         if (!picked) {
-            for (int k = 0; k <= 8; ++k) {
+            for (int k = 0; k <= 3; ++k) {
+                float cy = in.note_top_y - 3.0f - pill_h - static_cast<float>(k) * eff_step;
+                if (cy < top_safe) break;
+                if (cy + pill_h > bot_safe) continue;
+                if (!overlaps_placed(pill_x, cy, pill_x + pill_w, cy + pill_h) &&
+                    !overlaps_other_note(idx, pill_x, cy, pill_x + pill_w, cy + pill_h)) {
+                    best_y = cy;
+                    best_tier = k + 1;
+                    best_above = true;
+                    picked = true;
+                    break;
+                }
+            }
+        }
+        if (!picked) {
+            for (int k = 0; k <= 6; ++k) {
                 float cy = in.note_top_y - 3.0f - pill_h - static_cast<float>(k) * eff_step;
                 if (cy < top_safe) break;
                 if (cy + pill_h > bot_safe) continue;
@@ -8850,15 +8880,21 @@ std::vector<SheetLyricLabelPlacement> layout_sheet_music_lyric_labels(
             }
         }
 
-        // Pass 4: Last-resort non-overlapping scan across entire canvas height
+        // Pass 4: Last-resort non-overlapping scan across canvas height (prefer avoiding notes first, nearest to note)
         if (!picked) {
-            for (float cy = top_safe; cy + pill_h <= bot_safe; cy += eff_step) {
-                if (!overlaps_placed(pill_x, cy, pill_x + pill_w, cy + pill_h)) {
-                    best_y = cy;
-                    best_tier = std::max(1, static_cast<int>(std::round(std::fabs(cy - base_y) / eff_step)));
-                    best_above = (cy + pill_h <= in.note_top_y);
-                    picked = true;
-                    break;
+            float best_dist = 1e9f;
+            for (int avoid_notes = 1; avoid_notes >= 0 && !picked; --avoid_notes) {
+                for (float cy = top_safe; cy + pill_h <= bot_safe; cy += eff_step) {
+                    if (overlaps_placed(pill_x, cy, pill_x + pill_w, cy + pill_h)) continue;
+                    if (avoid_notes && overlaps_other_note(idx, pill_x, cy, pill_x + pill_w, cy + pill_h)) continue;
+                    float dist = std::fabs(cy - base_y);
+                    if (dist < best_dist) {
+                        best_dist = dist;
+                        best_y = cy;
+                        best_tier = std::max(1, static_cast<int>(std::round(dist / eff_step)));
+                        best_above = (cy + pill_h <= in.note_top_y);
+                        picked = true;
+                    }
                 }
             }
         }

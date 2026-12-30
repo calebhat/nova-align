@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -18,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <mutex>
 #include <sstream>
 #include <thread>
 #include <vector>
@@ -27,6 +29,17 @@ namespace nova_align {
 namespace {
 
 static constexpr float PI_F = 3.14159265358979323846f;
+
+void try_mlockall_once_audio() {
+#if defined(__linux__)
+    static std::once_flag s_once;
+    std::call_once(s_once, []() {
+        if (::mlockall(MCL_CURRENT | MCL_FUTURE) != 0) {
+            (void)errno; // Non-fatal: ignore EPERM/ENOMEM under restricted RLIMIT_MEMLOCK.
+        }
+    });
+#endif
+}
 
 uint64_t steady_ns() {
     return static_cast<uint64_t>(
@@ -789,13 +802,8 @@ std::vector<std::string> AudioPreviewEngine::list_playback_devices() const {
     return names;
 }
 
-bool AudioPreviewEngine::open_playback_stream_for_name(const std::string& preferred_name) {
-    std::lock_guard<std::mutex> stream_lk(stream_mutex_);
-    SDL_AudioSpec spec{};
-    spec.format = SDL_AUDIO_F32;
-    spec.channels = 2;
-    spec.freq = SAMPLE_RATE;
-
+std::string AudioPreviewEngine::resolve_playback_device_name(const std::string& preferred_name,
+                                                           uint32_t* out_device_id) const {
     SDL_AudioDeviceID chosen_id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
     std::string chosen_name = "Default";
 
@@ -850,6 +858,20 @@ bool AudioPreviewEngine::open_playback_stream_for_name(const std::string& prefer
         SDL_free(devs);
     }
 
+    if (out_device_id) *out_device_id = static_cast<uint32_t>(chosen_id);
+    return chosen_name;
+}
+
+bool AudioPreviewEngine::open_playback_stream_for_name_locked(const std::string& preferred_name) {
+    SDL_AudioSpec spec{};
+    spec.format = SDL_AUDIO_F32;
+    spec.channels = 2;
+    spec.freq = SAMPLE_RATE;
+
+    uint32_t raw_id = static_cast<uint32_t>(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
+    std::string chosen_name = resolve_playback_device_name(preferred_name, &raw_id);
+    SDL_AudioDeviceID chosen_id = static_cast<SDL_AudioDeviceID>(raw_id);
+
     SDL_AudioStream* new_stream = SDL_OpenAudioDeviceStream(chosen_id, &spec, sdl_audio_cb, this);
     if (!new_stream && chosen_id != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) {
         chosen_id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
@@ -865,12 +887,82 @@ bool AudioPreviewEngine::open_playback_stream_for_name(const std::string& prefer
         stream_ = nullptr;
     }
     stream_ = new_stream;
+    last_audio_active_ns_.store(steady_ns(), std::memory_order_release);
+    stream_paused_.store(false, std::memory_order_release);
     SDL_ResumeAudioStreamDevice(stream_);
     {
         std::lock_guard<std::mutex> dlk(device_mutex_);
         active_output_device_ = chosen_name;
     }
     return true;
+}
+
+bool AudioPreviewEngine::open_playback_stream_for_name(const std::string& preferred_name) {
+    std::lock_guard<std::mutex> stream_lk(stream_mutex_);
+    return open_playback_stream_for_name_locked(preferred_name);
+}
+
+bool AudioPreviewEngine::wants_audio_stream() const {
+    if (playing_.load(std::memory_order_acquire)) return true;
+    if (bw_playing()) return true;
+    if (replay_active_.load(std::memory_order_acquire)) return true;
+    if (preview_active_atomic_.load(std::memory_order_acquire)) return true;
+    if (count_in_active_.load(std::memory_order_acquire)) return true;
+    if (count_in_pending_beats_.load(std::memory_order_acquire) > 0) return true;
+    if (capturing_now_.load(std::memory_order_acquire)) return true;
+    if (calib_state_.load(std::memory_order_acquire) == static_cast<uint8_t>(CalibrationState::Running)) return true;
+    if (stop_fade_active_.load(std::memory_order_acquire)) return true;
+    if (shm_ && shm_->app_streaming_to_clap.load(std::memory_order_acquire) != 0u) return true;
+    return false;
+}
+
+void AudioPreviewEngine::ensure_stream_active() {
+    if (!audio_device_enabled_) return;
+    last_audio_active_ns_.store(steady_ns(), std::memory_order_release);
+    std::string pref;
+    {
+        std::lock_guard<std::mutex> dlk(device_mutex_);
+        pref = preferred_output_device_;
+    }
+    std::lock_guard<std::mutex> stream_lk(stream_mutex_);
+    if (!stream_) {
+        open_playback_stream_for_name_locked(pref);
+    } else if (stream_paused_.exchange(false, std::memory_order_acq_rel)) {
+        SDL_ResumeAudioStreamDevice(stream_);
+    }
+}
+
+void AudioPreviewEngine::update_stream_power_state() {
+    if (!audio_device_enabled_) return;
+    if (wants_audio_stream()) {
+        ensure_stream_active();
+        return;
+    }
+    const uint64_t now = steady_ns();
+    const uint64_t last = last_audio_active_ns_.load(std::memory_order_acquire);
+    const uint64_t idle_ms = (last > 0u && now >= last) ? ((now - last) / 1'000'000ULL) : 999999ULL;
+    if (idle_ms < 350ULL) return;
+
+    std::lock_guard<std::mutex> stream_lk(stream_mutex_);
+    if (!stream_) return;
+    if (idle_ms >= 1500ULL) {
+        SDL_DestroyAudioStream(stream_);
+        stream_ = nullptr;
+        stream_paused_.store(true, std::memory_order_release);
+        sdl_queued_before_frames_.store(0, std::memory_order_relaxed);
+        sdl_queued_after_frames_.store(0, std::memory_order_relaxed);
+        sdl_last_cb_ns_.store(0u, std::memory_order_release);
+    } else if (!stream_paused_.exchange(true, std::memory_order_acq_rel)) {
+        SDL_PauseAudioStreamDevice(stream_);
+        sdl_queued_before_frames_.store(0, std::memory_order_relaxed);
+        sdl_queued_after_frames_.store(0, std::memory_order_relaxed);
+        sdl_last_cb_ns_.store(0u, std::memory_order_release);
+    }
+}
+
+bool AudioPreviewEngine::is_stream_open() const {
+    std::lock_guard<std::mutex> stream_lk(stream_mutex_);
+    return stream_ != nullptr;
 }
 
 bool AudioPreviewEngine::select_playback_device(const std::string& name) {
@@ -896,6 +988,13 @@ bool AudioPreviewEngine::select_playback_device(const std::string& name) {
         active_output_device_ = normalized.empty() ? "Default" : normalized;
         return true;
     }
+    if (audio_device_enabled_ && !has_stream) {
+        uint32_t raw_id = 0;
+        std::string resolved = resolve_playback_device_name(normalized, &raw_id);
+        std::lock_guard<std::mutex> dlk(device_mutex_);
+        active_output_device_ = resolved;
+        return true;
+    }
     return open_playback_stream_for_name(normalized);
 }
 
@@ -912,12 +1011,17 @@ std::string AudioPreviewEngine::preferred_playback_device() const {
 bool AudioPreviewEngine::init(bool open_audio_device, const std::string& shm_name) {
     if (!shm_name.empty()) {
         shm_name_ = (shm_name[0] == '/') ? shm_name : ("/" + shm_name);
+    } else if (const char* env_shm = std::getenv("NOVA_ALIGN_SHM_NAME");
+               env_shm && env_shm[0] == '/' && env_shm[1] != '\0' &&
+               std::strlen(env_shm) < sizeof(AlignSharedSync::shm_name)) {
+        shm_name_ = env_shm;
     } else {
         shm_name_ = ALIGN_SHM_NAME;
     }
 
     shm_fd_ = shm_open(shm_name_.c_str(), O_CREAT | O_RDWR, 0666);
     if (shm_fd_ >= 0) {
+        (void)::fcntl(shm_fd_, F_SETFD, FD_CLOEXEC);
         if (ftruncate(shm_fd_, sizeof(AlignSharedSync)) == 0) {
             void* p = mmap(nullptr, sizeof(AlignSharedSync), PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd_, 0);
             if (p != MAP_FAILED) {
@@ -938,14 +1042,26 @@ bool AudioPreviewEngine::init(bool open_audio_device, const std::string& shm_nam
     }
 
     audio_device_enabled_ = open_audio_device;
+    stream_paused_.store(true, std::memory_order_release);
+    last_audio_active_ns_.store(0u, std::memory_order_release);
     if (!open_audio_device) return true;
 
+    try_mlockall_once_audio();
+
+    // Lazy PipeWire/SDL stream creation: resolve preferred output device name without
+    // keeping an idle 1024-frame PipeWire stream running until playback/audition starts!
     std::string pref;
     {
         std::lock_guard<std::mutex> dlk(device_mutex_);
         pref = preferred_output_device_;
     }
-    return open_playback_stream_for_name(pref);
+    uint32_t raw_id = 0;
+    std::string resolved = resolve_playback_device_name(pref, &raw_id);
+    {
+        std::lock_guard<std::mutex> dlk(device_mutex_);
+        active_output_device_ = resolved;
+    }
+    return true;
 }
 
 void AudioPreviewEngine::shutdown() {
@@ -960,6 +1076,7 @@ void AudioPreviewEngine::shutdown() {
             SDL_DestroyAudioStream(stream_);
             stream_ = nullptr;
         }
+        stream_paused_.store(true, std::memory_order_release);
     }
     if (shm_) {
         shm_->app_connected.store(0u, std::memory_order_release);
@@ -1212,6 +1329,7 @@ void AudioPreviewEngine::touch_app_heartbeat() {
     if (shm_) {
         shm_->app_heartbeat_ns.store(steady_ns(), std::memory_order_release);
     }
+    update_stream_power_state();
 }
 
 void AudioPreviewEngine::request_guide_voice_reset() {
@@ -1288,6 +1406,7 @@ void AudioPreviewEngine::trigger_standalone_count_in(int beats) {
     stop_replay();
     count_in_pending_beats_.store(std::clamp(beats, 1, 8), std::memory_order_release);
     playing_.store(true, std::memory_order_release);
+    ensure_stream_active();
 }
 
 bool AudioPreviewEngine::replay_take(int take_idx) {
@@ -1343,6 +1462,7 @@ bool AudioPreviewEngine::replay_take(int take_idx) {
     replaying_take_idx_.store(resolved_idx, std::memory_order_relaxed);
     replay_progress_.store(0.0f, std::memory_order_relaxed);
     replay_active_.store(true, std::memory_order_release);
+    ensure_stream_active();
     return true;
 }
 
@@ -1362,6 +1482,7 @@ float AudioPreviewEngine::replay_progress() const {
 void AudioPreviewEngine::play() {
     stop_replay();
     playing_.store(true, std::memory_order_release);
+    ensure_stream_active();
 }
 void AudioPreviewEngine::pause() {
     playing_.store(false, std::memory_order_release);
@@ -1397,6 +1518,7 @@ void AudioPreviewEngine::toggle_play() {
             snap_playhead_to_anchor();
         }
         playing_.store(true, std::memory_order_release);
+        ensure_stream_active();
     } else {
         playing_.store(false, std::memory_order_release);
         if (play_start_anchor_beat_.load(std::memory_order_acquire) >= 0.0) {
@@ -1536,6 +1658,7 @@ void AudioPreviewEngine::halt_all_playback_on_host_stop() {
         std::unique_lock<std::mutex> plk(preview_mutex_, std::try_to_lock);
         if (plk.owns_lock()) {
             preview_active_ = false;
+            preview_active_atomic_.store(false, std::memory_order_release);
             preview_pos_ = 0;
         }
     }
@@ -1549,8 +1672,10 @@ void AudioPreviewEngine::halt_all_playback_on_host_stop() {
         stop_fade_r_ = last_out_r_;
         stop_fade_total_ = 240; // 5 ms smooth click-free ramp @ 48 kHz
         stop_fade_samples_ = stop_fade_total_;
+        stop_fade_active_.store(true, std::memory_order_release);
     } else {
         stop_fade_samples_ = 0;
+        stop_fade_active_.store(false, std::memory_order_release);
     }
     guide_voice_.reset();
     lead_ref_voice_.reset();
@@ -1842,6 +1967,7 @@ void AudioPreviewEngine::start_latency_calibration() {
         calib_click_lags_[i] = 0;
     }
     calib_state_.store(static_cast<uint8_t>(CalibrationState::Running), std::memory_order_release);
+    ensure_stream_active();
 }
 
 // ---------------------------------------------------------------------------
@@ -2411,10 +2537,14 @@ void AudioPreviewEngine::trigger_blob_preview(int take_idx, int blob_idx) {
     }
 
     std::vector<float> out = td_psola_shift_snippet(snippet, src_midi, dst_midi, formant_st, gain_lin);
-    std::lock_guard<std::mutex> plk(preview_mutex_);
-    preview_buf_ = std::move(out);
-    preview_pos_ = 0;
-    preview_active_ = true;
+    {
+        std::lock_guard<std::mutex> plk(preview_mutex_);
+        preview_buf_ = std::move(out);
+        preview_pos_ = 0;
+        preview_active_ = true;
+        preview_active_atomic_.store(true, std::memory_order_release);
+    }
+    ensure_stream_active();
 }
 
 void AudioPreviewEngine::trigger_midi_tone_preview(float target_midi, const std::string& vowel_hint, int duration_ms) {
@@ -2443,10 +2573,14 @@ void AudioPreviewEngine::trigger_midi_tone_preview(float target_midi, const std:
         out[static_cast<size_t>(i)] = std::isfinite(v) ? std::tanh(v * 0.9f) * 0.92f : 0.0f;
     }
 
-    std::lock_guard<std::mutex> plk(preview_mutex_);
-    preview_buf_ = std::move(out);
-    preview_pos_ = 0;
-    preview_active_ = true;
+    {
+        std::lock_guard<std::mutex> plk(preview_mutex_);
+        preview_buf_ = std::move(out);
+        preview_pos_ = 0;
+        preview_active_ = true;
+        preview_active_atomic_.store(true, std::memory_order_release);
+    }
+    ensure_stream_active();
 }
 
 void AudioPreviewEngine::trigger_guide_note_preview(int phrase_idx, int syl_idx,
@@ -2522,10 +2656,14 @@ void AudioPreviewEngine::trigger_guide_note_preview(int phrase_idx, int syl_idx,
         formant_st = sign * std::clamp((std::abs(shift_st) - 4.0f) * 0.18f, 0.0f, 1.8f);
     }
     std::vector<float> out = td_psola_shift_snippet(snippet, src_midi, dst_midi, formant_st, 1.0f);
-    std::lock_guard<std::mutex> plk(preview_mutex_);
-    preview_buf_ = std::move(out);
-    preview_pos_ = 0;
-    preview_active_ = true;
+    {
+        std::lock_guard<std::mutex> plk(preview_mutex_);
+        preview_buf_ = std::move(out);
+        preview_pos_ = 0;
+        preview_active_ = true;
+        preview_active_atomic_.store(true, std::memory_order_release);
+    }
+    ensure_stream_active();
 }
 
 void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames) {
@@ -2684,6 +2822,7 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
             stop_fade_r_ = last_out_r_;
             stop_fade_total_ = 240;
             stop_fade_samples_ = stop_fade_total_;
+            stop_fade_active_.store(true, std::memory_order_release);
         }
         guide_voice_.reset();
         lead_ref_voice_.reset();
@@ -2724,10 +2863,12 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
                 stop_fade_r_ = 0.0f;
                 last_out_l_ = 0.0f;
                 last_out_r_ = 0.0f;
+                stop_fade_active_.store(false, std::memory_order_release);
             }
         } else {
             last_out_l_ = 0.0f;
             last_out_r_ = 0.0f;
+            stop_fade_active_.store(false, std::memory_order_release);
         }
         bool had_preview = false;
         bool had_replay = false;
@@ -2767,6 +2908,7 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
                         pk = std::max(pk, std::abs(out_interleaved[i * 2 + 0]));
                     } else {
                         preview_active_ = false;
+                        preview_active_atomic_.store(false, std::memory_order_release);
                         break;
                     }
                 }
@@ -3442,6 +3584,7 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
                 e_r += static_cast<double>(or_) * static_cast<double>(or_);
             } else {
                 preview_active_ = false;
+                preview_active_atomic_.store(false, std::memory_order_release);
                 break;
             }
         }

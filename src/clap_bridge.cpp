@@ -10,6 +10,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -17,9 +18,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <csignal>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -282,6 +286,111 @@ typedef struct {
     bool (*hide)(const clap_plugin_t* plugin);
 } clap_plugin_gui_t;
 
+static constexpr uint32_t CLAP_NAME_SIZE_VAL = 256u;
+static constexpr uint32_t CLAP_PATH_SIZE_VAL = 1024u;
+static constexpr clap_id CLAP_INVALID_ID_VAL = 0xFFFFFFFFu;
+static constexpr uint16_t CLAP_CORE_EVENT_SPACE_ID_VAL = 0u;
+enum { CLAP_EVENT_PARAM_VALUE_VAL = 5 };
+
+// CLAP 1.2.0 params extension (exact ABI match with clap/ext/params.h)
+static constexpr const char* CLAP_EXT_PARAMS_ID = "clap.params";
+enum {
+    CLAP_PARAM_IS_STEPPED = 1u << 0,
+    CLAP_PARAM_IS_BYPASS = 1u << 4,
+    CLAP_PARAM_IS_AUTOMATABLE = 1u << 5,
+    CLAP_PARAM_REQUIRES_PROCESS = 1u << 15,
+};
+typedef struct {
+    clap_event_header_t header;
+    clap_id param_id;
+    void* cookie;
+    int32_t note_id;
+    int16_t port_index;
+    int16_t channel;
+    int16_t key;
+    double value;
+} clap_event_param_value_t;
+typedef struct {
+    clap_id id;
+    uint32_t flags;
+    void* cookie;
+    char name[CLAP_NAME_SIZE_VAL];
+    char module[CLAP_PATH_SIZE_VAL];
+    double min_value;
+    double max_value;
+    double default_value;
+} clap_param_info_t;
+typedef struct {
+    uint32_t (*count)(const clap_plugin_t* plugin);
+    bool (*get_info)(const clap_plugin_t* plugin, uint32_t param_index, clap_param_info_t* param_info);
+    bool (*get_value)(const clap_plugin_t* plugin, clap_id param_id, double* out_value);
+    bool (*value_to_text)(const clap_plugin_t* plugin, clap_id param_id, double value, char* out_buffer, uint32_t out_buffer_capacity);
+    bool (*text_to_value)(const clap_plugin_t* plugin, clap_id param_id, const char* param_value_text, double* out_value);
+    void (*flush)(const clap_plugin_t* plugin, const clap_input_events_t* in, const clap_output_events_t* out);
+} clap_plugin_params_t;
+
+// CLAP 1.2.0 remote-controls extension (exact ABI match with clap/ext/remote-controls.h)
+static constexpr const char* CLAP_EXT_REMOTE_CONTROLS_ID = "clap.remote-controls/2";
+static constexpr const char* CLAP_EXT_REMOTE_CONTROLS_COMPAT_ID = "clap.remote-controls.draft/2";
+enum { CLAP_REMOTE_CONTROLS_COUNT_VAL = 8 };
+typedef struct {
+    char section_name[CLAP_NAME_SIZE_VAL];
+    clap_id page_id;
+    char page_name[CLAP_NAME_SIZE_VAL];
+    clap_id param_ids[CLAP_REMOTE_CONTROLS_COUNT_VAL];
+    bool is_for_preset;
+} clap_remote_controls_page_t;
+typedef struct {
+    uint32_t (*count)(const clap_plugin_t* plugin);
+    bool (*get)(const clap_plugin_t* plugin, uint32_t page_index, clap_remote_controls_page_t* page);
+} clap_plugin_remote_controls_t;
+
+// CLAP 1.2.0 latency extension (exact ABI match with clap/ext/latency.h)
+static constexpr const char* CLAP_EXT_LATENCY_ID = "clap.latency";
+typedef struct {
+    uint32_t (*get)(const clap_plugin_t* plugin);
+} clap_plugin_latency_t;
+
+// CLAP 1.2.0 transport-control host extension (exact ABI match with clap/ext/draft/transport-control.h)
+static constexpr const char* CLAP_EXT_TRANSPORT_CONTROL_ID = "clap.transport-control/2";
+typedef struct {
+    void (*request_start)(const clap_host_t* host);
+    void (*request_stop)(const clap_host_t* host);
+    void (*request_continue)(const clap_host_t* host);
+    void (*request_pause)(const clap_host_t* host);
+    void (*request_toggle_play)(const clap_host_t* host);
+    void (*request_jump)(const clap_host_t* host, clap_beattime position);
+    void (*request_loop_region)(const clap_host_t* host, clap_beattime start, clap_beattime duration);
+    void (*request_toggle_loop)(const clap_host_t* host);
+    void (*request_enable_loop)(const clap_host_t* host, bool is_enabled);
+    void (*request_record)(const clap_host_t* host, bool is_recording);
+    void (*request_toggle_record)(const clap_host_t* host);
+    void (*request_tempo)(const clap_host_t* host, double tempo);
+    void (*request_time_signature)(const clap_host_t* host, uint16_t tsig_num, uint16_t tsig_denom);
+} clap_host_transport_control_t;
+
+// CLAP 1.2.0 project-location plugin extension (exact ABI match with clap/ext/draft/project-location.h)
+static constexpr const char* CLAP_EXT_PROJECT_LOCATION_ID = "clap.project-location/2";
+enum {
+    CLAP_PROJECT_LOCATION_PROJECT = 1,
+    CLAP_PROJECT_LOCATION_TRACK_GROUP = 2,
+    CLAP_PROJECT_LOCATION_TRACK = 3,
+    CLAP_PROJECT_LOCATION_DEVICE = 4,
+    CLAP_PROJECT_LOCATION_NESTED_DEVICE_CHAIN = 5,
+};
+typedef struct {
+    uint64_t flags;
+    uint32_t kind;
+    uint32_t track_kind;
+    uint32_t index;
+    char id[CLAP_PATH_SIZE_VAL];
+    char name[CLAP_NAME_SIZE_VAL];
+    clap_color_t color;
+} clap_project_location_element_t;
+typedef struct {
+    void (*set)(const clap_plugin_t* plugin, const clap_project_location_element_t* path, uint32_t num_elements);
+} clap_plugin_project_location_t;
+
 } // extern "C"
 
 namespace {
@@ -289,6 +398,60 @@ namespace {
 using namespace nova_align;
 
 static constexpr uint32_t NAV3_MAX_JSON_BYTES = 1024u * 1024u; // 1 MB hard safety cap
+
+enum : clap_id {
+    PARAM_BYPASS = 0u,
+    PARAM_SING_GUIDE = 1u,
+    PARAM_GUIDE_GAIN_DB = 2u,
+    PARAM_COUNT = 3u,
+};
+
+enum PendingTransportCmd : uint32_t {
+    TR_CMD_NONE = 0u,
+    TR_CMD_START = 1u,
+    TR_CMD_STOP = 2u,
+    TR_CMD_TOGGLE_PLAY = 3u,
+    TR_CMD_TOGGLE_RECORD = 4u,
+    TR_CMD_RECORD_ON = 5u,
+    TR_CMD_RECORD_OFF = 6u,
+};
+
+static_assert(offsetof(clap_param_info_t, name) == 16u, "clap_param_info_t ABI mismatch");
+static_assert(offsetof(clap_param_info_t, module) == 272u, "clap_param_info_t ABI mismatch");
+static_assert(offsetof(clap_param_info_t, min_value) == 1296u, "clap_param_info_t ABI mismatch");
+static_assert(sizeof(clap_param_info_t) == 1320u, "clap_param_info_t ABI mismatch");
+static_assert(sizeof(clap_plugin_params_t) == 6u * sizeof(void*), "clap_plugin_params_t ABI mismatch");
+static_assert(offsetof(clap_remote_controls_page_t, param_ids) == 516u, "clap_remote_controls_page_t ABI mismatch");
+static_assert(sizeof(clap_plugin_remote_controls_t) == 2u * sizeof(void*), "clap_plugin_remote_controls_t ABI mismatch");
+static_assert(sizeof(clap_plugin_latency_t) == sizeof(void*), "clap_plugin_latency_t ABI mismatch");
+static_assert(sizeof(clap_host_transport_control_t) == 13u * sizeof(void*), "clap_host_transport_control_t ABI mismatch");
+static_assert(offsetof(clap_project_location_element_t, id) == 20u, "clap_project_location_element_t ABI mismatch");
+static_assert(offsetof(clap_project_location_element_t, name) == 1044u, "clap_project_location_element_t ABI mismatch");
+static_assert(offsetof(clap_project_location_element_t, color) == 1300u, "clap_project_location_element_t ABI mismatch");
+static_assert(sizeof(clap_project_location_element_t) == 1304u, "clap_project_location_element_t ABI mismatch");
+static_assert(offsetof(clap_event_param_value_t, value) == 48u, "clap_event_param_value_t ABI mismatch");
+
+std::string primary_shm_name() {
+    const char* env_shm = std::getenv("NOVA_ALIGN_SHM_NAME");
+    if (env_shm && env_shm[0] == '/' && env_shm[1] != '\0') {
+        size_t len = std::strlen(env_shm);
+        if (len < sizeof(AlignSharedSync::shm_name)) {
+            return std::string(env_shm, len);
+        }
+    }
+    return std::string(ALIGN_SHM_NAME);
+}
+
+void try_mlockall_once() {
+#if defined(__linux__)
+    static std::once_flag s_once;
+    std::call_once(s_once, []() {
+        if (::mlockall(MCL_CURRENT | MCL_FUTURE) != 0) {
+            (void)errno; // Non-fatal: ignore EPERM/ENOMEM under restricted RLIMIT_MEMLOCK.
+        }
+    });
+#endif
+}
 
 uint64_t now_ns() {
     return static_cast<uint64_t>(
@@ -573,6 +736,7 @@ struct NovaAlignClap {
     const clap_host_t* host = nullptr;
     const clap_host_gui_t* host_gui = nullptr;
     const clap_host_track_info_t* host_track_info = nullptr;
+    const clap_host_transport_control_t* host_transport_control = nullptr;
     uint32_t pid = 0;
     uint32_t instance_idx = 0;
 
@@ -587,6 +751,10 @@ struct NovaAlignClap {
 
     std::atomic<bool> dormant_passthrough{false};
     std::atomic<uint32_t> in_process{0u};
+    std::atomic<uint32_t> param_bypass{0u};
+    std::atomic<uint32_t> param_sing_guide{0u};
+    std::atomic<double> param_guide_gain_db{-6.0};
+    std::atomic<uint32_t> pending_transport_cmd{TR_CMD_NONE};
     bool gui_created = false;
     std::atomic<bool> gui_visible{false};
     std::atomic<bool> app_seen_connected{false};
@@ -596,6 +764,8 @@ struct NovaAlignClap {
     std::mutex state_mutex;
     char saved_session_path[512]{};
     std::string track_name;
+    std::string track_group_name;
+    std::string project_name;
     std::string session_uuid;
     std::string inline_state_json;
     uint32_t last_seen_gen = 0;
@@ -658,7 +828,7 @@ std::string write_shm_overflow_sidecar(const std::string& uuid, const std::strin
     std::string tag = uuid.empty() ? "default" : uuid;
     std::string out_path = dir + "/shm-overflow-" + tag + ".novaalign";
     std::string tmp_path = out_path + ".tmp";
-    int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return "";
     size_t written = 0;
     while (written < json.size()) {
@@ -748,6 +918,7 @@ void pull_state_from_shm_locked(NovaAlignClap* p) {
 AlignSharedSync* map_and_init_shm(const std::string& name, int& out_fd, NovaAlignClap* p) {
     out_fd = shm_open(name.c_str(), O_CREAT | O_RDWR, 0666);
     if (out_fd < 0) return nullptr;
+    (void)::fcntl(out_fd, F_SETFD, FD_CLOEXEC);
     if (ftruncate(out_fd, sizeof(AlignSharedSync)) != 0) {
         close(out_fd);
         out_fd = -1;
@@ -812,7 +983,7 @@ void open_shm(NovaAlignClap* p) {
         }
     }
     if (claim_primary) {
-        p->legacy_shm = map_and_init_shm(ALIGN_SHM_NAME, p->legacy_shm_fd, p);
+        p->legacy_shm = map_and_init_shm(primary_shm_name(), p->legacy_shm_fd, p);
         p->owns_primary_shm = (p->legacy_shm != nullptr);
     }
 }
@@ -829,7 +1000,7 @@ void close_shm(NovaAlignClap* p) {
         close(p->shm_fd);
         p->shm_fd = -1;
     }
-    if (!p->shm_name.empty() && p->shm_name != ALIGN_SHM_NAME) {
+    if (!p->shm_name.empty() && p->shm_name != primary_shm_name()) {
         shm_unlink(p->shm_name.c_str());
     }
     if (p->legacy_shm) {
@@ -885,12 +1056,24 @@ void spawn_detached_workbench(const std::string& bin,
         if (grandchild < 0) _exit(1);
         if (grandchild > 0) _exit(0);
 
-        const int null_fd = ::open("/dev/null", O_RDWR);
+        const int null_fd = ::open("/dev/null", O_RDWR | O_CLOEXEC);
         if (null_fd >= 0) {
-            (void)::dup2(null_fd, STDIN_FILENO);
-            (void)::dup2(null_fd, STDOUT_FILENO);
-            (void)::dup2(null_fd, STDERR_FILENO);
+            if (null_fd != STDIN_FILENO) (void)::dup2(null_fd, STDIN_FILENO);
+            if (null_fd != STDOUT_FILENO) (void)::dup2(null_fd, STDOUT_FILENO);
+            if (null_fd != STDERR_FILENO) (void)::dup2(null_fd, STDERR_FILENO);
             if (null_fd > STDERR_FILENO) ::close(null_fd);
+            else (void)::fcntl(null_fd, F_SETFD, 0);
+        }
+
+#if defined(__linux__) && defined(SYS_close_range)
+        if (::syscall(SYS_close_range, 3u, ~0U, 0u) != 0)
+#endif
+        {
+            long max_fd = ::sysconf(_SC_OPEN_MAX);
+            if (max_fd < 0 || max_fd > 65536) max_fd = 1024;
+            for (int fd = 3; fd < static_cast<int>(max_fd); ++fd) {
+                (void)::close(fd);
+            }
         }
 
         ::execvp(bin_c, argv);
@@ -987,8 +1170,9 @@ void launch_or_focus_workbench(NovaAlignClap* p) {
         try_focus_shm(target->shm);
         try_focus_shm(target->legacy_shm);
     } else {
-        int lfd = shm_open(ALIGN_SHM_NAME, O_RDWR, 0666);
+        int lfd = shm_open(primary_shm_name().c_str(), O_RDWR, 0666);
         if (lfd >= 0) {
+            (void)::fcntl(lfd, F_SETFD, FD_CLOEXEC);
             void* m = mmap(nullptr, sizeof(AlignSharedSync), PROT_READ | PROT_WRITE, MAP_SHARED, lfd, 0);
             if (m != MAP_FAILED) {
                 auto* s = static_cast<AlignSharedSync*>(m);
@@ -1029,7 +1213,7 @@ void launch_or_focus_workbench(NovaAlignClap* p) {
     std::string bin = (env_bin && env_bin[0] != '\0')
                           ? std::string(env_bin)
                           : (home ? (std::string(home) + "/.local/bin/nova-align-app") : "nova-align-app");
-    std::string shm_arg = (target && !target->shm_name.empty()) ? target->shm_name : std::string(ALIGN_SHM_NAME);
+    std::string shm_arg = (target && !target->shm_name.empty()) ? target->shm_name : primary_shm_name();
     std::string sess_arg;
     NovaAlignClap* state_src = target ? target : p;
     if (state_src) {
@@ -1182,6 +1366,9 @@ std::string handle_ipc_request(NovaAlignClap* p, const std::string& raw_req) {
         out.set("sock_path", JVal::make_str(p->ipc_sock_path));
         out.set("shm_name", JVal::make_str(p->shm_name));
         out.set("track_name", JVal::make_str(tn));
+        out.set("track_group", JVal::make_str(p->track_group_name));
+        out.set("project_name", JVal::make_str(p->project_name));
+        out.set("has_transport_control", JVal::make_bool(p->host_transport_control != nullptr));
         out.set("session_uuid", JVal::make_str(p->session_uuid));
         out.set("session_path", JVal::make_str(p->saved_session_path));
         out.set("active_variation_id", JVal::make_str(active_vid));
@@ -1566,6 +1753,32 @@ std::string handle_ipc_request(NovaAlignClap* p, const std::string& raw_req) {
                "\",\"layer_id\":\"" + j_esc(vg->str("active_layer_id")) + "\"}\n";
     }
 
+    if (cmd == "transport.start" || cmd == "transport.stop" ||
+        cmd == "transport.toggle" || cmd == "transport.toggle_play" ||
+        cmd == "transport.record") {
+        if (!p->host_transport_control) {
+            return "{\"ok\":false,\"error\":\"transport_control_unavailable\"}\n";
+        }
+        uint32_t tc = TR_CMD_NONE;
+        if (cmd == "transport.start") tc = TR_CMD_START;
+        else if (cmd == "transport.stop") tc = TR_CMD_STOP;
+        else if (cmd == "transport.toggle" || cmd == "transport.toggle_play") tc = TR_CMD_TOGGLE_PLAY;
+        else if (cmd == "transport.record") {
+            if (const JVal* rv = arg.get("recording"); rv && rv->type == JVal::Bool) {
+                tc = rv->bval ? TR_CMD_RECORD_ON : TR_CMD_RECORD_OFF;
+            } else if (const JVal* ev = arg.get("enabled"); ev && ev->type == JVal::Bool) {
+                tc = ev->bval ? TR_CMD_RECORD_ON : TR_CMD_RECORD_OFF;
+            } else {
+                tc = TR_CMD_TOGGLE_RECORD;
+            }
+        }
+        p->pending_transport_cmd.store(tc, std::memory_order_release);
+        if (p->host && p->host->request_callback) {
+            p->host->request_callback(p->host);
+        }
+        return "{\"ok\":true,\"queued\":true,\"cmd\":\"" + j_esc(cmd) + "\"}\n";
+    }
+
     return "{\"ok\":false,\"error\":\"unknown_cmd\"}\n";
 }
 
@@ -1602,7 +1815,7 @@ void ipc_thread_loop(NovaAlignClap* p) {
 
         if (rc <= 0 || !(pfd.revents & POLLIN)) continue;
 
-        int cfd = accept(p->ipc_fd, nullptr, nullptr);
+        int cfd = ::accept4(p->ipc_fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
         if (cfd < 0) continue;
 
         struct timeval tv{};
@@ -1613,21 +1826,56 @@ void ipc_thread_loop(NovaAlignClap* p) {
 
         std::string buf;
         char chunk[4096];
+        const auto deadline_r = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
         while (buf.size() < NAV3_MAX_JSON_BYTES) {
             ssize_t n = recv(cfd, chunk, sizeof(chunk), 0);
-            if (n <= 0) break;
-            buf.append(chunk, static_cast<size_t>(n));
-            if (buf.find('\n') != std::string::npos) break;
+            if (n > 0) {
+                buf.append(chunk, static_cast<size_t>(n));
+                if (buf.find('\n') != std::string::npos) break;
+                continue;
+            }
+            if (n == 0) break;
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                auto now = std::chrono::steady_clock::now();
+                if (now >= deadline_r) break;
+                int wait_ms = static_cast<int>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline_r - now).count());
+                if (wait_ms <= 0) break;
+                pollfd rpfd{};
+                rpfd.fd = cfd;
+                rpfd.events = POLLIN;
+                if (poll(&rpfd, 1, wait_ms) <= 0) break;
+                continue;
+            }
+            break;
         }
         if (!buf.empty()) {
             size_t nl = buf.find('\n');
             std::string line = (nl != std::string::npos) ? buf.substr(0, nl) : buf;
             std::string reply = handle_ipc_request(p, line);
             size_t sent = 0;
+            const auto deadline_w = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
             while (sent < reply.size()) {
                 ssize_t w = send(cfd, reply.data() + sent, reply.size() - sent, MSG_NOSIGNAL);
-                if (w <= 0) break;
-                sent += static_cast<size_t>(w);
+                if (w > 0) {
+                    sent += static_cast<size_t>(w);
+                    continue;
+                }
+                if (w < 0 && errno == EINTR) continue;
+                if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    auto now = std::chrono::steady_clock::now();
+                    if (now >= deadline_w) break;
+                    int wait_ms = static_cast<int>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(deadline_w - now).count());
+                    if (wait_ms <= 0) break;
+                    pollfd wpfd{};
+                    wpfd.fd = cfd;
+                    wpfd.events = POLLOUT;
+                    if (poll(&wpfd, 1, wait_ms) <= 0) break;
+                    continue;
+                }
+                break;
             }
         }
         close(cfd);
@@ -1639,7 +1887,7 @@ void start_ipc_server(NovaAlignClap* p) {
     p->ipc_sock_path = make_clap_ipc_sock_path(p->pid, p->instance_idx);
     unlink(p->ipc_sock_path.c_str());
 
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) return;
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
@@ -1648,7 +1896,6 @@ void start_ipc_server(NovaAlignClap* p) {
         close(fd);
         return;
     }
-    fcntl(fd, F_SETFL, O_NONBLOCK);
     p->ipc_fd = fd;
     p->ipc_running.store(true, std::memory_order_release);
     p->ipc_thread = std::thread(ipc_thread_loop, p);
@@ -1941,6 +2188,248 @@ void ti_changed(const clap_plugin_t* plugin) {
 
 static const clap_plugin_track_info_t g_ext_track_info = { ti_changed };
 
+// --- Zero-Allocation Parameter Handling (`clap.params`) ---
+void apply_param_value_rt(NovaAlignClap* p, clap_id param_id, double value) {
+    if (!p || !std::isfinite(value)) return;
+    const bool active_shm = !p->dormant_passthrough.load(std::memory_order_acquire);
+    switch (param_id) {
+        case PARAM_BYPASS: {
+            const uint32_t v = (value >= 0.5) ? 1u : 0u;
+            p->param_bypass.store(v, std::memory_order_release);
+            if (active_shm) {
+                if (p->shm) p->shm->bypass_raw.store(v, std::memory_order_release);
+                if (p->legacy_shm) p->legacy_shm->bypass_raw.store(v, std::memory_order_release);
+            }
+            break;
+        }
+        case PARAM_SING_GUIDE: {
+            const uint32_t v = (value >= 0.5) ? 1u : 0u;
+            p->param_sing_guide.store(v, std::memory_order_release);
+            if (active_shm) {
+                if (p->shm) p->shm->sing_guide_active.store(v, std::memory_order_release);
+                if (p->legacy_shm) p->legacy_shm->sing_guide_active.store(v, std::memory_order_release);
+            }
+            break;
+        }
+        case PARAM_GUIDE_GAIN_DB: {
+            const double clamped = std::clamp(value, -24.0, 12.0);
+            p->param_guide_gain_db.store(clamped, std::memory_order_release);
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+void apply_input_events_rt(NovaAlignClap* p, const clap_input_events_t* in) {
+    if (!p || !in || !in->size || !in->get) return;
+    const uint32_t count = in->size(in);
+    for (uint32_t i = 0; i < count; ++i) {
+        const clap_event_header_t* hdr = in->get(in, i);
+        if (!hdr) continue;
+        if (hdr->space_id == CLAP_CORE_EVENT_SPACE_ID_VAL &&
+            hdr->type == CLAP_EVENT_PARAM_VALUE_VAL &&
+            hdr->size >= sizeof(clap_event_param_value_t)) {
+            const auto* ev = reinterpret_cast<const clap_event_param_value_t*>(hdr);
+            apply_param_value_rt(p, ev->param_id, ev->value);
+        }
+    }
+}
+
+uint32_t params_count(const clap_plugin_t*) { return PARAM_COUNT; }
+
+bool params_get_info(const clap_plugin_t*, uint32_t param_index, clap_param_info_t* info) {
+    if (!info || param_index >= PARAM_COUNT) return false;
+    std::memset(info, 0, sizeof(*info));
+    copy_cstr(info->module, sizeof(info->module), "NOVA Align", 10);
+    switch (param_index) {
+        case PARAM_BYPASS:
+            info->id = PARAM_BYPASS;
+            info->flags = CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_BYPASS | CLAP_PARAM_IS_AUTOMATABLE;
+            copy_cstr(info->name, sizeof(info->name), "Bypass / Raw", 12);
+            info->min_value = 0.0;
+            info->max_value = 1.0;
+            info->default_value = 0.0;
+            return true;
+        case PARAM_SING_GUIDE:
+            info->id = PARAM_SING_GUIDE;
+            info->flags = CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_AUTOMATABLE;
+            copy_cstr(info->name, sizeof(info->name), "SingGuide Active", 16);
+            info->min_value = 0.0;
+            info->max_value = 1.0;
+            info->default_value = 0.0;
+            return true;
+        case PARAM_GUIDE_GAIN_DB:
+            info->id = PARAM_GUIDE_GAIN_DB;
+            info->flags = CLAP_PARAM_IS_AUTOMATABLE;
+            copy_cstr(info->name, sizeof(info->name), "Guide Gain", 10);
+            info->min_value = -24.0;
+            info->max_value = 12.0;
+            info->default_value = -6.0;
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool params_get_value(const clap_plugin_t* plugin, clap_id param_id, double* out_value) {
+    auto* p = plugin ? static_cast<NovaAlignClap*>(plugin->plugin_data) : nullptr;
+    if (!p || !out_value) return false;
+    const bool active_shm = !p->dormant_passthrough.load(std::memory_order_acquire) && p->shm != nullptr;
+    switch (param_id) {
+        case PARAM_BYPASS:
+            *out_value = active_shm
+                ? (p->shm->bypass_raw.load(std::memory_order_acquire) != 0u ? 1.0 : 0.0)
+                : (p->param_bypass.load(std::memory_order_acquire) != 0u ? 1.0 : 0.0);
+            return true;
+        case PARAM_SING_GUIDE:
+            *out_value = active_shm
+                ? (p->shm->sing_guide_active.load(std::memory_order_acquire) != 0u ? 1.0 : 0.0)
+                : (p->param_sing_guide.load(std::memory_order_acquire) != 0u ? 1.0 : 0.0);
+            return true;
+        case PARAM_GUIDE_GAIN_DB:
+            *out_value = p->param_guide_gain_db.load(std::memory_order_acquire);
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool params_value_to_text(const clap_plugin_t*, clap_id param_id, double value,
+                          char* out_buffer, uint32_t out_buffer_capacity) {
+    if (!out_buffer || out_buffer_capacity == 0u || !std::isfinite(value)) return false;
+    switch (param_id) {
+        case PARAM_BYPASS:
+        case PARAM_SING_GUIDE:
+            std::snprintf(out_buffer, out_buffer_capacity, "%s", value >= 0.5 ? "On" : "Off");
+            return true;
+        case PARAM_GUIDE_GAIN_DB:
+            std::snprintf(out_buffer, out_buffer_capacity, "%.1f dB", std::clamp(value, -24.0, 12.0));
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool params_text_to_value(const clap_plugin_t*, clap_id param_id,
+                          const char* param_value_text, double* out_value) {
+    if (!param_value_text || !out_value) return false;
+    const char* s = param_value_text;
+    while (*s && std::isspace(static_cast<unsigned char>(*s))) ++s;
+    if (*s == '\0') return false;
+
+    if (param_id == PARAM_BYPASS || param_id == PARAM_SING_GUIDE) {
+        char low[32]{};
+        size_t n = 0;
+        while (s[n] && !std::isspace(static_cast<unsigned char>(s[n])) && n < sizeof(low) - 1) {
+            low[n] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[n])));
+            ++n;
+        }
+        low[n] = '\0';
+        if (std::strcmp(low, "on") == 0 || std::strcmp(low, "1") == 0 ||
+            std::strcmp(low, "true") == 0 || std::strcmp(low, "yes") == 0 ||
+            std::strcmp(low, "bypass") == 0) {
+            *out_value = 1.0;
+            return true;
+        }
+        if (std::strcmp(low, "off") == 0 || std::strcmp(low, "0") == 0 ||
+            std::strcmp(low, "false") == 0 || std::strcmp(low, "no") == 0 ||
+            std::strcmp(low, "active") == 0) {
+            *out_value = 0.0;
+            return true;
+        }
+        return false;
+    }
+    if (param_id == PARAM_GUIDE_GAIN_DB) {
+        char* endp = nullptr;
+        double v = std::strtod(s, &endp);
+        if (endp == s || !std::isfinite(v)) return false;
+        while (*endp && std::isspace(static_cast<unsigned char>(*endp))) ++endp;
+        if (*endp != '\0') {
+            char suf[8]{};
+            size_t k = 0;
+            while (endp[k] && !std::isspace(static_cast<unsigned char>(endp[k])) && k < sizeof(suf) - 1) {
+                suf[k] = static_cast<char>(std::tolower(static_cast<unsigned char>(endp[k])));
+                ++k;
+            }
+            suf[k] = '\0';
+            if (std::strcmp(suf, "db") != 0) return false;
+        }
+        *out_value = std::clamp(v, -24.0, 12.0);
+        return true;
+    }
+    return false;
+}
+
+void params_flush(const clap_plugin_t* plugin, const clap_input_events_t* in, const clap_output_events_t*) {
+    auto* p = plugin ? static_cast<NovaAlignClap*>(plugin->plugin_data) : nullptr;
+    apply_input_events_rt(p, in);
+}
+
+static const clap_plugin_params_t g_ext_params = {
+    params_count, params_get_info, params_get_value,
+    params_value_to_text, params_text_to_value, params_flush
+};
+
+// --- Remote Controls Extension (`clap.remote-controls/2`) ---
+uint32_t rc_count(const clap_plugin_t*) { return 1u; }
+bool rc_get(const clap_plugin_t*, uint32_t page_index, clap_remote_controls_page_t* page) {
+    if (!page || page_index != 0u) return false;
+    std::memset(page, 0, sizeof(*page));
+    copy_cstr(page->section_name, sizeof(page->section_name), "Main", 4);
+    page->page_id = 0u;
+    copy_cstr(page->page_name, sizeof(page->page_name), "NOVA Align", 10);
+    for (uint32_t i = 0; i < CLAP_REMOTE_CONTROLS_COUNT_VAL; ++i) {
+        page->param_ids[i] = CLAP_INVALID_ID_VAL;
+    }
+    page->param_ids[0] = PARAM_BYPASS;
+    page->param_ids[1] = PARAM_SING_GUIDE;
+    page->param_ids[2] = PARAM_GUIDE_GAIN_DB;
+    page->is_for_preset = false;
+    return true;
+}
+static const clap_plugin_remote_controls_t g_ext_remote_controls = { rc_count, rc_get };
+
+// --- Latency Extension (`clap.latency`) ---
+uint32_t latency_get(const clap_plugin_t*) { return 0u; }
+static const clap_plugin_latency_t g_ext_latency = { latency_get };
+
+// --- Project Location Extension (`clap.project-location/2`) ---
+void proj_loc_set(const clap_plugin_t* plugin, const clap_project_location_element_t* path, uint32_t num_elements) {
+    auto* p = plugin ? static_cast<NovaAlignClap*>(plugin->plugin_data) : nullptr;
+    if (!p || !path || num_elements == 0u) return;
+
+    std::string proj;
+    std::string group;
+    std::string track;
+    for (uint32_t i = 0; i < num_elements; ++i) {
+        const auto& el = path[i];
+        size_t len = ::strnlen(el.name, sizeof(el.name));
+        if (len == 0u) continue;
+        std::string nm(el.name, len);
+        if (el.kind == CLAP_PROJECT_LOCATION_PROJECT) {
+            proj = nm;
+        } else if (el.kind == CLAP_PROJECT_LOCATION_TRACK_GROUP) {
+            if (!group.empty()) group += "/";
+            group += nm;
+        } else if (el.kind == CLAP_PROJECT_LOCATION_TRACK) {
+            track = nm;
+        }
+    }
+
+    std::lock_guard<std::mutex> slk(p->state_mutex);
+    if (!proj.empty()) p->project_name = proj;
+    if (!group.empty()) p->track_group_name = group;
+    if (!track.empty()) {
+        p->track_name = track;
+        if (!p->dormant_passthrough.load(std::memory_order_acquire)) {
+            if (p->shm) copy_cstr(p->shm->track_name, sizeof(p->shm->track_name), track.c_str(), track.size());
+            if (p->legacy_shm) copy_cstr(p->legacy_shm->track_name, sizeof(p->legacy_shm->track_name), track.c_str(), track.size());
+        }
+    }
+}
+static const clap_plugin_project_location_t g_ext_project_location = { proj_loc_set };
+
 // --- Core Plugin Lifecycle ---
 bool pl_init(const clap_plugin_t* plugin) {
     auto* p = static_cast<NovaAlignClap*>(plugin->plugin_data);
@@ -1953,6 +2442,8 @@ bool pl_init(const clap_plugin_t* plugin) {
         if (!p->host_track_info) {
             p->host_track_info = static_cast<const clap_host_track_info_t*>(p->host->get_extension(p->host, CLAP_EXT_TRACK_INFO_COMPAT_ID));
         }
+        p->host_transport_control = static_cast<const clap_host_transport_control_t*>(
+            p->host->get_extension(p->host, CLAP_EXT_TRANSPORT_CONTROL_ID));
     }
     {
         std::lock_guard<std::mutex> slk(p->state_mutex);
@@ -1984,6 +2475,7 @@ void pl_destroy(const clap_plugin_t* plugin) {
 bool pl_activate(const clap_plugin_t* plugin, double sample_rate, uint32_t, uint32_t max_frames_count) {
     auto* p = static_cast<NovaAlignClap*>(plugin->plugin_data);
     if (!p) return false;
+    try_mlockall_once();
     p->active_sample_rate = (sample_rate > 8000.0) ? sample_rate : 48000.0;
     if (!p->dormant_passthrough.load(std::memory_order_acquire)) {
         open_shm(p);
@@ -2056,6 +2548,9 @@ clap_process_status pl_process(const clap_plugin_t* plugin, const clap_process_t
         }
         return CLAP_PROCESS_CONTINUE;
     }
+
+    // 0. Apply incoming sample-block parameter automation events (RT-safe, zero allocations)
+    apply_input_events_rt(p, proc->in_events);
 
     // 1. Publish accurate CLAP 1.2 transport state to per-instance SHM (+ primary legacy alias)
     bool is_playing = false;
@@ -2143,10 +2638,14 @@ clap_process_status pl_process(const clap_plugin_t* plugin, const clap_process_t
         // 3. Clean Monitoring Split:
         //    When SingGuide is active OR Bitwig is recording, FORCE out_ring mix-in OFF
         //    so downstream NOVASynthFX receives ONLY pure dry mic audio!
+        const bool bypassed =
+            (p->param_bypass.load(std::memory_order_acquire) != 0u) ||
+            (p->shm && p->shm->bypass_raw.load(std::memory_order_acquire) != 0u) ||
+            (p->legacy_shm && p->legacy_shm->bypass_raw.load(std::memory_order_acquire) != 0u);
         const bool sing_guide =
             (p->shm && p->shm->sing_guide_active.load(std::memory_order_acquire) != 0u) ||
             (p->legacy_shm && p->legacy_shm->sing_guide_active.load(std::memory_order_acquire) != 0u);
-        const bool force_dry = sing_guide || is_recording;
+        const bool force_dry = bypassed || sing_guide || is_recording;
 
         AlignSharedSync* stream_shm = nullptr;
         if (!force_dry) {
@@ -2197,6 +2696,10 @@ const void* pl_get_extension(const clap_plugin_t*, const char* id) {
     if (std::strcmp(id, "clap.audio-ports") == 0) return &g_ext_audio_ports;
     if (std::strcmp(id, "clap.state") == 0) return &g_ext_state;
     if (std::strcmp(id, "clap.gui") == 0) return &g_ext_gui;
+    if (std::strcmp(id, CLAP_EXT_PARAMS_ID) == 0) return &g_ext_params;
+    if (std::strcmp(id, CLAP_EXT_REMOTE_CONTROLS_ID) == 0 || std::strcmp(id, CLAP_EXT_REMOTE_CONTROLS_COMPAT_ID) == 0) return &g_ext_remote_controls;
+    if (std::strcmp(id, CLAP_EXT_LATENCY_ID) == 0) return &g_ext_latency;
+    if (std::strcmp(id, CLAP_EXT_PROJECT_LOCATION_ID) == 0) return &g_ext_project_location;
     if (std::strcmp(id, CLAP_EXT_TRACK_INFO_ID) == 0 || std::strcmp(id, CLAP_EXT_TRACK_INFO_COMPAT_ID) == 0) return &g_ext_track_info;
     return nullptr;
 }
@@ -2207,6 +2710,31 @@ void pl_on_main_thread(const clap_plugin_t* plugin) {
         p->gui_created = false;
         if (p->host && p->host_gui && p->host_gui->closed) {
             p->host_gui->closed(p->host, false);
+        }
+    }
+    const uint32_t tc = p->pending_transport_cmd.exchange(TR_CMD_NONE, std::memory_order_acq_rel);
+    if (tc != TR_CMD_NONE && p->host && p->host_transport_control) {
+        switch (tc) {
+            case TR_CMD_START:
+                if (p->host_transport_control->request_start) p->host_transport_control->request_start(p->host);
+                break;
+            case TR_CMD_STOP:
+                if (p->host_transport_control->request_stop) p->host_transport_control->request_stop(p->host);
+                break;
+            case TR_CMD_TOGGLE_PLAY:
+                if (p->host_transport_control->request_toggle_play) p->host_transport_control->request_toggle_play(p->host);
+                break;
+            case TR_CMD_TOGGLE_RECORD:
+                if (p->host_transport_control->request_toggle_record) p->host_transport_control->request_toggle_record(p->host);
+                break;
+            case TR_CMD_RECORD_ON:
+                if (p->host_transport_control->request_record) p->host_transport_control->request_record(p->host, true);
+                break;
+            case TR_CMD_RECORD_OFF:
+                if (p->host_transport_control->request_record) p->host_transport_control->request_record(p->host, false);
+                break;
+            default:
+                break;
         }
     }
 }

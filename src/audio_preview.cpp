@@ -4,18 +4,22 @@
 
 #include <SDL3/SDL.h>
 #include <fcntl.h>
+#include <rubberband/RubberBandStretcher.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
+#include <thread>
 #include <vector>
 
 namespace nova_align {
@@ -110,25 +114,91 @@ std::string json_escape_cfg(const std::string& s) {
     return out;
 }
 
-// Query active syllable at `beat` inside `layer`
-bool lookup_layer_syllable_at_beat(const VocalLayer* layer, double beat,
-                                   float& out_midi, int& out_vowel_id, bool& out_vibrato) {
-    if (!layer) return false;
+// Phrase-aware legato syllable lookup bridging intra-phrase gaps < 0.45 beats
+// when breath_after_beats < 0.45 so Guide Synth phrases connect smoothly.
+struct LegatoSyllableQuery {
+    bool active = false;
+    float midi = 60.0f;
+    int vowel_id = 0;
+    bool vibrato = false;
+    bool is_phrase_start = false;
+    bool is_new_word = false;
+    bool is_stressed = false;
+};
+
+LegatoSyllableQuery query_layer_syllable_legato(const VocalLayer* layer, double beat) {
+    LegatoSyllableQuery q;
+    if (!layer) return q;
     for (const auto& ph : layer->phrases) {
-        for (const auto& syl : ph.syllables) {
+        const size_t ns = ph.syllables.size();
+        for (size_t si = 0; si < ns; ++si) {
+            const auto& syl = ph.syllables[si];
             if (syl.midi_pitch <= 12.0f || syl.duration_beats <= 0.0) continue;
-            // Lead in by consonant pre-beat offset only marginally for smooth synth glide
             double s0 = syl.p_center_beat;
             double s1 = syl.p_center_beat + syl.duration_beats;
             if (beat >= s0 && beat < s1) {
-                out_midi = syl.midi_pitch;
-                out_vowel_id = classify_vowel_id(syl.vowel);
-                out_vibrato = syl.vibrato_target;
-                return true;
+                q.active = true;
+                q.midi = syl.midi_pitch;
+                q.vowel_id = classify_vowel_id(syl.vowel);
+                q.vibrato = (syl.vibrato_depth_cents > 0.5f);
+                q.is_phrase_start = (si == 0);
+                q.is_new_word = (si == 0) ||
+                    (syl.word_idx != ph.syllables[si - 1].word_idx) ||
+                    (syl.is_stutter_hit);
+                q.is_stressed = (syl.stress == 1);
+                return q;
+            }
+            // Bridge short intra-phrase gap (< 0.45 beats) when breath_after_beats < 0.45
+            if (si + 1 < ns && syl.breath_after_beats < 0.45f) {
+                const auto& nxt = ph.syllables[si + 1];
+                if (nxt.midi_pitch > 12.0f && nxt.duration_beats > 0.0) {
+                    double gap = nxt.p_center_beat - s1;
+                    if (gap > 0.0 && gap < 0.45 && beat >= s1 && beat < nxt.p_center_beat) {
+                        q.active = true;
+                        q.midi = syl.midi_pitch;
+                        q.vowel_id = classify_vowel_id(syl.vowel);
+                        q.vibrato = false;
+                        q.is_phrase_start = false;
+                        q.is_new_word = false;
+                        q.is_stressed = false;
+                        return q;
+                    }
+                }
             }
         }
     }
-    return false;
+    return q;
+}
+
+bool lookup_layer_syllable_at_beat(const VocalLayer* layer, double beat,
+                                   float& out_midi, int& out_vowel_id, bool& out_vibrato) {
+    LegatoSyllableQuery q = query_layer_syllable_legato(layer, beat);
+    if (!q.active) return false;
+    out_midi = q.midi;
+    out_vowel_id = q.vowel_id;
+    out_vibrato = q.vibrato;
+    return true;
+}
+
+std::string write_app_overflow_sidecar(const std::string& uuid, const std::string& json) {
+    namespace fs = std::filesystem;
+    const char* home = std::getenv("HOME");
+    fs::path dir = (home && home[0] != '\0')
+        ? (fs::path(home) / ".local" / "state" / "nova-align")
+        : fs::path("/tmp/nova-align-state");
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    std::string tag = uuid.empty() ? "default" : uuid;
+    fs::path out_path = dir / ("shm-overflow-" + tag + ".novaalign");
+    fs::path tmp_path = out_path;
+    tmp_path += ".tmp";
+    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!ofs) return "";
+    ofs.write(json.data(), static_cast<std::streamsize>(json.size()));
+    ofs.close();
+    if (!ofs) return "";
+    fs::rename(tmp_path, out_path, ec);
+    return ec ? "" : out_path.string();
 }
 
 bool find_first_layer_syllable(const VocalLayer* layer, float& out_midi, double& out_beat) {
@@ -215,6 +285,222 @@ bool find_upcoming_phrase_cue(const VocalLayer* layer, double beat_now,
         if (ph_e > prev_end) prev_end = ph_e;
     }
     return false;
+}
+
+std::vector<float> td_psola_shift_snippet(const std::vector<float>& snippet,
+                                          float src_midi,
+                                          float dst_midi,
+                                          float formant_st,
+                                          float gain_lin) {
+    const int N = static_cast<int>(snippet.size());
+    std::vector<float> out(static_cast<size_t>(N), 0.0f);
+    if (N <= 0) return out;
+
+    const float shift_st = dst_midi - src_midi;
+    if (std::abs(shift_st) > 0.02f || std::abs(formant_st) > 0.05f) {
+        auto m2hz = [](float m) { return 440.0f * std::pow(2.0f, (m - 69.0f) / 12.0f); };
+        float T_src = static_cast<float>(SAMPLE_RATE) / std::clamp(m2hz(src_midi), 65.0f, 1000.0f);
+        float T_dst = static_cast<float>(SAMPLE_RATE) / std::clamp(m2hz(dst_midi), 55.0f, 1200.0f);
+        float fr = std::pow(2.0f, std::clamp(formant_st, -12.0f, 12.0f) / 12.0f);
+
+        std::vector<int> marks;
+        int cur = 0;
+        {
+            int se = std::min(N - 1, static_cast<int>(T_src));
+            float bv = -1e9f;
+            for (int i = 0; i <= se; ++i) {
+                if (snippet[static_cast<size_t>(i)] > bv) { bv = snippet[static_cast<size_t>(i)]; cur = i; }
+            }
+            marks.push_back(cur);
+        }
+        while (cur < N - 32) {
+            int lo = cur + std::max(24, static_cast<int>(T_src * 0.72f));
+            int hi = std::min(N - 1, cur + static_cast<int>(T_src * 1.28f));
+            if (lo >= hi) break;
+            int bi = lo;
+            float bv = -1e9f;
+            for (int i = lo; i <= hi; ++i) {
+                float dist = std::abs(static_cast<float>(i - cur) - T_src) / std::max(T_src, 1.0f);
+                float sc = snippet[static_cast<size_t>(i)] * (1.0f - 0.18f * dist);
+                if (sc > bv) { bv = sc; bi = i; }
+            }
+            cur = bi;
+            marks.push_back(cur);
+        }
+
+        if (marks.size() >= 2) {
+            std::vector<float> norm(static_cast<size_t>(N), 0.0f);
+            int half_w = std::max(28, static_cast<int>(std::round(T_src)));
+            int out_half_w = std::max(28, static_cast<int>(std::round(std::max(static_cast<float>(half_w) / fr, T_dst * 0.90f))));
+            float syn_pos = static_cast<float>(marks[0]);
+            size_t mi = 0;
+            while (syn_pos < static_cast<float>(N - 1)) {
+                while (mi + 1 < marks.size() &&
+                       std::abs(static_cast<float>(marks[mi + 1]) - syn_pos) <
+                       std::abs(static_cast<float>(marks[mi]) - syn_pos)) {
+                    ++mi;
+                }
+                int ana = marks[mi];
+                int syn_i = static_cast<int>(std::round(syn_pos));
+                for (int k = -out_half_w; k <= out_half_w; ++k) {
+                    int oi = syn_i + k;
+                    if (oi < 0 || oi >= N) continue;
+                    float u = static_cast<float>(k) / static_cast<float>(out_half_w);
+                    float w = 0.5f * (1.0f + std::cos(PI_F * u));
+                    float sf = static_cast<float>(ana) + static_cast<float>(k) * fr;
+                    int s0 = static_cast<int>(std::floor(sf));
+                    float frac = sf - static_cast<float>(s0);
+                    float sample = (s0 >= 0 && s0 + 1 < N)
+                        ? (snippet[static_cast<size_t>(s0)] * (1.0f - frac) + snippet[static_cast<size_t>(s0 + 1)] * frac)
+                        : 0.0f;
+                    out[static_cast<size_t>(oi)] += sample * w;
+                    norm[static_cast<size_t>(oi)] += w;
+                }
+                syn_pos += std::max(32.0f, T_dst);
+            }
+            for (int i = 0; i < N; ++i) {
+                out[static_cast<size_t>(i)] = (norm[static_cast<size_t>(i)] > 0.08f)
+                    ? (out[static_cast<size_t>(i)] / norm[static_cast<size_t>(i)])
+                    : snippet[static_cast<size_t>(i)];
+            }
+        } else {
+            out = snippet;
+        }
+    } else {
+        out = snippet;
+    }
+
+    const int fade_in = std::min(N / 3, 576);
+    const int fade_out = std::min(N / 2, 1344);
+    for (int i = 0; i < N; ++i) {
+        float env = 1.0f;
+        if (fade_in > 0 && i < fade_in) {
+            env *= 0.5f * (1.0f - std::cos(PI_F * static_cast<float>(i) / static_cast<float>(fade_in)));
+        }
+        if (fade_out > 0 && i >= N - fade_out) {
+            env *= 0.5f * (1.0f - std::cos(PI_F * static_cast<float>(N - 1 - i) / static_cast<float>(fade_out)));
+        }
+        float v = out[static_cast<size_t>(i)] * gain_lin * env;
+        out[static_cast<size_t>(i)] = std::isfinite(v) ? std::tanh(v * 0.9f) * 0.92f : 0.0f;
+    }
+    return out;
+}
+
+bool take_has_active_edits_impl(const Take& tk) {
+    if (tk.solo || tk.is_harmony_clone || tk.harmony_mode != HARM_UNISON) return true;
+    if (!tk.is_guide && tk.align_enabled && !tk.dtw_map_src.empty()) return true;
+    if (tk.breath_gain_db < -6.05f || (!tk.is_guide && tk.sibilant_duck_db < -6.05f)) return true;
+    for (const auto& br : tk.breaths) {
+        if (std::fabs(br.gain_db) > 0.05f) return true;
+    }
+    if (tk.pitch_correct_pct > 0.5f || tk.pitch_drift_pct > 0.5f) return true;
+    if (std::fabs(tk.vibrato_scale_pct - 100.0f) > 0.5f || tk.vib_add_depth_c > 0.5f) return true;
+    if (std::fabs(tk.formant_shift_st) > 0.05f || std::fabs(tk.micro_detune_cents) > 0.5f) return true;
+    if (tk.phase_lock_enabled || tk.polarity_inverted || tk.match_guide_pitch) return true;
+    if (!tk.warp_pins.empty()) return true;
+    for (const auto& b : tk.blobs) {
+        if (std::fabs(b.pitch_offset_st) > 0.01f || b.pitch_snap_pct > 0.5f ||
+            b.drift_smooth_pct > 0.5f || std::fabs(b.vibrato_scale_pct - 100.0f) > 0.5f ||
+            b.vib_add_depth_c > 0.5f || std::fabs(b.formant_shift_st) > 0.05f ||
+            std::fabs(b.gain_db) > 0.05f || std::fabs(b.time_start_offset_ms) > 0.5f ||
+            std::fabs(b.time_end_offset_ms) > 0.5f) {
+            return true;
+        }
+    }
+    for (const auto& ch : tk.chords) {
+        if (std::fabs(ch.pitch_shift_st) > 0.01f || std::fabs(ch.gain_db) > 0.05f) return true;
+        for (const auto& cn : ch.notes) {
+            if (cn.muted || std::fabs(cn.pitch_offset_st) > 0.01f || std::fabs(cn.gain_db) > 0.05f) return true;
+        }
+    }
+    return false;
+}
+
+bool session_meta_differs_from_snap(const Session& s, const AudioPlaybackSnapshot& sn) {
+    const double eff_bpm = (s.bpm > 20.0) ? s.bpm : 128.0;
+    if (s.view_mode != sn.view_mode ||
+        s.bypass_processed != sn.bypass_processed ||
+        s.comp_enabled != sn.comp_enabled ||
+        s.comp_solo != sn.comp_solo ||
+        s.backing_muted != sn.backing_muted ||
+        std::fabs(s.backing_gain_db - sn.backing_gain_db) > 1e-4f ||
+        std::fabs(s.backing_start_beat - sn.backing_start_beat) > 1e-6 ||
+        std::max(1, s.time_sig_num) != sn.time_sig_num ||
+        s.key_root_pc != sn.key_root_pc ||
+        s.scale_kind != sn.scale_kind ||
+        std::fabs(eff_bpm - sn.bpm) > 1e-4 ||
+        std::fabs(s.timeline_start_beat - sn.timeline_start_beat) > 1e-6) {
+        return true;
+    }
+    const size_t mc_sz = sn.master_comp_audio ? sn.master_comp_audio->size() : 0u;
+    const size_t ba_sz = sn.backing_audio ? sn.backing_audio->size() : 0u;
+    const size_t bl_sz = sn.backing_l ? sn.backing_l->size() : 0u;
+    const size_t br_sz = sn.backing_r ? sn.backing_r->size() : 0u;
+    if (s.master_comp_audio.size() != mc_sz ||
+        s.backing_audio.size() != ba_sz ||
+        s.backing_l.size() != bl_sz ||
+        s.backing_r.size() != br_sz) {
+        return true;
+    }
+    if (s.takes.size() != sn.takes.size()) return true;
+    for (size_t i = 0; i < s.takes.size(); ++i) {
+        const Take& t = s.takes[i];
+        const AudioPlaybackTakeSnap& st = sn.takes[i];
+        if (t.id != st.id ||
+            t.muted != st.muted ||
+            t.solo != st.solo ||
+            t.is_guide != st.is_guide ||
+            t.is_harmony_clone != st.is_harmony_clone ||
+            t.align_enabled != st.align_enabled ||
+            std::fabs(t.gain_db - st.gain_db) > 1e-4f ||
+            std::fabs(t.pan - st.pan) > 1e-4f ||
+            t.clip_start_sample != st.clip_start_sample ||
+            t.clip_end_sample != st.clip_end_sample ||
+            take_has_active_edits_impl(t) != st.has_active_edits) {
+            return true;
+        }
+        const size_t raw_sz = st.raw ? st.raw->size() : 0u;
+        const size_t ren_sz = st.rendered ? st.rendered->size() : 0u;
+        if (t.raw_audio.size() != raw_sz || t.rendered_audio.size() != ren_sz) return true;
+        if (t.raw_audio_snap && t.raw_audio_snap.get() != st.raw.get()) return true;
+        if (t.rendered_audio_snap && t.rendered_audio_snap.get() != st.rendered.get()) return true;
+    }
+    return false;
+}
+
+inline void mix_snapshot_post_tracking_sample(const AudioPlaybackSnapshot& snap,
+                                              int64_t pos,
+                                              bool use_comp_solo,
+                                              float ens_scale,
+                                              float& sum_l,
+                                              float& sum_r) {
+    if (pos < 0) return;
+    if (use_comp_solo && snap.master_comp_audio &&
+        pos < static_cast<int64_t>(snap.master_comp_audio->size())) {
+        const float cs = (*snap.master_comp_audio)[static_cast<size_t>(pos)];
+        sum_l += cs * 0.7071f;
+        sum_r += cs * 0.7071f;
+        return;
+    }
+    for (const auto& t : snap.takes) {
+        if (t.muted) continue;
+        if (snap.any_solo && !t.solo) continue;
+        const auto& buf_ptr = (snap.bypass_processed || !t.rendered || t.rendered->empty())
+            ? t.raw : t.rendered;
+        if (!buf_ptr || buf_ptr->empty()) continue;
+        const int64_t buf_len = static_cast<int64_t>(buf_ptr->size());
+        const int64_t eff_start = std::max<int64_t>(0, t.clip_start_sample);
+        const int64_t eff_end = (t.clip_end_sample > 0)
+            ? std::min<int64_t>(t.clip_end_sample, buf_len) : buf_len;
+        if (pos < eff_start || pos >= eff_end) continue;
+
+        const float g = std::pow(10.0f, t.gain_db / 20.0f) * ens_scale;
+        const float p = std::clamp(t.pan, -1.0f, 1.0f);
+        const float angle = (p + 1.0f) * 0.25f * PI_F;
+        const float s = (*buf_ptr)[static_cast<size_t>(pos)] * g;
+        sum_l += s * std::cos(angle);
+        sum_r += s * std::sin(angle);
+    }
 }
 
 } // namespace
@@ -308,15 +594,23 @@ void AudioPreviewEngine::GuideSynthVoice::reset() {
     env = 0.0f;
     duck_gain = 1.0f;
     smooth_midi = 60.0f;
+    last_target_midi_ = 60.0f;
     note_age_sec = 0.0f;
     last_vowel_id = -1;
+    target_f1_ = cur_f1_ = 730.0f;
+    target_f2_ = cur_f2_ = 1090.0f;
+    target_f3_ = cur_f3_ = 2440.0f;
+    biquad_update_ctr_ = 0;
+    reartic_dip_rem_ = 0;
+    prev_active_ = false;
     f1.reset();
     f2.reset();
     f3.reset();
 }
 
 float AudioPreviewEngine::GuideSynthVoice::tick(bool active, float target_midi, int vowel_id, bool vibrato_on,
-                                                GuideSynthTimbre timbre, float duck_target, float sr) {
+                                                GuideSynthTimbre timbre, float duck_target, float sr,
+                                                bool is_phrase_start, bool is_new_word, bool is_stressed) {
     // Smooth per-voice gain target (hysteresis is applied upstream in AudioPreviewEngine!)
     float duck_coeff = (duck_target < duck_gain) ? (1.0f / (0.030f * sr)) : (1.0f / (0.360f * sr));
     duck_gain += (duck_target - duck_gain) * duck_coeff;
@@ -326,26 +620,71 @@ float AudioPreviewEngine::GuideSynthVoice::tick(bool active, float target_midi, 
     env += (env_target - env) * env_coeff;
     if (env < 1e-5f) {
         note_age_sec = 0.0f;
+        prev_active_ = false;
+        reartic_dip_rem_ = 0;
         return 0.0f;
     }
 
+    const bool note_changed = active && (!prev_active_ || is_phrase_start || is_new_word ||
+                                         std::fabs(target_midi - last_target_midi_) >= 0.1f);
     if (active) {
-        if (note_age_sec < 1e-4f) {
-            // Zero-scoop dead-center intonation on WarmHybrid & SoftBell!
-            const bool zero_scoop = (timbre == GuideSynthTimbre::WarmHybrid || timbre == GuideSynthTimbre::SoftBell);
-            smooth_midi = zero_scoop ? target_midi : (target_midi - 0.18f);
+        if (env < 0.05f) {
+            // Zero-scoop dead-center snap ONLY when entering from silence
+            smooth_midi = target_midi;
+            note_age_sec = 0.0f;
         } else {
-            smooth_midi += (target_midi - smooth_midi) * (1.0f / (0.010f * sr));
+            // True 35 ms legato portamento between connected notes!
+            smooth_midi += (target_midi - smooth_midi) * (1.0f / (0.035f * sr));
+        }
+        if (note_changed) {
+            // Gentle 22 ms -2.5 dB re-articulation dip on repeated same-pitch syllables
+            if (is_new_word && env >= 0.05f && std::fabs(target_midi - last_target_midi_) < 0.1f) {
+                reartic_dip_rem_ = static_cast<int>(0.022f * sr);
+            }
+            if (is_phrase_start || is_new_word) {
+                note_age_sec = 0.0f;
+            }
+            last_target_midi_ = target_midi;
         }
         note_age_sec += 1.0f / sr;
     }
+    prev_active_ = active;
 
     if (vowel_id != last_vowel_id && timbre != GuideSynthTimbre::SoftBell) {
         VowelFormants vf = formants_for_vowel(vowel_id, timbre);
-        f1.set_bandpass(vf.f1, vf.q1, sr);
-        f2.set_bandpass(vf.f2, vf.q2, sr);
-        f3.set_bandpass(vf.f3, vf.q3, sr);
+        target_f1_ = vf.f1;
+        target_f2_ = vf.f2;
+        target_f3_ = vf.f3;
+        if (last_vowel_id < 0 || env < 0.05f) {
+            cur_f1_ = target_f1_;
+            cur_f2_ = target_f2_;
+            cur_f3_ = target_f3_;
+            biquad_update_ctr_ = 0;
+        }
         last_vowel_id = vowel_id;
+    }
+    // Smooth 40 ms formant slew, updating biquads every 16 samples with softer Q={4.8,6.2,7.5}
+    if (timbre != GuideSynthTimbre::SoftBell) {
+        const float f_slew = 1.0f / (0.040f * sr);
+        cur_f1_ += (target_f1_ - cur_f1_) * f_slew;
+        cur_f2_ += (target_f2_ - cur_f2_) * f_slew;
+        cur_f3_ += (target_f3_ - cur_f3_) * f_slew;
+        if ((biquad_update_ctr_ & 15) == 0) {
+            f1.set_bandpass(cur_f1_, 4.8f, sr);
+            f2.set_bandpass(cur_f2_, 6.2f, sr);
+            f3.set_bandpass(cur_f3_, 7.5f, sr);
+        }
+        ++biquad_update_ctr_;
+    }
+
+    // Brief 22 ms -2.5 dB dip envelope for repeated same-pitch syllable separation
+    float reartic_gain = 1.0f;
+    if (reartic_dip_rem_ > 0) {
+        const int dip_total = std::max(1, static_cast<int>(0.022f * sr));
+        float u = static_cast<float>(dip_total - reartic_dip_rem_) / static_cast<float>(dip_total);
+        float dip_depth = 0.2501f; // 1.0 - 10^(-2.5/20) ~= 0.25
+        reartic_gain = 1.0f - dip_depth * std::sin(PI_F * u);
+        --reartic_dip_rem_;
     }
 
     // Subtle 5.2 Hz vibrato blooming after 180 ms when vibrato_target is enabled
@@ -354,7 +693,7 @@ float AudioPreviewEngine::GuideSynthVoice::tick(bool active, float target_midi, 
         float bloom = std::clamp((note_age_sec - 0.18f) / 0.16f, 0.0f, 1.0f);
         vib_phase += 2.0 * static_cast<double>(PI_F) * 5.2 / static_cast<double>(sr);
         if (vib_phase > 2.0 * PI_F) vib_phase -= 2.0 * PI_F;
-        vib_cents = 22.0f * bloom * static_cast<float>(std::sin(vib_phase));
+        vib_cents = 12.0f * bloom * static_cast<float>(std::sin(vib_phase));
     }
 
     float hz = 440.0f * std::pow(2.0f, (smooth_midi + vib_cents * 0.01f - 69.0f) / 12.0f);
@@ -369,8 +708,8 @@ float AudioPreviewEngine::GuideSynthVoice::tick(bool active, float target_midi, 
         float raw = static_cast<float>(0.68 * std::sin(w) + 0.24 * bell_decay * std::sin(2.0 * w) +
                                        0.08 * bell_decay * std::sin(3.0 * w));
         sig = raw * 0.56f;
-    } else if (timbre == GuideSynthTimbre::WarmHybrid) {
-        // Default octave-locked C3-D4 WarmHybrid guide: strong f0 anchor + soft vowel body + 12ms bell ping!
+    } else if (timbre == GuideSynthTimbre::WarmHybrid || timbre == GuideSynthTimbre::SungVocal) {
+        // WarmHybrid fallback: strong f0 anchor + soft smooth vowel body + phrase-start-only bell ping!
         double w = 2.0 * static_cast<double>(PI_F) * phase;
         float fund = static_cast<float>(std::sin(w));
         float h2 = static_cast<float>(std::sin(2.0 * w));
@@ -384,18 +723,18 @@ float AudioPreviewEngine::GuideSynthVoice::tick(bool active, float target_midi, 
         float y1 = f1.process(glottal);
         float y2 = f2.process(glottal);
         float y3 = f3.process(glottal);
-        // Strong fundamental prevents F1 masking true C3-G3 octave!
         float body = (y1 * 1.45f + y2 * 0.85f + y3 * 0.30f + 0.72f * fund) * 0.82f;
-        // 12 ms Rhodes/marimba onset bell ping (1.5 ms attack / 28 ms decay) on EVERY syllable onset
-        float bell_atk = std::min(1.0f, note_age_sec / 0.0015f);
-        float bell_env = bell_atk * std::exp(-note_age_sec / 0.028f);
-        float bell = bell_env * (0.75f * fund + 0.25f * h2) * 0.30f;
-        // Gentle low-shelf warmth emphasis for chest register
+        // Rhodes bell ping ONLY on is_phrase_start (0.30), gentle 0.10 on stressed new words, 0 on continuations!
+        float bell_amp = is_phrase_start ? 0.30f : ((is_new_word && is_stressed) ? 0.10f : 0.0f);
+        float bell = 0.0f;
+        if (bell_amp > 0.0f) {
+            float bell_atk = std::min(1.0f, note_age_sec / 0.0015f);
+            float bell_env = bell_atk * std::exp(-note_age_sec / 0.028f);
+            bell = bell_env * (0.75f * fund + 0.25f * h2) * bell_amp;
+        }
         float warmth = (smooth_midi < 58.0f) ? 1.12f : 1.0f;
         sig = std::tanh((body * warmth + bell) * 0.92f) * 0.78f;
     } else {
-        // Rich band-limited glottal harmonic source -> 3 parallel vowel formant resonators
-        // Calibrated so 0 dB gain peaks clearly around -6 dBFS (~0.50 linear) over dense mixes
         double w = 2.0 * static_cast<double>(PI_F) * phase;
         float fund = static_cast<float>(std::sin(w));
         float glottal = static_cast<float>(
@@ -415,13 +754,15 @@ float AudioPreviewEngine::GuideSynthVoice::tick(bool active, float target_midi, 
         sig = std::tanh(raw * 0.85f) * 0.58f;
     }
 
-    return sig * env * duck_gain;
+    return sig * env * duck_gain * reartic_gain;
 }
 
 // ---------------------------------------------------------------------------
 // AudioPreviewEngine Lifecycle & Calibration Persistence
 // ---------------------------------------------------------------------------
-AudioPreviewEngine::AudioPreviewEngine() {
+AudioPreviewEngine::AudioPreviewEngine()
+    : loader_stop_(std::make_shared<std::atomic<bool>>(false)) {
+    capture_min_seconds_ = 0.75;
     load_audio_calibration();
 }
 
@@ -608,6 +949,11 @@ bool AudioPreviewEngine::init(bool open_audio_device, const std::string& shm_nam
 }
 
 void AudioPreviewEngine::shutdown() {
+    if (loader_stop_) loader_stop_->store(true, std::memory_order_release);
+    clap_feeder_stop_.store(true, std::memory_order_release);
+    if (clap_feeder_thread_.joinable()) {
+        clap_feeder_thread_.join();
+    }
     {
         std::lock_guard<std::mutex> stream_lk(stream_mutex_);
         if (stream_) {
@@ -631,17 +977,114 @@ void AudioPreviewEngine::shutdown() {
     }
 }
 
+void AudioPreviewEngine::publish_playback_snapshot(const Session& session) {
+    auto snap = std::make_shared<AudioPlaybackSnapshot>();
+    snap->view_mode = session.view_mode;
+    snap->bypass_processed = session.bypass_processed;
+    snap->bpm = (session.bpm > 20.0) ? session.bpm : 128.0;
+    snap->timeline_start_beat = session.timeline_start_beat;
+    snap->time_sig_num = std::max(1, session.time_sig_num);
+    snap->key_root_pc = session.key_root_pc;
+    snap->scale_kind = session.scale_kind;
+    snap->comp_enabled = session.comp_enabled;
+    snap->comp_solo = session.comp_solo;
+    if (!session.master_comp_audio.empty()) {
+        snap->master_comp_audio = std::make_shared<const std::vector<float>>(session.master_comp_audio);
+    }
+    snap->backing_muted = session.backing_muted;
+    snap->backing_gain_db = session.backing_gain_db;
+    snap->backing_start_beat = session.backing_start_beat;
+    if (!session.backing_audio.empty()) {
+        snap->backing_audio = std::make_shared<const std::vector<float>>(session.backing_audio);
+    }
+    if (!session.backing_l.empty()) {
+        snap->backing_l = std::make_shared<const std::vector<float>>(session.backing_l);
+    }
+    if (!session.backing_r.empty()) {
+        snap->backing_r = std::make_shared<const std::vector<float>>(session.backing_r);
+    }
+
+    bool any_solo = false;
+    int unmuted_count = 0;
+    bool any_edited_unmuted = false;
+    size_t max_len = 0u;
+    snap->takes.reserve(session.takes.size());
+    for (const auto& t : session.takes) {
+        AudioPlaybackTakeSnap ts;
+        ts.id = t.id;
+        ts.muted = t.muted;
+        ts.solo = t.solo;
+        ts.is_guide = t.is_guide;
+        ts.is_harmony_clone = t.is_harmony_clone;
+        ts.align_enabled = t.align_enabled;
+        ts.gain_db = t.gain_db;
+        ts.pan = t.pan;
+        ts.has_active_edits = take_has_active_edits_impl(t);
+        if (t.raw_audio_snap && t.raw_audio_snap->size() == t.raw_audio.size()) {
+            ts.raw = t.raw_audio_snap;
+        } else if (!t.raw_audio.empty()) {
+            ts.raw = std::make_shared<const std::vector<float>>(t.raw_audio);
+        }
+        if (t.rendered_audio_snap && t.rendered_audio_snap->size() == t.rendered_audio.size()) {
+            ts.rendered = t.rendered_audio_snap;
+        } else if (!t.rendered_audio.empty()) {
+            ts.rendered = std::make_shared<const std::vector<float>>(t.rendered_audio);
+        }
+        ts.clip_start_sample = t.clip_start_sample;
+        ts.clip_end_sample = t.clip_end_sample;
+
+        if (t.solo) any_solo = true;
+        if (!t.muted) {
+            ++unmuted_count;
+            if (ts.rendered && !ts.rendered->empty() && ts.has_active_edits) {
+                any_edited_unmuted = true;
+            }
+        }
+        const size_t len = (snap->bypass_processed || !ts.rendered || ts.rendered->empty())
+            ? (ts.raw ? ts.raw->size() : 0u)
+            : ts.rendered->size();
+        max_len = std::max(max_len, len);
+        snap->takes.push_back(std::move(ts));
+    }
+
+    const size_t bg_frames = (snap->backing_l && !snap->backing_l->empty())
+        ? std::min(snap->backing_l->size(), snap->backing_r ? snap->backing_r->size() : 0u)
+        : (snap->backing_audio ? snap->backing_audio->size() : 0u);
+    if (max_len == 0u && bg_frames > 0u) {
+        max_len = bg_frames;
+    }
+
+    const bool comp_ready = snap->comp_enabled && snap->master_comp_audio && !snap->master_comp_audio->empty();
+    const bool has_proc = !snap->bypass_processed && (comp_ready || any_edited_unmuted);
+    const bool is_multi_mode = (snap->view_mode == ViewMode::AlignLanes || snap->view_mode == ViewMode::SwipeComp);
+    snap->any_solo = any_solo;
+    snap->unmuted_count = unmuted_count;
+    snap->has_audition_replacement = (snap->view_mode != ViewMode::SingGuide) &&
+        (any_solo || has_proc || (is_multi_mode && unmuted_count > 1));
+    snap->max_len = max_len;
+
+    const uint64_t gen = session_audio_gen_.load(std::memory_order_acquire);
+    snap->generation = gen;
+    cached_bpm_.store(snap->bpm, std::memory_order_relaxed);
+    cached_timeline_start_beat_.store(snap->timeline_start_beat, std::memory_order_relaxed);
+    playback_snap_.store(snap, std::memory_order_release);
+    snapshot_published_gen_.store(gen, std::memory_order_release);
+}
+
 void AudioPreviewEngine::attach_session(Session* sess, std::mutex* sess_mutex) {
     session_ = sess;
     sess_mutex_ = sess_mutex;
     if (sess) {
+        cached_bpm_.store(sess->bpm > 20.0 ? sess->bpm : 128.0, std::memory_order_relaxed);
+        cached_timeline_start_beat_.store(sess->timeline_start_beat, std::memory_order_relaxed);
+        capture_mode_.store(static_cast<uint8_t>(sess->capture_mode), std::memory_order_release);
         if (!guide_gain_override_.load(std::memory_order_relaxed)) {
             guide_gain_db_.store(std::clamp(sess->vocal_guide.guide_gain_db, -24.0f, 12.0f), std::memory_order_relaxed);
         } else {
             sess->vocal_guide.guide_gain_db = guide_gain_db_.load(std::memory_order_relaxed);
         }
         if (!sing_zoom_override_.load(std::memory_order_relaxed)) {
-            sing_zoom_bars_.store(std::clamp(sess->vocal_guide.zoom_bars, 1.5f, 12.0f), std::memory_order_relaxed);
+            sing_zoom_bars_.store(std::clamp(sess->vocal_guide.zoom_bars, 0.5f, 12.0f), std::memory_order_relaxed);
         } else {
             sess->vocal_guide.zoom_bars = sing_zoom_bars_.load(std::memory_order_relaxed);
         }
@@ -654,6 +1097,7 @@ void AudioPreviewEngine::attach_session(Session* sess, std::mutex* sess_mutex) {
             practice_speed_.store(sess->practice_speed, std::memory_order_relaxed);
         }
         sync_guide_state_from_session(sess->vocal_guide);
+        publish_playback_snapshot(*sess);
     }
 }
 
@@ -728,7 +1172,7 @@ void AudioPreviewEngine::set_guide_gain_db(float db, bool persist_config) {
 }
 
 void AudioPreviewEngine::set_sing_zoom_bars(float bars, bool persist_config) {
-    float c = std::clamp(bars, 1.5f, 12.0f);
+    float c = std::clamp(bars, 0.5f, 12.0f);
     sing_zoom_bars_.store(c, std::memory_order_relaxed);
     sing_zoom_override_.store(true, std::memory_order_release);
     if (session_ && sess_mutex_) {
@@ -759,6 +1203,81 @@ void AudioPreviewEngine::set_practice_speed(float speed) {
         std::unique_lock<std::mutex> lk(*sess_mutex_, std::try_to_lock);
         if (lk.owns_lock()) session_->practice_speed = c;
     }
+    if (std::fabs(c - 1.0f) > 0.01f) {
+        ensure_guide_vocal_stretched_async(c);
+    }
+}
+
+void AudioPreviewEngine::touch_app_heartbeat() {
+    if (shm_) {
+        shm_->app_heartbeat_ns.store(steady_ns(), std::memory_order_release);
+    }
+}
+
+void AudioPreviewEngine::request_guide_voice_reset() {
+    voices_reset_requested_.store(true, std::memory_order_release);
+}
+
+void AudioPreviewEngine::ensure_guide_vocal_stretched_async(float speed) {
+    if (!session_ || !sess_mutex_ || std::fabs(speed - 1.0f) <= 0.01f) return;
+    std::string var_id, layer_id, path;
+    std::vector<float> src_copy;
+    {
+        std::lock_guard<std::mutex> lk(*sess_mutex_);
+        const VocalVariation* v = session_->vocal_guide.active_variation();
+        const VocalLayer* l = session_->vocal_guide.active_layer();
+        if (!v || !l || l->guide_vocal_audio.empty()) return;
+        if (std::fabs(l->guide_vocal_speed_cached - speed) <= 0.005f && !l->guide_vocal_stretched.empty()) return;
+        var_id = v->id;
+        layer_id = l->id;
+        path = l->guide_vocal_path;
+        src_copy = l->guide_vocal_audio;
+    }
+    if (guide_stretch_inflight_.exchange(true, std::memory_order_acq_rel)) return;
+    auto stop_flag = loader_stop_;
+    std::thread([this, var_id, layer_id, path, speed, stop_flag, src = std::move(src_copy)]() mutable {
+        auto guard_clear = [&]() { guide_stretch_inflight_.store(false, std::memory_order_release); };
+        if (stop_flag && stop_flag->load(std::memory_order_acquire)) { guard_clear(); return; }
+        using RB = RubberBand::RubberBandStretcher;
+        const double time_ratio = std::clamp(1.0 / static_cast<double>(speed), 0.5, 2.5);
+        RB::Options opts = RB::OptionProcessOffline | RB::OptionEngineFiner |
+                           RB::OptionPhaseLaminar | RB::OptionPitchHighQuality;
+        RB stretcher(static_cast<size_t>(SAMPLE_RATE), 1, opts, time_ratio, 1.0);
+        const size_t in_len = src.size();
+        const size_t out_est = static_cast<size_t>(std::ceil(static_cast<double>(in_len) * time_ratio));
+        stretcher.setExpectedInputDuration(in_len);
+        const float* in_ptr = src.data();
+        stretcher.study(&in_ptr, in_len, true);
+        stretcher.process(&in_ptr, in_len, true);
+        std::vector<float> stretched;
+        stretched.reserve(out_est + 4096u);
+        std::vector<float> chunk(4096u);
+        float* cptr = chunk.data();
+        while (stretcher.available() > 0) {
+            if (stop_flag && stop_flag->load(std::memory_order_acquire)) { guard_clear(); return; }
+            size_t got = stretcher.retrieve(&cptr, chunk.size());
+            if (got == 0) break;
+            stretched.insert(stretched.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(got));
+        }
+        if (stop_flag && stop_flag->load(std::memory_order_acquire)) { guard_clear(); return; }
+        if (!stretched.empty() && session_ && sess_mutex_) {
+            std::lock_guard<std::mutex> lk(*sess_mutex_);
+            if (!(stop_flag && stop_flag->load(std::memory_order_acquire))) {
+                for (auto& v : session_->vocal_guide.variations) {
+                    if (v.id != var_id) continue;
+                    for (auto& l : v.layers) {
+                        if (l.id == layer_id && l.guide_vocal_path == path) {
+                            l.guide_vocal_stretched = std::move(stretched);
+                            l.guide_vocal_speed_cached = speed;
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        guard_clear();
+    }).detach();
 }
 
 void AudioPreviewEngine::set_pre_roll_click_enabled(bool enabled) {
@@ -849,6 +1368,9 @@ void AudioPreviewEngine::pause() {
     count_in_active_.store(false, std::memory_order_release);
     count_in_beat_idx_.store(-1, std::memory_order_relaxed);
     count_in_pending_beats_.store(0, std::memory_order_release);
+    if (play_start_anchor_beat_.load(std::memory_order_acquire) >= 0.0) {
+        snap_playhead_to_anchor();
+    }
 }
 void AudioPreviewEngine::stop() {
     stop_replay();
@@ -856,19 +1378,114 @@ void AudioPreviewEngine::stop() {
     count_in_active_.store(false, std::memory_order_release);
     count_in_beat_idx_.store(-1, std::memory_order_relaxed);
     count_in_pending_beats_.store(0, std::memory_order_release);
-    playhead_.store(0, std::memory_order_release);
-    playhead_seek_gen_.fetch_add(1u, std::memory_order_release);
+    if (play_start_anchor_beat_.load(std::memory_order_acquire) >= 0.0) {
+        snap_playhead_to_anchor();
+    } else {
+        playhead_.store(0, std::memory_order_release);
+        playhead_seek_gen_.fetch_add(1u, std::memory_order_release);
+    }
+    pending_bw_seek_beat_.store(-1.0, std::memory_order_release);
+    holdoff_target_beat_.store(-1.0, std::memory_order_release);
+    user_seek_holdoff_until_ns_.store(0ULL, std::memory_order_release);
     voices_reset_requested_.store(true, std::memory_order_release);
 }
 void AudioPreviewEngine::toggle_play() {
     bool next = !playing_.load(std::memory_order_relaxed);
-    if (next) stop_replay();
-    playing_.store(next, std::memory_order_release);
+    if (next) {
+        stop_replay();
+        if (play_start_anchor_beat_.load(std::memory_order_acquire) >= 0.0) {
+            snap_playhead_to_anchor();
+        }
+        playing_.store(true, std::memory_order_release);
+    } else {
+        playing_.store(false, std::memory_order_release);
+        if (play_start_anchor_beat_.load(std::memory_order_acquire) >= 0.0) {
+            snap_playhead_to_anchor();
+        }
+    }
 }
 void AudioPreviewEngine::seek_sample(int64_t sample) {
-    playhead_.store(std::max<int64_t>(0, sample), std::memory_order_release);
+    const int64_t clamped = std::max<int64_t>(0, sample);
+    playhead_.store(clamped, std::memory_order_release);
     playhead_seek_gen_.fetch_add(1u, std::memory_order_release);
-    last_cue_phrase_idx_ = -999;
+    last_cue_phrase_idx_.store(-999, std::memory_order_relaxed);
+
+    double bpm = cached_bpm_.load(std::memory_order_relaxed);
+    if (clap_linked()) {
+        double bw_bpm = shm_->bw_bpm.load(std::memory_order_relaxed);
+        if (bw_bpm > 20.0) bpm = bw_bpm;
+        last_bw_observed_beat_.store(shm_->bw_song_pos_beats.load(std::memory_order_relaxed), std::memory_order_release);
+    }
+    if (bpm <= 20.0) bpm = 128.0;
+    const double start_b = cached_timeline_start_beat_.load(std::memory_order_relaxed);
+    const double beat = std::max(0.0, start_b + (static_cast<double>(clamped) / static_cast<double>(SAMPLE_RATE)) * (bpm / 60.0));
+    play_start_anchor_beat_.store(beat, std::memory_order_release);
+    pending_bw_seek_beat_.store(beat, std::memory_order_release);
+    holdoff_target_beat_.store(beat, std::memory_order_release);
+    user_seek_holdoff_until_ns_.store(steady_ns() + 650'000'000ULL, std::memory_order_release);
+}
+void AudioPreviewEngine::seek_song_beat(double song_beat) {
+    const double clamped_beat = std::isfinite(song_beat) ? std::max(0.0, song_beat) : 0.0;
+    double bpm = cached_bpm_.load(std::memory_order_relaxed);
+    double start_b = cached_timeline_start_beat_.load(std::memory_order_relaxed);
+    if (session_ && sess_mutex_) {
+        std::unique_lock<std::mutex> slk(*sess_mutex_, std::try_to_lock);
+        if (slk.owns_lock()) {
+            if (session_->bpm > 20.0) bpm = session_->bpm;
+            start_b = session_->timeline_start_beat;
+            cached_bpm_.store(bpm, std::memory_order_relaxed);
+            cached_timeline_start_beat_.store(start_b, std::memory_order_relaxed);
+        }
+    }
+    if (clap_linked()) {
+        double bw_bpm = shm_->bw_bpm.load(std::memory_order_relaxed);
+        if (bw_bpm > 20.0) bpm = bw_bpm;
+        last_bw_observed_beat_.store(shm_->bw_song_pos_beats.load(std::memory_order_relaxed), std::memory_order_release);
+    }
+    if (bpm <= 20.0) bpm = 128.0;
+    const double rel_sec = std::max(0.0, (clamped_beat - start_b) * (60.0 / bpm));
+    const int64_t sample = std::max<int64_t>(0, static_cast<int64_t>(std::llround(rel_sec * static_cast<double>(SAMPLE_RATE))));
+    playhead_.store(sample, std::memory_order_release);
+    playhead_seek_gen_.fetch_add(1u, std::memory_order_release);
+    last_cue_phrase_idx_.store(-999, std::memory_order_relaxed);
+    play_start_anchor_beat_.store(clamped_beat, std::memory_order_release);
+    pending_bw_seek_beat_.store(clamped_beat, std::memory_order_release);
+    holdoff_target_beat_.store(clamped_beat, std::memory_order_release);
+    user_seek_holdoff_until_ns_.store(steady_ns() + 650'000'000ULL, std::memory_order_release);
+}
+double AudioPreviewEngine::play_start_anchor_beat() const {
+    return play_start_anchor_beat_.load(std::memory_order_acquire);
+}
+void AudioPreviewEngine::snap_playhead_to_anchor() {
+    const double anchor = play_start_anchor_beat_.load(std::memory_order_acquire);
+    if (anchor < 0.0 || !std::isfinite(anchor)) return;
+    double bpm = cached_bpm_.load(std::memory_order_relaxed);
+    double start_b = cached_timeline_start_beat_.load(std::memory_order_relaxed);
+    if (session_ && sess_mutex_) {
+        std::unique_lock<std::mutex> slk(*sess_mutex_, std::try_to_lock);
+        if (slk.owns_lock()) {
+            if (session_->bpm > 20.0) bpm = session_->bpm;
+            start_b = session_->timeline_start_beat;
+            cached_bpm_.store(bpm, std::memory_order_relaxed);
+            cached_timeline_start_beat_.store(start_b, std::memory_order_relaxed);
+        }
+    }
+    if (clap_linked()) {
+        const double bw_bpm = shm_->bw_bpm.load(std::memory_order_relaxed);
+        if (bw_bpm > 20.0) bpm = bw_bpm;
+    }
+    if (bpm <= 20.0) bpm = 128.0;
+    const double rel_sec = std::max(0.0, (anchor - start_b) * (60.0 / bpm));
+    const int64_t sample = std::max<int64_t>(0, static_cast<int64_t>(std::llround(rel_sec * static_cast<double>(SAMPLE_RATE))));
+    playhead_.store(sample, std::memory_order_release);
+    playhead_seek_gen_.fetch_add(1u, std::memory_order_release);
+    last_cue_phrase_idx_.store(-999, std::memory_order_relaxed);
+}
+double AudioPreviewEngine::current_song_beat() const {
+    return interpolated_song_beat();
+}
+double AudioPreviewEngine::consume_pending_bitwig_seek_beat() {
+    return pending_bw_seek_beat_.exchange(-1.0, std::memory_order_acq_rel);
 }
 void AudioPreviewEngine::set_loop(bool enabled, int64_t start_sample, int64_t end_sample) {
     loop_start_.store(std::max<int64_t>(0, start_sample), std::memory_order_relaxed);
@@ -895,6 +1512,9 @@ void AudioPreviewEngine::request_host_stop() {
     replaying_take_idx_.store(-1, std::memory_order_relaxed);
     replay_progress_.store(0.0f, std::memory_order_relaxed);
     host_stop_requested_.store(true, std::memory_order_release);
+    if (play_start_anchor_beat_.load(std::memory_order_acquire) >= 0.0) {
+        snap_playhead_to_anchor();
+    }
 }
 void AudioPreviewEngine::halt_all_playback_on_host_stop() {
     playing_.store(false, std::memory_order_release);
@@ -920,7 +1540,9 @@ void AudioPreviewEngine::halt_all_playback_on_host_stop() {
         }
     }
     if (shm_) {
-        shm_->app_streaming_to_clap.store(0u, std::memory_order_release);
+        if (shm_->app_streaming_to_clap.exchange(0u, std::memory_order_release) != 0u) {
+            shm_->ring_read.store(shm_->ring_write.load(std::memory_order_relaxed), std::memory_order_release);
+        }
     }
     if (std::fabs(last_out_l_) > 1e-5f || std::fabs(last_out_r_) > 1e-5f) {
         stop_fade_l_ = last_out_l_;
@@ -933,10 +1555,15 @@ void AudioPreviewEngine::halt_all_playback_on_host_stop() {
     guide_voice_.reset();
     lead_ref_voice_.reset();
     cue_voice_.reset();
+    guide_wav_locked_ = false;
+    guide_wav_xfade_rem_ = 0;
+    last_guide_wav_ptr_ = nullptr;
+    last_guide_wav_sample_ = 0.0f;
+    guide_wav_last_beat_ = -1e9;
     duck_engaged_ = false;
     duck_hold_samples_ = 0;
     duck_env_ = 1.0f;
-    last_cue_phrase_idx_ = -999;
+    last_cue_phrase_idx_.store(-999, std::memory_order_relaxed);
     last_preroll_cue_beat_ = -999999;
     last_ci_cue_beat_ = -999;
     guide_master_gain_ = 0.0f;
@@ -959,28 +1586,122 @@ double AudioPreviewEngine::bw_loop_end_beats() const {
 }
 
 double AudioPreviewEngine::interpolated_song_beat() const {
+    const bool local_active =
+        playing_.load(std::memory_order_acquire) ||
+        count_in_active_.load(std::memory_order_acquire);
     if (clap_linked()) {
-        double beat = shm_->bw_song_pos_beats.load(std::memory_order_relaxed);
-        double bpm = shm_->bw_bpm.load(std::memory_order_relaxed);
-        if (shm_->bw_playing.load(std::memory_order_acquire) != 0u && bpm > 20.0) {
-            uint64_t hb = shm_->bw_heartbeat_ns.load(std::memory_order_acquire);
-            uint64_t now = steady_ns();
-            if (now > hb) {
-                double dt_sec = std::min(0.08, static_cast<double>(now - hb) * 1e-9);
-                beat += dt_sec * (bpm / 60.0);
+        const uint64_t now_ns = steady_ns();
+        const uint64_t holdoff_until = user_seek_holdoff_until_ns_.load(std::memory_order_acquire);
+        const double hold_beat = holdoff_target_beat_.load(std::memory_order_acquire);
+        const bool bw_play = (shm_->bw_playing.load(std::memory_order_acquire) != 0u);
+        const double bw_beat = shm_->bw_song_pos_beats.load(std::memory_order_relaxed);
+        if (bw_play) {
+            if (hold_beat >= 0.0 && now_ns < holdoff_until) {
+                if (bw_beat >= hold_beat - 0.12 && bw_beat <= hold_beat + 0.65) {
+                    user_seek_holdoff_until_ns_.store(0ULL, std::memory_order_release);
+                    holdoff_target_beat_.store(-1.0, std::memory_order_release);
+                } else {
+                    return hold_beat;
+                }
             }
+            last_bw_observed_beat_.store(bw_beat, std::memory_order_release);
+            if (play_start_anchor_beat_.load(std::memory_order_acquire) < 0.0) {
+                play_start_anchor_beat_.store(bw_beat, std::memory_order_release);
+            }
+            double beat = bw_beat;
+            const double bpm = shm_->bw_bpm.load(std::memory_order_relaxed);
+            if (bpm > 20.0) {
+                const uint64_t hb = shm_->bw_heartbeat_ns.load(std::memory_order_acquire);
+                if (now_ns > hb) {
+                    const double dt_sec = std::min(0.08, static_cast<double>(now_ns - hb) * 1e-9);
+                    beat += dt_sec * (bpm / 60.0);
+                }
+            }
+            return beat;
         }
-        return beat;
+        if (!local_active) {
+            if (hold_beat >= 0.0 && now_ns >= holdoff_until) {
+                user_seek_holdoff_until_ns_.store(0ULL, std::memory_order_release);
+                holdoff_target_beat_.store(-1.0, std::memory_order_release);
+            } else if (hold_beat >= 0.0 && now_ns < holdoff_until) {
+                if (std::fabs(bw_beat - hold_beat) <= 0.15) {
+                    user_seek_holdoff_until_ns_.store(0ULL, std::memory_order_release);
+                    holdoff_target_beat_.store(-1.0, std::memory_order_release);
+                    last_bw_observed_beat_.store(bw_beat, std::memory_order_release);
+                } else {
+                    return hold_beat;
+                }
+            }
+            const double prev_obs = last_bw_observed_beat_.load(std::memory_order_acquire);
+            if (prev_obs < -1e8) {
+                last_bw_observed_beat_.store(bw_beat, std::memory_order_release);
+                if (play_start_anchor_beat_.load(std::memory_order_acquire) < 0.0) {
+                    play_start_anchor_beat_.store(bw_beat, std::memory_order_release);
+                }
+            } else if (std::fabs(bw_beat - prev_obs) > 0.02) {
+                // Bitwig stopped position moved externally -> follow user seek & update anchor
+                last_bw_observed_beat_.store(bw_beat, std::memory_order_release);
+                play_start_anchor_beat_.store(bw_beat, std::memory_order_release);
+                double bpm = shm_->bw_bpm.load(std::memory_order_relaxed);
+                if (bpm <= 20.0) bpm = cached_bpm_.load(std::memory_order_relaxed);
+                if (bpm <= 20.0) bpm = 128.0;
+                const double start_b = cached_timeline_start_beat_.load(std::memory_order_relaxed);
+                const double rel_sec = std::max(0.0, (bw_beat - start_b) * (60.0 / bpm));
+                const int64_t sample = std::max<int64_t>(0, static_cast<int64_t>(std::llround(rel_sec * static_cast<double>(SAMPLE_RATE))));
+                playhead_.store(sample, std::memory_order_release);
+                playhead_seek_gen_.fetch_add(1u, std::memory_order_release);
+            }
+            const double anchor = play_start_anchor_beat_.load(std::memory_order_acquire);
+            return (anchor >= 0.0) ? anchor : bw_beat;
+        }
     }
-    double bpm = (session_ && session_->bpm > 20.0) ? session_->bpm : 128.0;
-    double start_b = session_ ? session_->timeline_start_beat : 0.0;
-    double sec = static_cast<double>(playhead_.load(std::memory_order_relaxed)) / static_cast<double>(SAMPLE_RATE);
+    double bpm = cached_bpm_.load(std::memory_order_relaxed);
+    if (bpm <= 20.0) bpm = 128.0;
+    double start_b = cached_timeline_start_beat_.load(std::memory_order_relaxed);
+    double ph = static_cast<double>(playhead_.load(std::memory_order_relaxed));
+    if (playing_.load(std::memory_order_relaxed) && !count_in_active_.load(std::memory_order_relaxed)) {
+        int q_after = std::clamp(sdl_queued_after_frames_.load(std::memory_order_relaxed), 0, 16384);
+        uint64_t cb_ns = sdl_last_cb_ns_.load(std::memory_order_acquire);
+        uint64_t now = steady_ns();
+        double dt_cb = (cb_ns > 0 && now > cb_ns) ? std::min(0.10, static_cast<double>(now - cb_ns) * 1e-9) : 0.0;
+        double eff_sp = std::clamp(static_cast<double>(practice_speed_.load(std::memory_order_relaxed)), 0.5, 1.5);
+        double q_rem = std::max(0.0, static_cast<double>(q_after) - dt_cb * static_cast<double>(SAMPLE_RATE));
+        ph = std::max(0.0, ph - q_rem * eff_sp);
+    }
+    double sec = ph / static_cast<double>(SAMPLE_RATE);
     return start_b + sec * (bpm / 60.0);
+}
+
+void AudioPreviewEngine::set_capture_mode(CaptureMode m) {
+    capture_mode_.store(static_cast<uint8_t>(m), std::memory_order_release);
+    const bool armed = capture_armed_.load(std::memory_order_acquire);
+    if (m == CaptureMode::Off) {
+        capture_armed_.store(false, std::memory_order_release);
+        if (shm_) shm_->capture_armed.store(0u, std::memory_order_release);
+    } else if (shm_) {
+        shm_->capture_armed.store((armed || m == CaptureMode::LoopComp) ? 1u : 0u, std::memory_order_release);
+    }
+    if (session_ && sess_mutex_) {
+        std::unique_lock<std::mutex> lk(*sess_mutex_, std::try_to_lock);
+        if (lk.owns_lock()) session_->capture_mode = m;
+    }
 }
 
 void AudioPreviewEngine::set_capture_armed(bool armed) {
     capture_armed_.store(armed, std::memory_order_release);
-    if (shm_) shm_->capture_armed.store(armed ? 1u : 0u, std::memory_order_release);
+    CaptureMode cm = static_cast<CaptureMode>(capture_mode_.load(std::memory_order_acquire));
+    if (armed && cm == CaptureMode::Off) {
+        cm = CaptureMode::ManualArm;
+        capture_mode_.store(static_cast<uint8_t>(cm), std::memory_order_release);
+        if (session_ && sess_mutex_) {
+            std::unique_lock<std::mutex> lk(*sess_mutex_, std::try_to_lock);
+            if (lk.owns_lock()) session_->capture_mode = cm;
+        }
+    }
+    if (shm_) {
+        shm_->capture_armed.store((cm != CaptureMode::Off && (armed || cm == CaptureMode::LoopComp)) ? 1u : 0u,
+                                  std::memory_order_release);
+    }
 }
 
 void AudioPreviewEngine::set_on_take_captured(std::function<void(CompletedTakeCapture&&)> cb) {
@@ -1050,7 +1771,7 @@ bool AudioPreviewEngine::load_audio_calibration_from(const std::string& path) {
         guide_gain_override_.store(true, std::memory_order_release);
     }
     if (body.find("\"zoom_bars\"") != std::string::npos) {
-        float zb = std::clamp(static_cast<float>(read_num("zoom_bars", 4.0)), 1.5f, 12.0f);
+        float zb = std::clamp(static_cast<float>(read_num("zoom_bars", 4.0)), 0.5f, 12.0f);
         sing_zoom_bars_.store(zb, std::memory_order_relaxed);
         sing_zoom_override_.store(true, std::memory_order_release);
     }
@@ -1163,6 +1884,18 @@ void AudioPreviewEngine::flush_active_capture_locked(double /*end_beat*/) {
         capture_diag_.last_hold_reason = "too_short";
         return;
     }
+    // Drop near-silent accidental captures (< -46 dBFS peak)
+    float cap_peak = 0.0f;
+    for (float v : capture_buf_) {
+        if (std::isfinite(v)) cap_peak = std::max(cap_peak, std::fabs(v));
+    }
+    if (cap_peak < 0.005f) {
+        capture_buf_.clear();
+        capture_diag_.short_discards++;
+        capture_diag_.state = CaptureState::Holding;
+        capture_diag_.last_hold_reason = "too_quiet";
+        return;
+    }
 
     // Apply persisted hardware ADC + PipeWire round-trip latency compensation + user micro-nudge
     int total_shift = input_latency_samples_.load(std::memory_order_relaxed) +
@@ -1198,14 +1931,21 @@ void AudioPreviewEngine::process_input_samples_for_capture(const float* samples,
     const bool looping = (block_flags & IN_BLOCK_LOOPING) != 0u;
     const bool pre_roll = (block_flags & IN_BLOCK_PRE_ROLL) != 0u;
     const bool armed = capture_armed_.load(std::memory_order_acquire);
-    const bool want_capture = playing && !pre_roll && (recording || armed);
+    const CaptureMode mode = static_cast<CaptureMode>(capture_mode_.load(std::memory_order_acquire));
+    bool want_capture = false;
+    if (mode == CaptureMode::LoopComp) {
+        want_capture = playing && !pre_roll && looping && (recording || armed);
+    } else if (mode == CaptureMode::ManualArm) {
+        want_capture = playing && !pre_roll && (recording || armed);
+    }
 
     std::lock_guard<std::mutex> lk(capture_mutex_);
     if (!want_capture) {
         if (capture_in_progress_ && !pre_roll) {
             flush_active_capture_locked(capture_prev_beat_);
         }
-        capture_diag_.state = armed ? CaptureState::ArmedWaitingAudio : CaptureState::Idle;
+        capture_diag_.state = (mode != CaptureMode::Off && armed)
+            ? CaptureState::ArmedWaitingAudio : CaptureState::Idle;
         capture_prev_beat_ = block_beat;
         return;
     }
@@ -1312,6 +2052,18 @@ void AudioPreviewEngine::poll_clap_input_ring() {
                 }
             }
         }
+        {
+            const uint64_t holdoff_until = user_seek_holdoff_until_ns_.load(std::memory_order_acquire);
+            const double hold_beat = holdoff_target_beat_.load(std::memory_order_acquire);
+            if (hold_beat >= 0.0 && steady_ns() < holdoff_until) {
+                if (std::fabs(cur_beat - hold_beat) <= 0.15) {
+                    user_seek_holdoff_until_ns_.store(0ULL, std::memory_order_release);
+                    holdoff_target_beat_.store(-1.0, std::memory_order_release);
+                } else {
+                    cur_beat = hold_beat;
+                }
+            }
+        }
         for (uint32_t i = 0; i < chunk; ++i) {
             tmp[i] = shm_->in_ring_l[(r + i) & (ALIGN_IN_RING_FRAMES - 1u)];
         }
@@ -1387,6 +2139,80 @@ int AudioPreviewEngine::finalize_captured_take(Session& session, CompletedTakeCa
     tk.bw_clip_start_beat = cap.start_beat;
     const double bpm = (cap.bpm > 20.0) ? cap.bpm : std::max(40.0, session.bpm);
     const double spb = 60.0 / bpm;
+    // Note: flush_active_capture_locked already strips input_latency_samples_ + manual_latency_nudge_ms_
+    // from the front of cap.audio, so index 0 aligns directly to cap.start_beat without double-shifting.
+    if (cap.start_beat < session.timeline_start_beat) {
+        const double old_start_beat = session.timeline_start_beat;
+        const double new_start_beat = std::max(0.0, std::floor(cap.start_beat / 4.0) * 4.0);
+        const double shift_sec = (old_start_beat - new_start_beat) * spb;
+        const int64_t shift_samps = std::max<int64_t>(0, static_cast<int64_t>(std::llround(shift_sec * static_cast<double>(SAMPLE_RATE))));
+        if (shift_samps > 0) {
+            const int shift_frames = static_cast<int>(shift_samps / HOP_SAMPLES);
+            for (auto& existing : session.takes) {
+                if (!existing.raw_audio.empty()) {
+                    existing.raw_audio.insert(existing.raw_audio.begin(), static_cast<size_t>(shift_samps), 0.0f);
+                    existing.raw_audio_snap = std::make_shared<const std::vector<float>>(existing.raw_audio);
+                }
+                if (!existing.rendered_audio.empty()) {
+                    existing.rendered_audio.insert(existing.rendered_audio.begin(), static_cast<size_t>(shift_samps), 0.0f);
+                    existing.rendered_audio_snap = std::make_shared<const std::vector<float>>(existing.rendered_audio);
+                }
+                existing.timeline_offset_samples += shift_samps;
+                existing.clip_start_sample += shift_samps;
+                existing.clip_end_sample = (existing.clip_end_sample > 0)
+                    ? (existing.clip_end_sample + shift_samps)
+                    : static_cast<int64_t>(existing.raw_audio.size());
+                existing.sample_count = static_cast<int64_t>(existing.raw_audio.size());
+                for (auto& wp : existing.warp_pins) {
+                    wp.src_sample += shift_samps;
+                    wp.dst_sample += shift_samps;
+                }
+                if (shift_frames > 0) {
+                    for (auto& b : existing.blobs) {
+                        b.start_frame += shift_frames;
+                        b.end_frame += shift_frames;
+                        if (b.onset_start_frame >= 0) b.onset_start_frame += shift_frames;
+                        if (b.coda_end_frame >= 0) b.coda_end_frame += shift_frames;
+                    }
+                    for (auto& br : existing.breaths) {
+                        br.start_frame += shift_frames;
+                        br.end_frame += shift_frames;
+                    }
+                    for (auto& ch : existing.chords) {
+                        ch.start_frame += shift_frames;
+                        ch.end_frame += shift_frames;
+                        for (auto& cn : ch.notes) {
+                            if (cn.start_frame >= 0) cn.start_frame += shift_frames;
+                            if (cn.end_frame >= 0) cn.end_frame += shift_frames;
+                        }
+                    }
+                    if (!existing.dtw_map_src.empty()) {
+                        std::vector<float> shifted_dtw(static_cast<size_t>(shift_frames) + existing.dtw_map_src.size(), 0.0f);
+                        for (int k = 0; k < shift_frames; ++k) shifted_dtw[static_cast<size_t>(k)] = static_cast<float>(k);
+                        for (size_t k = 0; k < existing.dtw_map_src.size(); ++k) {
+                            shifted_dtw[static_cast<size_t>(shift_frames) + k] = existing.dtw_map_src[k] + static_cast<float>(shift_frames);
+                        }
+                        existing.dtw_map_src = std::move(shifted_dtw);
+                    }
+                }
+                update_take_waveform_peaks(existing);
+                existing.dirty_render = true;
+            }
+            for (auto& sl : session.comp_slices) {
+                sl.start_sample += shift_samps;
+                sl.end_sample += shift_samps;
+            }
+            if (!session.master_comp_audio.empty()) {
+                session.master_comp_audio.insert(session.master_comp_audio.begin(), static_cast<size_t>(shift_samps), 0.0f);
+            }
+            if (session.sel_end_sample > session.sel_start_sample) {
+                session.sel_start_sample += shift_samps;
+                session.sel_end_sample += shift_samps;
+            }
+            session.timeline_start_beat = new_start_beat;
+            cached_timeline_start_beat_.store(new_start_beat, std::memory_order_relaxed);
+        }
+    }
     tk.bw_clip_length_beats = (static_cast<double>(cap.audio.size()) / static_cast<double>(SAMPLE_RATE)) / spb;
     double off_sec = std::max(0.0, (cap.start_beat - session.timeline_start_beat) * spb);
     tk.timeline_offset_samples = static_cast<int64_t>(std::llround(off_sec * SAMPLE_RATE));
@@ -1399,14 +2225,17 @@ int AudioPreviewEngine::finalize_captured_take(Session& session, CompletedTakeCa
         tk.raw_audio = std::move(cap.audio);
     }
     tk.sample_count = static_cast<int64_t>(tk.raw_audio.size());
+    tk.clip_start_sample = tk.timeline_offset_samples;
+    tk.clip_end_sample = tk.sample_count;
     tk.audio_loaded = true;
+    tk.raw_audio_snap = std::make_shared<const std::vector<float>>(tk.raw_audio);
+    tk.rendered_audio_snap = tk.raw_audio_snap;
+    update_take_waveform_peaks(tk);
 
-    bool has_guide = false;
-    for (const auto& t : session.takes) if (t.is_guide) has_guide = true;
-    tk.is_guide = (!has_guide && tk.layer_id == "lead");
-    tk.sibilant_duck_db = tk.is_guide ? 0.0f : -6.0f;
-    tk.breath_gain_db = tk.is_guide ? 0.0f : -6.0f;
-    tk.match_guide_tail = !tk.is_guide;
+    tk.is_guide = false;
+    tk.sibilant_duck_db = -6.0f;
+    tk.breath_gain_db = -6.0f;
+    tk.match_guide_tail = true;
 
     // Color by layer role
     static const float PAL[6][3] = {
@@ -1452,14 +2281,25 @@ int AudioPreviewEngine::finalize_captured_take(Session& session, CompletedTakeCa
         }
     }
 
+    const std::string tk_layer_id = tk.layer_id;
     session.takes.push_back(std::move(tk));
     int idx = static_cast<int>(session.takes.size()) - 1;
+    auto_promote_best_guide_take(session, tk_layer_id);
+    if (idx >= 0 && idx < static_cast<int>(session.takes.size()) && session.takes[static_cast<size_t>(idx)].is_guide) {
+        auto& g = session.takes[static_cast<size_t>(idx)];
+        g.sibilant_duck_db = 0.0f;
+        g.breath_gain_db = 0.0f;
+        g.match_guide_tail = false;
+    }
     session.selected_take_idx = idx;
+    bump_session_audio_gen();
+    publish_playback_snapshot(session);
     return idx;
 }
 
 void AudioPreviewEngine::sync_state_with_clap_shm(Session& session, std::mutex& sess_mutex, bool push_app_to_clap) {
     if (!shm_) return;
+    std::lock_guard<std::mutex> shm_lk(shm_state_mutex_);
     if (push_app_to_clap) {
         std::string compact;
         std::string uuid;
@@ -1467,41 +2307,62 @@ void AudioPreviewEngine::sync_state_with_clap_shm(Session& session, std::mutex& 
             std::lock_guard<std::mutex> lk(sess_mutex);
             if (session.session_uuid.empty()) session.session_uuid = generate_session_uuid();
             uuid = session.session_uuid;
+            cached_bpm_.store(session.bpm > 20.0 ? session.bpm : 128.0, std::memory_order_relaxed);
+            cached_timeline_start_beat_.store(session.timeline_start_beat, std::memory_order_relaxed);
             compact = serialize_session_v3_json(session, true);
         }
-        if (compact.size() < ALIGN_STATE_JSON_CAP) {
+        if (shm_write_state_json(shm_, compact)) {
             std::snprintf(shm_->session_uuid, sizeof(shm_->session_uuid), "%s", uuid.c_str());
-            std::memcpy(shm_->state_json, compact.data(), compact.size());
-            shm_->state_json[compact.size()] = '\0';
-            shm_->state_json_len.store(static_cast<uint32_t>(compact.size()), std::memory_order_release);
-            last_clap_state_gen_ = shm_->state_generation.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+            last_clap_state_gen_.store(shm_->state_generation.fetch_add(1u, std::memory_order_acq_rel) + 1u,
+                                       std::memory_order_release);
             shm_->app_state_dirty.store(1u, std::memory_order_release);
+        } else if (compact.size() >= ALIGN_STATE_JSON_CAP) {
+            std::string sidecar = write_app_overflow_sidecar(uuid, compact);
+            std::fprintf(stderr, "[nova-align] SHM state overflow (%zu >= %u bytes); wrote sidecar: %s\n",
+                         compact.size(), ALIGN_STATE_JSON_CAP, sidecar.c_str());
+            if (!sidecar.empty()) {
+                std::snprintf(shm_->session_path, sizeof(shm_->session_path), "%s", sidecar.c_str());
+            }
         }
         return;
     }
 
     uint32_t dirty = shm_->clap_state_dirty.load(std::memory_order_acquire);
     uint32_t gen = shm_->state_generation.load(std::memory_order_acquire);
-    if (dirty != 0u || (gen != 0u && gen != last_clap_state_gen_)) {
-        uint32_t len = shm_->state_json_len.load(std::memory_order_acquire);
-        if (len > 0 && len < ALIGN_STATE_JSON_CAP) {
-            std::string body(shm_->state_json, len);
+    uint32_t last_gen = last_clap_state_gen_.load(std::memory_order_acquire);
+    if (dirty != 0u || (gen != 0u && gen != last_gen)) {
+        std::string body;
+        uint32_t read_gen = gen;
+        if (shm_read_state_json(shm_, body, &read_gen) && !body.empty()) {
             bool need_async_audio = false;
             {
                 std::lock_guard<std::mutex> lk(sess_mutex);
                 if (deserialize_session_json_str(session, body, true)) {
+                    cached_bpm_.store(session.bpm > 20.0 ? session.bpm : 128.0, std::memory_order_relaxed);
+                    cached_timeline_start_beat_.store(session.timeline_start_beat, std::memory_order_relaxed);
                     sync_guide_state_from_session(session.vocal_guide);
                     for (const auto& tk : session.takes) {
                         if (!tk.audio_loaded) { need_async_audio = true; break; }
                     }
+                    if (!need_async_audio) {
+                        for (const auto& v : session.vocal_guide.variations) {
+                            for (const auto& l : v.layers) {
+                                if (!l.guide_vocal_path.empty() && l.guide_vocal_audio.empty()) {
+                                    need_async_audio = true;
+                                    break;
+                                }
+                            }
+                            if (need_async_audio) break;
+                        }
+                    }
                 }
             }
             if (need_async_audio) {
-                load_session_audio_async(session, sess_mutex);
+                load_session_audio_async(session, sess_mutex, nullptr, loader_stop_);
             }
+            last_clap_state_gen_.store(read_gen, std::memory_order_release);
+            if (dirty != 0u) shm_->clap_state_dirty.store(0u, std::memory_order_release);
         }
-        last_clap_state_gen_ = gen;
-        if (dirty != 0u) shm_->clap_state_dirty.store(0u, std::memory_order_release);
     }
 }
 
@@ -1549,85 +2410,28 @@ void AudioPreviewEngine::trigger_blob_preview(int take_idx, int blob_idx) {
         gain_lin = std::pow(10.0f, (blob.gain_db + tk.gain_db) / 20.0f);
     }
 
-    const int N = static_cast<int>(snippet.size());
+    std::vector<float> out = td_psola_shift_snippet(snippet, src_midi, dst_midi, formant_st, gain_lin);
+    std::lock_guard<std::mutex> plk(preview_mutex_);
+    preview_buf_ = std::move(out);
+    preview_pos_ = 0;
+    preview_active_ = true;
+}
+
+void AudioPreviewEngine::trigger_midi_tone_preview(float target_midi, const std::string& vowel_hint, int duration_ms) {
+    const float midi = std::clamp(target_midi, 24.0f, 108.0f);
+    const int dur_ms = std::clamp(duration_ms, 60, 800);
+    const int N = std::max(256, static_cast<int>(std::llround(static_cast<double>(SAMPLE_RATE) * static_cast<double>(dur_ms) * 0.001)));
+    const int vowel_id = classify_vowel_id(vowel_hint);
+
+    GuideSynthVoice voice;
+    voice.reset();
     std::vector<float> out(static_cast<size_t>(N), 0.0f);
-    const float shift_st = dst_midi - src_midi;
-    if (std::abs(shift_st) > 0.02f || std::abs(formant_st) > 0.05f) {
-        auto m2hz = [](float m) { return 440.0f * std::pow(2.0f, (m - 69.0f) / 12.0f); };
-        float T_src = static_cast<float>(SAMPLE_RATE) / std::clamp(m2hz(src_midi), 65.0f, 1000.0f);
-        float T_dst = static_cast<float>(SAMPLE_RATE) / std::clamp(m2hz(dst_midi), 55.0f, 1200.0f);
-        float fr = std::pow(2.0f, std::clamp(formant_st, -12.0f, 12.0f) / 12.0f);
-
-        std::vector<int> marks;
-        int cur = 0;
-        {
-            int se = std::min(N - 1, static_cast<int>(T_src));
-            float bv = -1e9f;
-            for (int i = 0; i <= se; ++i) {
-                if (snippet[static_cast<size_t>(i)] > bv) { bv = snippet[static_cast<size_t>(i)]; cur = i; }
-            }
-            marks.push_back(cur);
-        }
-        while (cur < N - 32) {
-            int lo = cur + std::max(24, static_cast<int>(T_src * 0.72f));
-            int hi = std::min(N - 1, cur + static_cast<int>(T_src * 1.28f));
-            if (lo >= hi) break;
-            int bi = lo;
-            float bv = -1e9f;
-            for (int i = lo; i <= hi; ++i) {
-                float dist = std::abs(static_cast<float>(i - cur) - T_src) / std::max(T_src, 1.0f);
-                float sc = snippet[static_cast<size_t>(i)] * (1.0f - 0.18f * dist);
-                if (sc > bv) { bv = sc; bi = i; }
-            }
-            cur = bi;
-            marks.push_back(cur);
-        }
-
-        if (marks.size() >= 2) {
-            std::vector<float> norm(static_cast<size_t>(N), 0.0f);
-            int half_w = std::max(28, static_cast<int>(std::round(T_src)));
-            int out_half_w = std::max(28, static_cast<int>(std::round(std::max(static_cast<float>(half_w) / fr, T_dst * 0.90f))));
-            float syn_pos = static_cast<float>(marks[0]);
-            size_t mi = 0;
-            while (syn_pos < static_cast<float>(N - 1)) {
-                while (mi + 1 < marks.size() &&
-                       std::abs(static_cast<float>(marks[mi + 1]) - syn_pos) <
-                       std::abs(static_cast<float>(marks[mi]) - syn_pos)) {
-                    ++mi;
-                }
-                int ana = marks[mi];
-                int syn_i = static_cast<int>(std::round(syn_pos));
-                for (int k = -out_half_w; k <= out_half_w; ++k) {
-                    int oi = syn_i + k;
-                    if (oi < 0 || oi >= N) continue;
-                    float u = static_cast<float>(k) / static_cast<float>(out_half_w);
-                    float w = 0.5f * (1.0f + std::cos(PI_F * u));
-                    float sf = static_cast<float>(ana) + static_cast<float>(k) * fr;
-                    int s0 = static_cast<int>(std::floor(sf));
-                    float frac = sf - static_cast<float>(s0);
-                    float sample = (s0 >= 0 && s0 + 1 < N)
-                        ? (snippet[static_cast<size_t>(s0)] * (1.0f - frac) + snippet[static_cast<size_t>(s0 + 1)] * frac)
-                        : 0.0f;
-                    out[static_cast<size_t>(oi)] += sample * w;
-                    norm[static_cast<size_t>(oi)] += w;
-                }
-                syn_pos += std::max(32.0f, T_dst);
-            }
-            for (int i = 0; i < N; ++i) {
-                out[static_cast<size_t>(i)] = (norm[static_cast<size_t>(i)] > 0.08f)
-                    ? (out[static_cast<size_t>(i)] / norm[static_cast<size_t>(i)])
-                    : snippet[static_cast<size_t>(i)];
-            }
-        } else {
-            out = snippet;
-        }
-    } else {
-        out = snippet;
-    }
-
-    const int fade_in = std::min(N / 3, 576);
-    const int fade_out = std::min(N / 2, 1344);
+    const int fade_in = std::min(N / 4, 480);   // 10 ms
+    const int fade_out = std::min(N / 2, 1920); // 40 ms
     for (int i = 0; i < N; ++i) {
+        const bool active = (i < N - fade_out);
+        float s = voice.tick(active, midi, vowel_id, false, GuideSynthTimbre::WarmHybrid, 1.0f,
+                             static_cast<float>(SAMPLE_RATE), i == 0, i == 0, true);
         float env = 1.0f;
         if (fade_in > 0 && i < fade_in) {
             env *= 0.5f * (1.0f - std::cos(PI_F * static_cast<float>(i) / static_cast<float>(fade_in)));
@@ -1635,10 +2439,89 @@ void AudioPreviewEngine::trigger_blob_preview(int take_idx, int blob_idx) {
         if (fade_out > 0 && i >= N - fade_out) {
             env *= 0.5f * (1.0f - std::cos(PI_F * static_cast<float>(N - 1 - i) / static_cast<float>(fade_out)));
         }
-        float v = out[static_cast<size_t>(i)] * gain_lin * env;
+        float v = s * env * 1.15f;
         out[static_cast<size_t>(i)] = std::isfinite(v) ? std::tanh(v * 0.9f) * 0.92f : 0.0f;
     }
 
+    std::lock_guard<std::mutex> plk(preview_mutex_);
+    preview_buf_ = std::move(out);
+    preview_pos_ = 0;
+    preview_active_ = true;
+}
+
+void AudioPreviewEngine::trigger_guide_note_preview(int phrase_idx, int syl_idx,
+                                                    float target_midi, float base_midi_override) {
+    if (!session_ || !sess_mutex_) {
+        trigger_midi_tone_preview(target_midi, "AH", 200);
+        return;
+    }
+
+    std::vector<float> snippet;
+    std::string vowel_hint = "AH";
+    float src_midi = target_midi;
+    bool have_snippet = false;
+
+    {
+        std::lock_guard<std::mutex> lk(*sess_mutex_);
+        const VocalLayer* layer = session_->vocal_guide.active_layer();
+        if (!layer || phrase_idx < 0 || phrase_idx >= static_cast<int>(layer->phrases.size())) {
+            // Fall through outside lock to tone preview
+        } else {
+            const auto& ph = layer->phrases[static_cast<size_t>(phrase_idx)];
+            if (syl_idx >= 0 && syl_idx < static_cast<int>(ph.syllables.size())) {
+                const auto& sy = ph.syllables[static_cast<size_t>(syl_idx)];
+                vowel_hint = sy.vowel.empty() ? "AH" : sy.vowel;
+                src_midi = (base_midi_override > 12.0f)
+                    ? base_midi_override
+                    : ((sy.midi_pitch > 12.0f) ? sy.midi_pitch : target_midi);
+
+                if (!layer->guide_vocal_audio.empty()) {
+                    const double wb = (layer->guide_vocal_bpm > 0.0)
+                        ? layer->guide_vocal_bpm
+                        : ((session_->bpm > 20.0) ? session_->bpm : 128.0);
+                    const double spb = 60.0 / std::max(20.0, wb);
+                    const double s_rel_sec = (sy.p_center_beat - layer->guide_vocal_start_beat) * spb;
+                    const double e_rel_sec = (sy.p_center_beat + std::max(0.08, sy.duration_beats) - layer->guide_vocal_start_beat) * spb;
+                    int64_t s0 = static_cast<int64_t>(std::llround(s_rel_sec * static_cast<double>(SAMPLE_RATE)));
+                    int64_t s1 = static_cast<int64_t>(std::llround(e_rel_sec * static_cast<double>(SAMPLE_RATE)));
+                    const int64_t buf_n = static_cast<int64_t>(layer->guide_vocal_audio.size());
+                    const int64_t cs0 = std::max<int64_t>(0, s0);
+                    const int64_t cs1 = std::min<int64_t>(buf_n, s1);
+                    if (cs0 < cs1 && cs1 - cs0 >= 256) {
+                        const int64_t blen = cs1 - cs0;
+                        const int max_len = static_cast<int>(SAMPLE_RATE * ((base_midi_override < 0.0f) ? 0.380 : 0.220));
+                        const int pick_len = static_cast<int>(std::min<int64_t>(blen, max_len));
+                        const int64_t pick_start = (base_midi_override < 0.0f)
+                            ? cs0
+                            : (cs0 + (blen - pick_len) / 3);
+                        snippet.assign(layer->guide_vocal_audio.begin() + pick_start,
+                                       layer->guide_vocal_audio.begin() + pick_start + pick_len);
+                        float pk = 0.0f;
+                        for (float x : snippet) pk = std::max(pk, std::fabs(x));
+                        if (pk > 0.004f) {
+                            have_snippet = true;
+                        } else {
+                            snippet.clear();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!have_snippet) {
+        trigger_midi_tone_preview(target_midi, vowel_hint, 200);
+        return;
+    }
+
+    const float dst_midi = std::clamp(target_midi, 24.0f, 108.0f);
+    const float shift_st = dst_midi - src_midi;
+    float formant_st = 0.0f;
+    if (std::abs(shift_st) >= 5.0f) {
+        const float sign = (shift_st >= 0.0f) ? 1.0f : -1.0f;
+        formant_st = sign * std::clamp((std::abs(shift_st) - 4.0f) * 0.18f, 0.0f, 1.8f);
+    }
+    std::vector<float> out = td_psola_shift_snippet(snippet, src_midi, dst_midi, formant_st, 1.0f);
     std::lock_guard<std::mutex> plk(preview_mutex_);
     preview_buf_ = std::move(out);
     preview_pos_ = 0;
@@ -1684,13 +2567,20 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
     if (!session_ || !sess_mutex_) return;
 
     // Publish SingGuide mode flag to CLAP so Slot-0 forces out_ring OFF (pure dry mic -> NOVASynthFX!)
-    bool sing_guide_mode = false;
+    // Refresh immutable playback snapshot only when gen changed or uncontended Session metadata changed;
+    // NEVER block or return silence on *sess_mutex_!
+    auto snap = playback_snap_.load(std::memory_order_acquire);
+    const uint64_t cur_gen = session_audio_gen_.load(std::memory_order_acquire);
+    const uint64_t pub_gen = snapshot_published_gen_.load(std::memory_order_relaxed);
+    const bool need_gen_refresh = (!snap || cur_gen != pub_gen);
     {
         std::unique_lock<std::mutex> slk(*sess_mutex_, std::try_to_lock);
-        if (slk.owns_lock()) {
-            sing_guide_mode = (session_->view_mode == ViewMode::SingGuide);
+        if (slk.owns_lock() && (need_gen_refresh || session_meta_differs_from_snap(*session_, *snap))) {
+            publish_playback_snapshot(*session_);
+            snap = playback_snap_.load(std::memory_order_acquire);
         }
     }
+    const bool sing_guide_mode = snap ? (snap->view_mode == ViewMode::SingGuide) : false;
     if (shm_) {
         shm_->sing_guide_active.store(sing_guide_mode ? 1u : 0u, std::memory_order_release);
     }
@@ -1703,10 +2593,15 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
         guide_voice_.reset();
         lead_ref_voice_.reset();
         cue_voice_.reset();
+        guide_wav_locked_ = false;
+        guide_wav_xfade_rem_ = 0;
+        last_guide_wav_ptr_ = nullptr;
+        last_guide_wav_sample_ = 0.0f;
+        guide_wav_last_beat_ = -1e9;
         duck_engaged_ = false;
         duck_hold_samples_ = 0;
         duck_env_ = 1.0f;
-        last_cue_phrase_idx_ = -999;
+        last_cue_phrase_idx_.store(-999, std::memory_order_relaxed);
         last_preroll_cue_beat_ = -999999;
         last_ci_cue_beat_ = -999;
         guide_master_gain_ = 0.0f;
@@ -1718,6 +2613,10 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
     const bool explicit_stop = host_stop_requested_.exchange(false, std::memory_order_acq_rel);
     if (explicit_stop || (prev_bw_playing_ && !host_playing_now)) {
         halt_all_playback_on_host_stop();
+        if (linked) {
+            last_bw_observed_beat_.store(shm_->bw_song_pos_beats.load(std::memory_order_relaxed), std::memory_order_release);
+        }
+        snap_playhead_to_anchor();
     }
     prev_bw_playing_ = host_playing_now;
 
@@ -1739,16 +2638,42 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
         bw_is_rec = (shm_->bw_recording.load(std::memory_order_acquire) != 0u);
         double bw_bpm = shm_->bw_bpm.load(std::memory_order_relaxed);
         double bw_beat = shm_->bw_song_pos_beats.load(std::memory_order_relaxed);
-        if (bw_bpm <= 20.0 && session_) bw_bpm = std::max(40.0, session_->bpm);
+        uint64_t hb_ns = shm_->bw_heartbeat_ns.load(std::memory_order_acquire);
+        uint64_t now_ns_val = steady_ns();
+        double dt_hb = (now_ns_val > hb_ns)
+            ? std::clamp(static_cast<double>(now_ns_val - hb_ns) * 1e-9, 0.0, 0.045)
+            : 0.0;
+        if (bw_bpm <= 20.0) bw_bpm = std::max(40.0, cached_bpm_.load(std::memory_order_relaxed));
         if (bw_bpm > 20.0) {
             cur_bpm = bw_bpm;
-            cur_beat_start = bw_beat;
-            double rel_sec = (bw_beat - session_->timeline_start_beat) * (60.0 / bw_bpm);
-            if (rel_sec >= 0.0) {
-                playhead_.store(static_cast<int64_t>(std::round(rel_sec * SAMPLE_RATE)), std::memory_order_relaxed);
+            const uint64_t holdoff_until = user_seek_holdoff_until_ns_.load(std::memory_order_acquire);
+            const double hold_beat = holdoff_target_beat_.load(std::memory_order_acquire);
+            bool holdoff_active = false;
+            if (hold_beat >= 0.0 && now_ns_val < holdoff_until) {
+                if (bw_beat >= hold_beat - 0.12 && bw_beat <= hold_beat + 0.65) {
+                    user_seek_holdoff_until_ns_.store(0ULL, std::memory_order_release);
+                    holdoff_target_beat_.store(-1.0, std::memory_order_release);
+                } else {
+                    holdoff_active = true;
+                }
             }
-            play_now = true;
-            slaved_to_bw = true;
+            if (holdoff_active) {
+                play_now = false;
+                slaved_to_bw = true;
+                guide_wav_locked_ = false;
+            } else {
+                last_bw_observed_beat_.store(bw_beat, std::memory_order_release);
+                if (play_start_anchor_beat_.load(std::memory_order_acquire) < 0.0) {
+                    play_start_anchor_beat_.store(bw_beat, std::memory_order_release);
+                }
+                cur_beat_start = bw_beat + dt_hb * (bw_bpm / 60.0);
+                double rel_sec = (cur_beat_start - cached_timeline_start_beat_.load(std::memory_order_relaxed)) * (60.0 / bw_bpm);
+                if (rel_sec >= 0.0) {
+                    playhead_.store(static_cast<int64_t>(std::round(rel_sec * SAMPLE_RATE)), std::memory_order_relaxed);
+                }
+                play_now = true;
+                slaved_to_bw = true;
+            }
         }
     }
 
@@ -1762,17 +2687,25 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
         }
         guide_voice_.reset();
         lead_ref_voice_.reset();
+        guide_wav_locked_ = false;
+        guide_wav_xfade_rem_ = 0;
+        last_guide_wav_ptr_ = nullptr;
+        last_guide_wav_sample_ = 0.0f;
+        guide_wav_last_beat_ = -1e9;
         guide_master_gain_ = 0.0f;
         guide_ramp_initialized_ = false;
     }
     prev_play_active_ = play_now;
 
-    // Clean Monitoring Split: in SingGuide OR while Bitwig is recording, NEVER push to CLAP out_ring!
-    const bool allow_clap_out_ring = linked && !sing_guide_mode && !bw_is_rec;
+    // Clean Monitoring Split: in SingGuide OR while Bitwig is recording / pre-rolling, NEVER push to CLAP out_ring!
+    const bool bw_in_preroll = slaved_to_bw && bw_pre_roll();
+    const bool allow_clap_out_ring = linked && !sing_guide_mode && !bw_is_rec && !bw_in_preroll;
 
     if (!play_now) {
         if (shm_ && !allow_clap_out_ring) {
-            shm_->app_streaming_to_clap.store(0u, std::memory_order_release);
+            if (shm_->app_streaming_to_clap.exchange(0u, std::memory_order_release) != 0u) {
+                shm_->ring_read.store(shm_->ring_write.load(std::memory_order_relaxed), std::memory_order_release);
+            }
         }
         float pk = 0.0f;
         if (stop_fade_samples_ > 0) {
@@ -1840,131 +2773,102 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
             }
         }
         if (had_preview || had_replay) {
-            if (allow_clap_out_ring && shm_ && had_preview && !had_replay) {
-                shm_->app_streaming_to_clap.store(1u, std::memory_order_release);
-                uint32_t w = shm_->ring_write.load(std::memory_order_relaxed);
-                for (int i = 0; i < frames; ++i) {
-                    uint32_t idx = (w + static_cast<uint32_t>(i)) % ALIGN_RING_FRAMES;
-                    shm_->ring_l[idx] = out_interleaved[i * 2 + 0];
-                    shm_->ring_r[idx] = out_interleaved[i * 2 + 1];
-                }
-                shm_->ring_write.store(w + static_cast<uint32_t>(frames), std::memory_order_release);
-                // Mute local SDL3 so blob preview plays cleanly ONCE through CLAP (never doubled!)
-                std::memset(out_interleaved, 0, static_cast<size_t>(frames) * 2 * sizeof(float));
-            } else if (shm_) {
+            // Pitch previews & take replays always play directly out of local SDL3 stereo output
+            // (never set app_streaming_to_clap solely for had_preview, never mute SDL3!)
+            if (shm_) {
                 shm_->app_streaming_to_clap.store(0u, std::memory_order_release);
             }
             meter_l_.store(pk, std::memory_order_relaxed);
             meter_r_.store(pk, std::memory_order_relaxed);
             phase_corr_.store(1.0f, std::memory_order_relaxed);
         } else {
-            if (shm_) shm_->app_streaming_to_clap.store(0u, std::memory_order_release);
+            if (shm_ && shm_->app_streaming_to_clap.exchange(0u, std::memory_order_release) != 0u) {
+                shm_->ring_read.store(shm_->ring_write.load(std::memory_order_relaxed), std::memory_order_release);
+            }
             meter_l_.store(meter_l_.load(std::memory_order_relaxed) * 0.85f, std::memory_order_relaxed);
             meter_r_.store(meter_r_.load(std::memory_order_relaxed) * 0.85f, std::memory_order_relaxed);
         }
         return;
     }
 
-    std::unique_lock<std::mutex> lk(*sess_mutex_, std::try_to_lock);
-    if (!lk.owns_lock()) return;
+    if (!snap) return;
 
-    sing_guide_mode = (session_->view_mode == ViewMode::SingGuide);
+    cached_bpm_.store(snap->bpm, std::memory_order_relaxed);
+    cached_timeline_start_beat_.store(snap->timeline_start_beat, std::memory_order_relaxed);
     if (!slaved_to_bw) {
-        cur_bpm = (session_->bpm > 20.0) ? session_->bpm : 128.0;
+        cur_bpm = snap->bpm;
         double sec = static_cast<double>(playhead_.load(std::memory_order_relaxed)) / static_cast<double>(SAMPLE_RATE);
-        cur_beat_start = session_->timeline_start_beat + sec * (cur_bpm / 60.0);
+        cur_beat_start = snap->timeline_start_beat + sec * (cur_bpm / 60.0);
     }
 
-    // Check whether non-SingGuide tabs actually have processed/edited/comped/soloed audio to replace Bitwig dry!
-    // Prevents unintended doubling when merely viewing 2 Comp / 3 Align / 4 Pitch with unmodified raw takes or RAW bypass!
-    auto take_has_active_edits = [](const Take& tk) -> bool {
-        if (tk.solo || tk.is_harmony_clone || tk.harmony_mode != HARM_UNISON) return true;
-        if (!tk.is_guide && tk.align_enabled && !tk.dtw_map_src.empty()) return true;
-        if (tk.breath_gain_db < -6.05f || (!tk.is_guide && tk.sibilant_duck_db < -6.05f)) return true;
-        for (const auto& br : tk.breaths) {
-            if (std::fabs(br.gain_db) > 0.05f) return true;
-        }
-        if (tk.pitch_correct_pct > 0.5f || tk.pitch_drift_pct > 0.5f) return true;
-        if (std::fabs(tk.vibrato_scale_pct - 100.0f) > 0.5f || tk.vib_add_depth_c > 0.5f) return true;
-        if (std::fabs(tk.formant_shift_st) > 0.05f || std::fabs(tk.micro_detune_cents) > 0.5f) return true;
-        if (tk.phase_lock_enabled || tk.polarity_inverted || tk.match_guide_pitch) return true;
-        if (!tk.warp_pins.empty()) return true;
-        for (const auto& b : tk.blobs) {
-            if (std::fabs(b.pitch_offset_st) > 0.01f || b.pitch_snap_pct > 0.5f ||
-                b.drift_smooth_pct > 0.5f || std::fabs(b.vibrato_scale_pct - 100.0f) > 0.5f ||
-                b.vib_add_depth_c > 0.5f || std::fabs(b.formant_shift_st) > 0.05f ||
-                std::fabs(b.gain_db) > 0.05f || std::fabs(b.time_start_offset_ms) > 0.5f ||
-                std::fabs(b.time_end_offset_ms) > 0.5f) {
-                return true;
+    const size_t bg_frames = (snap->backing_l && !snap->backing_l->empty())
+        ? std::min(snap->backing_l->size(), snap->backing_r ? snap->backing_r->size() : 0u)
+        : (snap->backing_audio ? snap->backing_audio->size() : 0u);
+    int64_t max_len = static_cast<int64_t>(snap->max_len);
+
+    // Strictly lock *sess_mutex_ with try_to_lock ONLY when SingGuide needs live VocalLayer* pointers!
+    // AlignLanes / SwipeComp / PitchBlobs render 100% lock-free from immutable AudioPlaybackSnapshot.
+    std::unique_lock<std::mutex> sg_lk;
+    const VocalLayer* active_layer = nullptr;
+    const VocalLayer* lead_layer = nullptr;
+    bool have_sg_session = false;
+    if (sing_guide_mode) {
+        sg_lk = std::unique_lock<std::mutex>(*sess_mutex_, std::try_to_lock);
+        if (sg_lk.owns_lock()) {
+            have_sg_session = true;
+            active_layer = session_->vocal_guide.active_layer();
+            lead_layer = session_->vocal_guide.find_layer(session_->vocal_guide.active_variation_id, "lead");
+            if (active_layer) {
+                double max_beat = 0.0;
+                for (const auto& ph : active_layer->phrases) {
+                    for (const auto& syl : ph.syllables) {
+                        max_beat = std::max(max_beat, syl.p_center_beat + syl.duration_beats + 1.0);
+                    }
+                    max_beat = std::max(max_beat, static_cast<double>(ph.bar - 1) * 4.0 + ph.bars * 4.0);
+                }
+                if (max_beat > snap->timeline_start_beat) {
+                    double dur_sec = (max_beat - snap->timeline_start_beat) * (60.0 / cur_bpm);
+                    max_len = std::max<int64_t>(max_len, static_cast<int64_t>(std::ceil(dur_sec * SAMPLE_RATE)));
+                }
+                if (!active_layer->guide_vocal_audio.empty()) {
+                    double wb = (active_layer->guide_vocal_bpm > 20.0) ? active_layer->guide_vocal_bpm : cur_bpm;
+                    double gv_end_beat = active_layer->guide_vocal_start_beat +
+                        (static_cast<double>(active_layer->guide_vocal_audio.size()) / static_cast<double>(SAMPLE_RATE)) * (wb / 60.0);
+                    if (gv_end_beat > snap->timeline_start_beat) {
+                        double dur_sec = (gv_end_beat - snap->timeline_start_beat) * (60.0 / cur_bpm);
+                        max_len = std::max<int64_t>(max_len, static_cast<int64_t>(std::ceil(dur_sec * SAMPLE_RATE)));
+                    }
+                }
             }
         }
-        for (const auto& ch : tk.chords) {
-            if (std::fabs(ch.pitch_shift_st) > 0.01f || std::fabs(ch.gain_db) > 0.05f) return true;
-            for (const auto& cn : ch.notes) {
-                if (cn.muted || std::fabs(cn.pitch_offset_st) > 0.01f || std::fabs(cn.gain_db) > 0.05f) return true;
-            }
-        }
-        return false;
-    };
-
-    bool any_solo = false;
-    bool has_processed_replacement = false;
-    if (!session_->bypass_processed) {
-        if (session_->comp_enabled && !session_->master_comp_audio.empty()) {
-            has_processed_replacement = true;
-        }
-    }
-    int64_t max_len = 0;
-    for (const auto& t : session_->takes) {
-        if (t.solo) any_solo = true;
-        if (!session_->bypass_processed && !t.muted && !t.rendered_audio.empty() && take_has_active_edits(t)) {
-            has_processed_replacement = true;
-        }
-        int64_t len = static_cast<int64_t>(
-            (session_->bypass_processed || t.rendered_audio.empty()) ? t.raw_audio.size() : t.rendered_audio.size());
-        max_len = std::max(max_len, len);
-    }
-    const size_t bg_frames = !session_->backing_l.empty()
-        ? std::min(session_->backing_l.size(), session_->backing_r.size())
-        : session_->backing_audio.size();
-    if (max_len <= 0 && bg_frames > 0) {
-        max_len = static_cast<int64_t>(bg_frames);
     }
 
-    // In SingGuide mode, derive timeline length from VocalGuide phrases even if zero takes recorded yet!
-    const VocalLayer* active_layer = session_->vocal_guide.active_layer();
-    const VocalLayer* lead_layer = session_->vocal_guide.find_layer(session_->vocal_guide.active_variation_id, "lead");
-    if (sing_guide_mode && active_layer) {
-        double max_beat = 0.0;
-        for (const auto& ph : active_layer->phrases) {
-            for (const auto& syl : ph.syllables) {
-                max_beat = std::max(max_beat, syl.p_center_beat + syl.duration_beats + 1.0);
-            }
-            max_beat = std::max(max_beat, static_cast<double>(ph.bar - 1) * 4.0 + ph.bars * 4.0);
-        }
-        if (max_beat > session_->timeline_start_beat) {
-            double dur_sec = (max_beat - session_->timeline_start_beat) * (60.0 / cur_bpm);
-            max_len = std::max<int64_t>(max_len, static_cast<int64_t>(std::ceil(dur_sec * SAMPLE_RATE)));
-        }
-    }
-
-    if (max_len <= 0 && !slaved_to_bw) {
+    if (max_len <= 0 && !slaved_to_bw && (!sing_guide_mode || have_sg_session)) {
         playing_.store(false, std::memory_order_release);
         return;
     }
 
     int64_t pos = playhead_.load(std::memory_order_relaxed);
+    const int64_t pos_start = pos;
     uint32_t seek_g = playhead_seek_gen_.load(std::memory_order_acquire);
-    if (seek_g != last_seek_gen_ || slaved_to_bw) {
+    const bool seek_occurred = (seek_g != last_seek_gen_);
+    if (seek_occurred || slaved_to_bw) {
         playhead_frac_ = static_cast<double>(pos);
         last_seek_gen_ = seek_g;
+        if (seek_occurred) {
+            last_cue_phrase_idx_.store(-999, std::memory_order_relaxed);
+            if (guide_wav_locked_) {
+                guide_wav_xfade_prev_ = last_guide_wav_sample_;
+                guide_wav_xfade_rem_ = GUIDE_WAV_XFADE_LEN;
+            }
+            guide_wav_locked_ = false;
+        }
     }
     const double eff_speed = slaved_to_bw
         ? 1.0
         : std::clamp(static_cast<double>(practice_speed_.load(std::memory_order_relaxed)), 0.5, 1.5);
     const bool click_enabled = pre_roll_click_enabled_.load(std::memory_order_relaxed);
-    const bool bw_in_preroll = slaved_to_bw && bw_pre_roll();
-    const int sig_num = std::max(1, session_->time_sig_num);
+    const int sig_num = std::max(1, snap->time_sig_num);
 
     // Initialize standalone 4-beat count-in if triggered
     int pend_ci = count_in_pending_beats_.exchange(0, std::memory_order_acq_rel);
@@ -2004,15 +2908,30 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
     if (do_loop && l_end <= l_start) do_loop = false;
 
     // Never double local backing bed when Bitwig transport is rolling (slaved_to_bw == true)!
-    const bool mix_backing = (!slaved_to_bw && !session_->backing_muted && bg_frames > 0 && !any_solo);
-    const bool bg_is_stereo = (!session_->backing_l.empty() && session_->backing_r.size() >= bg_frames);
-    const float backing_g = mix_backing ? std::pow(10.0f, std::clamp(session_->backing_gain_db, -36.0f, 12.0f) / 20.0f) : 0.0f;
+    const bool mix_backing = (!slaved_to_bw && !snap->backing_muted && bg_frames > 0 && !snap->any_solo);
+    const bool bg_is_stereo = (snap->backing_l && !snap->backing_l->empty() &&
+                               snap->backing_r && snap->backing_r->size() >= bg_frames);
+    const float backing_g = mix_backing ? std::pow(10.0f, std::clamp(snap->backing_gain_db, -36.0f, 12.0f) / 20.0f) : 0.0f;
+
+    // Ignore comp_solo outside SwipeComp (or when comp is disabled / empty)
+    const bool use_comp_solo = (snap->view_mode == ViewMode::SwipeComp) && snap->comp_enabled &&
+                               snap->comp_solo && snap->master_comp_audio && !snap->master_comp_audio->empty();
+    // Multi-take headroom scaling (1 / sqrt(N)) so 4-11 concurrent takes never slam tanh into fuzz
+    int unmuted_matching_count = 0;
+    for (const auto& t : snap->takes) {
+        if (t.muted) continue;
+        if (snap->any_solo && !t.solo) continue;
+        ++unmuted_matching_count;
+    }
+    const float ens_scale = (unmuted_matching_count >= 2)
+        ? (1.0f / std::sqrt(static_cast<float>(unmuted_matching_count)))
+        : 1.0f;
 
     // Lock-free atomic Guide Synth & Hear Lead configuration (-24..+12 dB)
     const bool hear_lead_on = hear_lead_active_.load(std::memory_order_acquire);
     const GuideSynthMode eff_guide_mode = static_cast<GuideSynthMode>(
         guide_synth_mode_.load(std::memory_order_acquire));
-    const bool guide_pitch_enabled = sing_guide_mode && active_layer && hear_lead_on &&
+    const bool guide_pitch_enabled = sing_guide_mode && have_sg_session && active_layer && hear_lead_on &&
                                      (eff_guide_mode != GuideSynthMode::Off);
     if (!sing_guide_mode) {
         if (guide_ramp_initialized_) {
@@ -2026,7 +2945,7 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
         guide_master_gain_ = guide_pitch_enabled ? 1.0f : 0.0f;
         guide_ramp_initialized_ = true;
     }
-    const float eff_guide_db = guide_gain_override_.load(std::memory_order_acquire)
+    const float eff_guide_db = (guide_gain_override_.load(std::memory_order_acquire) || !have_sg_session)
         ? guide_gain_db_.load(std::memory_order_relaxed)
         : session_->vocal_guide.guide_gain_db;
     const float guide_gain = std::pow(10.0f, std::clamp(eff_guide_db, -24.0f, 12.0f) / 20.0f);
@@ -2036,7 +2955,7 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
     constexpr int   DUCK_HOLD_SAMPS = static_cast<int>(0.160f * static_cast<float>(SAMPLE_RATE));
     constexpr float DUCK_ATK_COEFF = 1.0f / (0.030f * static_cast<float>(SAMPLE_RATE));
     constexpr float DUCK_REL_COEFF = 1.0f / (0.360f * static_cast<float>(SAMPLE_RATE));
-    const float duck_floor_lin = std::pow(10.0f, std::clamp(session_->vocal_guide.guide_duck_floor_db, -24.0f, 0.0f) / 20.0f);
+    const float duck_floor_lin = std::pow(10.0f, std::clamp(have_sg_session ? session_->vocal_guide.guide_duck_floor_db : -10.0f, -24.0f, 0.0f) / 20.0f);
     const float live_rms = pitch_tracker_.live_rms_linear();
 
     const bool is_non_lead_layer = active_layer && (active_layer->id != "lead" && active_layer->role != "lead");
@@ -2046,29 +2965,29 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
     const float target_layer_gain = is_ooh_pad_layer ? 0.334965f : 1.0f;
     const GuideSynthTimbre target_layer_timbre = is_ooh_pad_layer
         ? GuideSynthTimbre::FormantWarm
-        : session_->vocal_guide.guide_synth_timbre;
-    const HarmonyPreviewMode hmode = is_non_lead_layer
+        : (have_sg_session ? session_->vocal_guide.guide_synth_timbre : GuideSynthTimbre::WarmHybrid);
+    const HarmonyPreviewMode hmode = (have_sg_session && is_non_lead_layer)
         ? session_->vocal_guide.harmony_preview_mode
         : HarmonyPreviewMode::TargetOnly;
     const bool play_target_voice = (hmode != HarmonyPreviewMode::LeadOnly);
     const bool play_ghost_lead = is_non_lead_layer &&
         (hmode == HarmonyPreviewMode::TargetPlusGhostLead || hmode == HarmonyPreviewMode::LeadOnly);
-    const float lead_ref_g = std::pow(10.0f, std::clamp(session_->vocal_guide.lead_ref_gain_db, -30.0f, 6.0f) / 20.0f)
+    const float lead_ref_g = std::pow(10.0f, std::clamp(have_sg_session ? session_->vocal_guide.lead_ref_gain_db : -6.0f, -30.0f, 6.0f) / 20.0f)
         * (is_bounce_layer ? 0.7071f : 1.0f);
-    const bool cue_enabled = sing_guide_mode && active_layer && session_->vocal_guide.cue_tone_enabled &&
+    const bool cue_enabled = sing_guide_mode && have_sg_session && active_layer && session_->vocal_guide.cue_tone_enabled &&
         (session_->vocal_guide.cue_tone_mode != "off");
-    const float cue_gain_lin = std::pow(10.0f, std::clamp(session_->vocal_guide.cue_tone_gain_db, -30.0f, 6.0f) / 20.0f);
-    const bool cue_include_root = (session_->vocal_guide.cue_tone_mode == "root_plus_start");
+    const float cue_gain_lin = std::pow(10.0f, std::clamp(have_sg_session ? session_->vocal_guide.cue_tone_gain_db : -9.0f, -30.0f, 6.0f) / 20.0f);
+    const bool cue_include_root = have_sg_session && (session_->vocal_guide.cue_tone_mode == "root_plus_start");
     float first_target_midi = 0.0f, first_lead_midi = 0.0f;
     double first_target_beat = 0.0, first_lead_beat = 0.0;
     const bool has_first_target = find_first_layer_syllable(active_layer, first_target_midi, first_target_beat);
     const bool has_first_lead = find_first_layer_syllable(lead_layer, first_lead_midi, first_lead_beat);
 
     const bool hear_lead_ref = guide_pitch_enabled && play_ghost_lead;
-    const bool need_lead_ref_lookup = sing_guide_mode && play_ghost_lead &&
+    const bool need_lead_ref_lookup = sing_guide_mode && have_sg_session && play_ghost_lead &&
                                       (hear_lead_ref || guide_master_gain_ > 0.0f);
 
-    // Locate best Lead audio buffer (comped Lead -> Lead guide take) for "Hear Lead While Singing Harmony"
+    // Locate best Lead audio buffer (comped Lead -> Lead guide_vocal_audio -> Lead guide take) for Ghost Lead
     const std::vector<float>* lead_audio_ref = nullptr;
     if (need_lead_ref_lookup) {
         for (const auto& lc : session_->comp_by_layer) {
@@ -2087,6 +3006,9 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
                     if (!b.empty()) { lead_audio_ref = &b; break; }
                 }
             }
+        }
+        if (!lead_audio_ref && lead_layer && !lead_layer->guide_vocal_audio.empty()) {
+            lead_audio_ref = &lead_layer->guide_vocal_audio;
         }
     }
 
@@ -2133,7 +3055,7 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
                 last_ci_cue_beat_ = bi;
                 int cue_dur = std::max(4096, static_cast<int>(std::llround(ci_beat_samps * 0.55)));
                 if (cue_include_root && bi == std::max(0, count_in_total_beats_ - 2)) {
-                    cue_voice_.trigger(fold_root_to_chest_midi(session_->key_root_pc), cue_gain_lin * 0.50f, cue_dur);
+                    cue_voice_.trigger(fold_root_to_chest_midi(snap->key_root_pc), cue_gain_lin * 0.50f, cue_dur);
                 } else if (bi == std::max(0, count_in_total_beats_ - 1) && has_first_target) {
                     if (hmode == HarmonyPreviewMode::IntervalCue && has_first_lead) {
                         cue_voice_.trigger_interval(first_lead_midi, first_target_midi, cue_gain_lin,
@@ -2165,7 +3087,7 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
             if (do_loop && pos >= l_end) {
                 pos = l_start;
                 playhead_frac_ = static_cast<double>(l_start);
-                last_cue_phrase_idx_ = -999;
+                last_cue_phrase_idx_.store(-999, std::memory_order_relaxed);
             }
             if (!do_loop && max_len > 0 && pos >= max_len) {
                 playing_.store(false, std::memory_order_release);
@@ -2173,9 +3095,12 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
             }
         }
 
+        const double sdl_lead_beats = (slaved_to_bw && sing_guide_mode)
+            ? (static_cast<double>(std::clamp(sdl_queued_before_frames_.load(std::memory_order_relaxed), 0, 8192)) * beats_per_sample)
+            : 0.0;
         double beat_now = slaved_to_bw
-            ? (cur_beat_start + static_cast<double>(i) * beats_per_sample)
-            : (session_->timeline_start_beat + playhead_frac_ * beats_per_sample);
+            ? (cur_beat_start + sdl_lead_beats + static_cast<double>(i) * beats_per_sample)
+            : (snap->timeline_start_beat + playhead_frac_ * beats_per_sample);
 
         float sum_l = 0.0f, sum_r = 0.0f;
 
@@ -2191,7 +3116,7 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
                 last_preroll_cue_beat_ = bi;
                 int cue_dur = std::max(4096, static_cast<int>(std::llround(ci_beat_samps * 0.55)));
                 if (cue_include_root && mod_b == std::max(0, sig_num - 2)) {
-                    cue_voice_.trigger(fold_root_to_chest_midi(session_->key_root_pc), cue_gain_lin * 0.50f, cue_dur);
+                    cue_voice_.trigger(fold_root_to_chest_midi(snap->key_root_pc), cue_gain_lin * 0.50f, cue_dur);
                 } else if (mod_b == std::max(0, sig_num - 1) && has_first_target) {
                     if (hmode == HarmonyPreviewMode::IntervalCue && has_first_lead) {
                         cue_voice_.trigger_interval(first_lead_midi, first_target_midi, cue_gain_lin,
@@ -2217,8 +3142,8 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
                 int c_pi = -1;
                 float c_midi = 0.0f;
                 double c_sb = 0.0;
-                if (find_upcoming_phrase_cue(active_layer, beat_now, c_pi, c_midi, c_sb) && c_pi != last_cue_phrase_idx_) {
-                    last_cue_phrase_idx_ = c_pi;
+                if (find_upcoming_phrase_cue(active_layer, beat_now, c_pi, c_midi, c_sb) && c_pi != last_cue_phrase_idx_.load(std::memory_order_relaxed)) {
+                    last_cue_phrase_idx_.store(c_pi, std::memory_order_relaxed);
                     int cue_dur = std::max(4096, static_cast<int>(std::llround(ci_beat_samps * 0.55)));
                     if (hmode == HarmonyPreviewMode::IntervalCue && lead_layer) {
                         float lm = c_midi; int lv = 0; bool lvib = false;
@@ -2266,18 +3191,80 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
                 const float lead_gl = std::cos(lead_ang);
                 const float lead_gr = std::sin(lead_ang);
 
-                // 1. Real-time Octave-Locked Vocal Guide Synth (hysteresis duck_env_ applied uniformly!)
+                // 1. Sample-Accurate SungVocal Soft-PLL Playback OR Legato Formant Guide Synth!
                 if (active_layer && play_target_voice) {
-                    float t_midi = 60.0f;
-                    int t_vowel = 0;
-                    bool t_vib = false;
-                    bool has_note = guide_pitch_enabled &&
-                        lookup_layer_syllable_at_beat(active_layer, beat_now, t_midi, t_vowel, t_vib);
-                    float gs = guide_voice_.tick(has_note, t_midi, t_vowel, t_vib,
-                                                 target_layer_timbre,
-                                                 1.0f, static_cast<float>(SAMPLE_RATE)) * duck_env_ * g_scale * target_layer_gain;
-                    sum_l += gs * tgt_gl;
-                    sum_r += gs * tgt_gr;
+                    const bool want_sung_vocal = (target_layer_timbre == GuideSynthTimbre::SungVocal) &&
+                                                 !active_layer->guide_vocal_audio.empty();
+                    if (want_sung_vocal) {
+                        const bool use_stretched = (!slaved_to_bw &&
+                                                    std::fabs(eff_speed - 1.0) > 0.01 &&
+                                                    std::fabs(active_layer->guide_vocal_speed_cached - static_cast<float>(eff_speed)) <= 0.005f &&
+                                                    !active_layer->guide_vocal_stretched.empty());
+                        const auto& gv_buf = use_stretched ? active_layer->guide_vocal_stretched
+                                                           : active_layer->guide_vocal_audio;
+                        const double gv_len = static_cast<double>(gv_buf.size());
+                        const float* gv_ptr = gv_buf.data();
+                        const double wav_bpm = (active_layer->guide_vocal_bpm > 20.0)
+                            ? active_layer->guide_vocal_bpm
+                            : cur_bpm;
+                        const double eff_wav_bpm = use_stretched ? (wav_bpm * eff_speed) : wav_bpm;
+                        const double target_pos = (beat_now - active_layer->guide_vocal_start_beat) *
+                            (60.0 / std::max(20.0, eff_wav_bpm)) * static_cast<double>(SAMPLE_RATE);
+                        const double base_rate = use_stretched ? (cur_bpm / std::max(20.0, wav_bpm))
+                                                               : (eff_speed * (cur_bpm / std::max(20.0, wav_bpm)));
+                        const bool loop_wrapped = (guide_wav_last_beat_ > -1e8 && beat_now < guide_wav_last_beat_ - 0.50);
+                        const double err_samps = target_pos - guide_wav_cursor_;
+                        const bool large_err = (std::fabs(err_samps) >
+                            (guide_wav_locked_ ? 0.120 : 0.030) * static_cast<double>(SAMPLE_RATE));
+
+                        if (!guide_wav_locked_ || last_guide_wav_ptr_ != gv_ptr || loop_wrapped || large_err) {
+                            if (guide_wav_locked_) {
+                                guide_wav_xfade_prev_ = last_guide_wav_sample_;
+                                guide_wav_xfade_rem_ = GUIDE_WAV_XFADE_LEN;
+                            }
+                            guide_wav_cursor_ = target_pos;
+                            last_guide_wav_ptr_ = gv_ptr;
+                            guide_wav_locked_ = true;
+                            guide_wav_slew_ = 1.0f;
+                        } else {
+                            // Gentle ±0.6% soft-PLL slew to absorb PipeWire/Bitwig jitter with zero pitch wobble!
+                            double slew = std::clamp(1.0 + err_samps / (0.18 * static_cast<double>(SAMPLE_RATE)),
+                                                     0.994, 1.006);
+                            guide_wav_slew_ = static_cast<float>(slew);
+                        }
+                        guide_wav_last_beat_ = beat_now;
+
+                        float raw_s = 0.0f;
+                        if (guide_pitch_enabled && guide_wav_cursor_ >= 0.0 && guide_wav_cursor_ < gv_len - 1.0) {
+                            size_t i0 = static_cast<size_t>(std::floor(guide_wav_cursor_));
+                            float frac = static_cast<float>(guide_wav_cursor_ - static_cast<double>(i0));
+                            raw_s = gv_ptr[i0] * (1.0f - frac) + gv_ptr[i0 + 1] * frac;
+                        }
+                        if (guide_wav_xfade_rem_ > 0) {
+                            float u = 1.0f - static_cast<float>(guide_wav_xfade_rem_) / static_cast<float>(GUIDE_WAV_XFADE_LEN);
+                            float w = 0.5f * (1.0f - std::cos(PI_F * u));
+                            raw_s = guide_wav_xfade_prev_ * (1.0f - w) + raw_s * w;
+                            --guide_wav_xfade_rem_;
+                        }
+                        last_guide_wav_sample_ = raw_s;
+                        guide_wav_cursor_ += base_rate * static_cast<double>(guide_wav_slew_);
+                        float gs = raw_s * duck_env_ * g_scale * target_layer_gain;
+                        sum_l += gs * tgt_gl;
+                        sum_r += gs * tgt_gr;
+                    } else {
+                        LegatoSyllableQuery lq = guide_pitch_enabled
+                            ? query_layer_syllable_legato(active_layer, beat_now)
+                            : LegatoSyllableQuery{};
+                        GuideSynthTimbre eff_t = (target_layer_timbre == GuideSynthTimbre::SungVocal)
+                            ? GuideSynthTimbre::WarmHybrid
+                            : target_layer_timbre;
+                        float gs = guide_voice_.tick(lq.active, lq.midi, lq.vowel_id, lq.vibrato,
+                                                     eff_t, 1.0f, static_cast<float>(SAMPLE_RATE),
+                                                     lq.is_phrase_start, lq.is_new_word, lq.is_stressed)
+                                   * duck_env_ * g_scale * target_layer_gain;
+                        sum_l += gs * tgt_gl;
+                        sum_r += gs * tgt_gr;
+                    }
                 }
                 // 2. Ghost Lead reference (harmony / bounce modes) — ALSO hysteresis-ducked & micro-panned!
                 if (play_ghost_lead) {
@@ -2286,68 +3273,38 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
                         sum_l += ls * lead_gl;
                         sum_r += ls * lead_gr;
                     } else if (lead_layer && !is_bounce_layer) {
-                        float l_midi = 60.0f;
-                        int l_vowel = 0;
-                        bool l_vib = false;
-                        bool l_on = guide_pitch_enabled &&
-                            lookup_layer_syllable_at_beat(lead_layer, beat_now, l_midi, l_vowel, l_vib);
-                        float ls = lead_ref_voice_.tick(l_on, l_midi, l_vowel, l_vib,
+                        LegatoSyllableQuery lq = guide_pitch_enabled
+                            ? query_layer_syllable_legato(lead_layer, beat_now)
+                            : LegatoSyllableQuery{};
+                        float ls = lead_ref_voice_.tick(lq.active, lq.midi, lq.vowel_id, lq.vibrato,
                                                         GuideSynthTimbre::WarmHybrid,
-                                                        1.0f, static_cast<float>(SAMPLE_RATE)) * duck_env_ * g_scale * lead_ref_g;
+                                                        1.0f, static_cast<float>(SAMPLE_RATE),
+                                                        lq.is_phrase_start, lq.is_new_word, lq.is_stressed)
+                                   * duck_env_ * g_scale * lead_ref_g;
                         sum_l += ls * lead_gl;
                         sum_r += ls * lead_gr;
                     }
                 }
             }
         } else {
-            // Post-tracking audition (COMP / ALIGN / PITCH)
-            if (session_->comp_enabled && session_->comp_solo && pos >= 0 &&
-                pos < static_cast<int64_t>(session_->master_comp_audio.size())) {
-                float cs = session_->master_comp_audio[static_cast<size_t>(pos)];
-                sum_l = cs * 0.7071f;
-                sum_r = cs * 0.7071f;
-            } else {
-                for (const auto& t : session_->takes) {
-                    if (t.muted) continue;
-                    if (any_solo && !t.solo) continue;
-                    const auto& buf = (session_->bypass_processed || t.rendered_audio.empty()) ? t.raw_audio : t.rendered_audio;
-                    if (pos < 0 || pos >= static_cast<int64_t>(buf.size())) continue;
-
-                    float g = std::pow(10.0f, t.gain_db / 20.0f);
-                    float p = std::clamp(t.pan, -1.0f, 1.0f);
-                    float angle = (p + 1.0f) * 0.25f * PI_F;
-                    float s = buf[static_cast<size_t>(pos)] * g;
-                    sum_l += s * std::cos(angle);
-                    sum_r += s * std::sin(angle);
-                }
-            }
+            // Post-tracking audition (COMP / ALIGN / PITCH) — 100% lock-free from AudioPlaybackSnapshot!
+            mix_snapshot_post_tracking_sample(*snap, pos, use_comp_solo, ens_scale, sum_l, sum_r);
         }
 
         // Mix standalone stereo Backing Instrumental Reference Track (auto-muted when slaved_to_bw == true, NEVER exported!)
         if (mix_backing) {
-            int64_t bg_pos = (session_->backing_start_beat > 0.0)
-                ? static_cast<int64_t>(std::llround(((beat_now - session_->backing_start_beat) * (60.0 / cur_bpm)) * static_cast<double>(SAMPLE_RATE)))
+            int64_t bg_pos = (snap->backing_start_beat > 0.0)
+                ? static_cast<int64_t>(std::llround(((beat_now - snap->backing_start_beat) * (60.0 / cur_bpm)) * static_cast<double>(SAMPLE_RATE)))
                 : pos;
             if (bg_pos >= 0 && static_cast<size_t>(bg_pos) < bg_frames) {
                 if (bg_is_stereo) {
-                    sum_l += session_->backing_l[static_cast<size_t>(bg_pos)] * backing_g;
-                    sum_r += session_->backing_r[static_cast<size_t>(bg_pos)] * backing_g;
-                } else {
-                    float bs = session_->backing_audio[static_cast<size_t>(bg_pos)] * backing_g * 0.7071f;
+                    sum_l += (*snap->backing_l)[static_cast<size_t>(bg_pos)] * backing_g;
+                    sum_r += (*snap->backing_r)[static_cast<size_t>(bg_pos)] * backing_g;
+                } else if (snap->backing_audio) {
+                    float bs = (*snap->backing_audio)[static_cast<size_t>(bg_pos)] * backing_g * 0.7071f;
                     sum_l += bs;
                     sum_r += bs;
                 }
-            }
-        }
-
-        // Mix single-blob live pitch audition if active
-        if (plk.owns_lock() && preview_active_) {
-            if (preview_pos_ < preview_buf_.size()) {
-                float ps = preview_buf_[preview_pos_++] * 0.75f;
-                sum_l += ps;
-                sum_r += ps;
-            } else {
-                preview_active_ = false;
             }
         }
 
@@ -2383,23 +3340,110 @@ void AudioPreviewEngine::render_stereo_block(float* out_interleaved, int frames)
     //   - Outside SingGuide when Bitwig is playing:
     //       * If PROC has active processed/comped/edited replacement audio: stream cleanly to CLAP (100% replace!) & mute SDL3!
     //       * If RAW bypass or unedited takes: set app_streaming_to_clap=0 AND mute SDL3 so Bitwig plays 100% pure dry!
-    const bool wants_clap_stream = allow_clap_out_ring && (!slaved_to_bw || has_processed_replacement);
+    //   - Live pitch previews (preview_buf_) always render directly to local SDL3 AFTER this split so they are
+    //     100% audible in both Guide & Sing and Tune Vocal without doubling Bitwig or setting app_streaming_to_clap!
+    const bool wants_clap_stream = allow_clap_out_ring && (!slaved_to_bw || snap->has_audition_replacement);
     if (wants_clap_stream && shm_) {
-        shm_->app_streaming_to_clap.store(1u, std::memory_order_release);
-        uint32_t w = shm_->ring_write.load(std::memory_order_relaxed);
-        for (int i = 0; i < frames; ++i) {
-            uint32_t idx = (w + static_cast<uint32_t>(i)) % ALIGN_RING_FRAMES;
-            shm_->ring_l[idx] = out_interleaved[i * 2 + 0];
-            shm_->ring_r[idx] = out_interleaved[i * 2 + 1];
+        if (slaved_to_bw) {
+            // Single-producer glitch-free out_ring cushion (1536..2560 frames ~32..53 ms ahead of Bitwig ring_read)
+            // so PipeWire's 21 ms burst clock never starves Bitwig's 5 ms audio clock — zero cross-thread race!
+            constexpr uint32_t CUSHION_LOW = 1536u;
+            constexpr uint32_t CUSHION_HIGH = 2560u;
+            constexpr float LIM_CEIL = 0.89125f;
+            uint32_t w = shm_->ring_write.load(std::memory_order_relaxed);
+            uint32_t r = shm_->ring_read.load(std::memory_order_acquire);
+            uint32_t avail = w - r;
+            if (seek_occurred || avail > ALIGN_RING_FRAMES) {
+                r = w;
+                avail = 0u;
+                shm_->ring_read.store(w, std::memory_order_release);
+            }
+            if (avail < CUSHION_LOW) {
+                const uint32_t max_fill = (ALIGN_RING_FRAMES > avail + 64u) ? (ALIGN_RING_FRAMES - avail - 64u) : 0u;
+                const uint32_t fill = std::min<uint32_t>(CUSHION_HIGH - avail, max_fill);
+                uint32_t written = 0u;
+                if (avail == 0u) {
+                    const uint32_t first_n = std::min<uint32_t>(static_cast<uint32_t>(frames), fill);
+                    for (uint32_t i = 0u; i < first_n; ++i) {
+                        uint32_t idx = (w + i) % ALIGN_RING_FRAMES;
+                        shm_->ring_l[idx] = out_interleaved[i * 2u + 0u];
+                        shm_->ring_r[idx] = out_interleaved[i * 2u + 1u];
+                    }
+                    written = first_n;
+                }
+                const bool bw_loop = (shm_->bw_looping.load(std::memory_order_relaxed) != 0u);
+                int64_t bw_loop_s = 0;
+                int64_t bw_loop_e = 0;
+                if (bw_loop && cur_bpm > 20.0) {
+                    const double lb0 = shm_->bw_loop_start_beats.load(std::memory_order_relaxed);
+                    const double lb1 = shm_->bw_loop_end_beats.load(std::memory_order_relaxed);
+                    if (lb1 > lb0) {
+                        const double spb_bw = 60.0 / cur_bpm;
+                        bw_loop_s = static_cast<int64_t>(std::llround((lb0 - snap->timeline_start_beat) * spb_bw * SAMPLE_RATE));
+                        bw_loop_e = static_cast<int64_t>(std::llround((lb1 - snap->timeline_start_beat) * spb_bw * SAMPLE_RATE));
+                    }
+                }
+                int64_t fill_pos = pos_start + static_cast<int64_t>(avail + written);
+                while (written < fill) {
+                    if (bw_loop && bw_loop_e > bw_loop_s && fill_pos >= bw_loop_e) {
+                        fill_pos = bw_loop_s + ((fill_pos - bw_loop_s) % (bw_loop_e - bw_loop_s));
+                    }
+                    float fl = 0.0f, fr = 0.0f;
+                    mix_snapshot_post_tracking_sample(*snap, fill_pos, use_comp_solo, ens_scale, fl, fr);
+                    fl = LIM_CEIL * std::tanh(fl / LIM_CEIL);
+                    fr = LIM_CEIL * std::tanh(fr / LIM_CEIL);
+                    uint32_t idx = (w + written) % ALIGN_RING_FRAMES;
+                    shm_->ring_l[idx] = fl;
+                    shm_->ring_r[idx] = fr;
+                    ++written;
+                    ++fill_pos;
+                }
+                if (written > 0u) {
+                    shm_->ring_write.store(w + written, std::memory_order_release);
+                }
+            }
+            shm_->app_streaming_to_clap.store(1u, std::memory_order_release);
+        } else {
+            uint32_t w = shm_->ring_write.load(std::memory_order_relaxed);
+            for (int i = 0; i < frames; ++i) {
+                uint32_t idx = (w + static_cast<uint32_t>(i)) % ALIGN_RING_FRAMES;
+                shm_->ring_l[idx] = out_interleaved[i * 2 + 0];
+                shm_->ring_r[idx] = out_interleaved[i * 2 + 1];
+            }
+            shm_->ring_write.store(w + static_cast<uint32_t>(frames), std::memory_order_release);
+            shm_->app_streaming_to_clap.store(1u, std::memory_order_release);
         }
-        shm_->ring_write.store(w + static_cast<uint32_t>(frames), std::memory_order_release);
         // Always mute local SDL3 when streaming into CLAP so audio NEVER plays twice!
         std::memset(out_interleaved, 0, static_cast<size_t>(frames) * 2 * sizeof(float));
     } else {
-        if (shm_) shm_->app_streaming_to_clap.store(0u, std::memory_order_release);
+        if (shm_ && shm_->app_streaming_to_clap.exchange(0u, std::memory_order_release) != 0u) {
+            shm_->ring_read.store(shm_->ring_write.load(std::memory_order_relaxed), std::memory_order_release);
+        }
         if (slaved_to_bw && !sing_guide_mode) {
-            // Pure Bitwig dry passthrough — mute SDL3 so Bitwig + SDL3 NEVER double!
+            // Pure Bitwig dry passthrough — mute SDL3 dry mix so Bitwig + SDL3 NEVER double!
             std::memset(out_interleaved, 0, static_cast<size_t>(frames) * 2 * sizeof(float));
+        }
+    }
+
+    // Mix single-blob / guide-note live pitch audition directly onto local SDL3 stereo output
+    if (plk.owns_lock() && preview_active_) {
+        constexpr float LIM_CEIL = 0.89125f;
+        for (int i = 0; i < frames; ++i) {
+            if (preview_pos_ < preview_buf_.size()) {
+                float ps = preview_buf_[preview_pos_++] * 0.78f;
+                float ol = LIM_CEIL * std::tanh((out_interleaved[i * 2 + 0] + ps) / LIM_CEIL);
+                float or_ = LIM_CEIL * std::tanh((out_interleaved[i * 2 + 1] + ps) / LIM_CEIL);
+                out_interleaved[i * 2 + 0] = ol;
+                out_interleaved[i * 2 + 1] = or_;
+                pk_l = std::max(pk_l, std::abs(ol));
+                pk_r = std::max(pk_r, std::abs(or_));
+                dot_lr += static_cast<double>(ol) * static_cast<double>(or_);
+                e_l += static_cast<double>(ol) * static_cast<double>(ol);
+                e_r += static_cast<double>(or_) * static_cast<double>(or_);
+            } else {
+                preview_active_ = false;
+                break;
+            }
         }
     }
 
@@ -2412,12 +3456,21 @@ void AudioPreviewEngine::sdl_audio_cb(void* userdata, SDL_AudioStream* stream,
                                       int additional_amount, int /*total_amount*/) {
     auto* self = static_cast<AudioPreviewEngine*>(userdata);
     if (!self || additional_amount <= 0) return;
-    int frames = additional_amount / (2 * static_cast<int>(sizeof(float)));
-    if (frames <= 0) return;
-    frames = std::min(frames, 2048);
-    float buf[2048 * 2];
-    self->render_stereo_block(buf, frames);
-    SDL_PutAudioStreamData(stream, buf, frames * 2 * static_cast<int>(sizeof(float)));
+    int total_frames = additional_amount / (2 * static_cast<int>(sizeof(float)));
+    if (total_frames <= 0) return;
+    int remaining = std::min(total_frames, 2048);
+    int q_frames = std::max(0, SDL_GetAudioStreamQueued(stream) / static_cast<int>(2 * sizeof(float)));
+    float buf[512 * 2];
+    while (remaining > 0) {
+        self->sdl_queued_before_frames_.store(q_frames, std::memory_order_relaxed);
+        int slice = std::min(remaining, 512);
+        self->render_stereo_block(buf, slice);
+        SDL_PutAudioStreamData(stream, buf, slice * 2 * static_cast<int>(sizeof(float)));
+        q_frames += slice;
+        self->sdl_queued_after_frames_.store(q_frames, std::memory_order_relaxed);
+        self->sdl_last_cb_ns_.store(steady_ns(), std::memory_order_release);
+        remaining -= slice;
+    }
 }
 
 } // namespace nova_align

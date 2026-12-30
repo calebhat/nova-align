@@ -1406,7 +1406,7 @@ def _run_offline_guide_from_audio(
     start_beat: float = 0.0,
     chords_json: str | None = None,
     role: str = "lead",
-    snap_to_scale: bool = False,
+    snap_to_scale: bool = True,
     out_json: str | None = None,
     export_midi: str | None = None,
     variation_id: str = "var_a",
@@ -1601,16 +1601,83 @@ def handle_guide(rest: list[str]) -> int:
     sub = rest[0]
     sub_args = rest[1:]
     if sub == "set":
-        if not sub_args:
-            print(json.dumps({"ok": False, "error": "usage: nova-align guide set <file.json | inline-json>"}))
+        no_sing_guide = "--no-sing-guide" in sub_args
+        pos_args = [a for a in sub_args if a != "--no-sing-guide"]
+        if not pos_args:
+            print(json.dumps({"ok": False, "error": "usage: nova-align guide set <file.json | inline-json> [--no-sing-guide]"}))
             return 2
-        data = normalize_vocal_guide_dict(load_json_arg(sub_args[0]))
+        data = normalize_vocal_guide_dict(load_json_arg(pos_args[0]))
+        if not no_sing_guide and os.environ.get("NOVA_SKIP_SING_GUIDE_RENDER", "").strip() != "1":
+            nova_root = find_nova_repo_root()
+            if nova_root and (nova_root / "daemon").is_dir():
+                dd = str(nova_root / "daemon")
+                if dd not in sys.path:
+                    sys.path.insert(0, dd)
+                attached = False
+                try:
+                    import singing_guide  # type: ignore[import-not-found]
+
+                    if callable(getattr(singing_guide, "attach_sung_guides_to_align_v3", None)):
+                        singing_guide.attach_sung_guides_to_align_v3(data)
+                        attached = True
+                except ImportError:
+                    pass
+                except Exception:
+                    attached = True
+                if not attached:
+                    py_cands = [nova_root / ".venv" / "bin" / "python"]
+                    ai_py = find_nova_ai_python(nova_root)
+                    if ai_py:
+                        py_cands.append(ai_py)
+                    for py in py_cands:
+                        if not py.is_file():
+                            continue
+                        try:
+                            snip = (
+                                "import json, sys\n"
+                                f"sys.path.insert(0, {dd!r})\n"
+                                "import singing_guide\n"
+                                "obj = json.loads(sys.stdin.read())\n"
+                                "singing_guide.attach_sung_guides_to_align_v3(obj)\n"
+                                "print(json.dumps(obj))\n"
+                            )
+                            proc = subprocess.run(
+                                [str(py), "-c", snip],
+                                input=json.dumps(data),
+                                capture_output=True,
+                                text=True,
+                                timeout=180.0,
+                                check=False,
+                            )
+                            if proc.returncode == 0:
+                                for ln in reversed(proc.stdout.splitlines()):
+                                    ln = ln.strip()
+                                    if ln.startswith("{") and ln.endswith("}"):
+                                        updated = json.loads(ln)
+                                        if isinstance(updated, dict):
+                                            data = updated
+                                        break
+                                break
+                        except Exception:
+                            pass
+        if isinstance(data, dict) and not str(data.get("backing_path") or "").strip():
+            data.pop("backing_path", None)
+            data.pop("backing_start_beat", None)
+            data.pop("backing_gain_db", None)
         payload = {"cmd": "guide.set"}
         if "vocal_guide" in data:
             payload.update(data)
         else:
             payload["vocal_guide"] = data
-        res = send_clap_or_app(payload)
+        clap_sock = find_live_clap_socket()
+        app_exists = Path(APP_SOCK_PATH).exists()
+        res = None
+        if clap_sock:
+            res = send_unix_json(clap_sock, payload)
+            if app_exists:
+                send_app_ipc(payload)
+        elif app_exists:
+            res = send_app_ipc(payload)
         print(json.dumps(res or {"ok": False, "error": "no live NOVAAlign target"}))
         return 0 if (res and res.get("ok")) else 1
 
@@ -1680,7 +1747,7 @@ def handle_guide(rest: list[str]) -> int:
         return 0 if (res and res.get("ok")) else 1
 
     if sub == "from-audio":
-        payload = {"cmd": "guide.from_audio", "keep_lyrics": True, "snap_to_scale": False, "align_lyrics": "auto"}
+        payload = {"cmd": "guide.from_audio", "keep_lyrics": True, "snap_to_scale": True, "align_lyrics": "auto"}
         key_str = "C"
         chords_json = None
         role = "lead"
@@ -1728,6 +1795,9 @@ def handle_guide(rest: list[str]) -> int:
             elif a == "--snap-scale":
                 payload["snap_to_scale"] = True
                 i += 1
+            elif a == "--chromatic":
+                payload["snap_to_scale"] = False
+                i += 1
             elif a == "--align-lyrics" and i + 1 < len(sub_args):
                 payload["align_lyrics"] = sub_args[i + 1]
                 i += 2
@@ -1769,13 +1839,45 @@ def handle_guide(rest: list[str]) -> int:
                 start_beat=float(payload.get("start_beat", 0.0)),
                 chords_json=chords_json,
                 role=role,
-                snap_to_scale=bool(payload.get("snap_to_scale", False)),
+                snap_to_scale=bool(payload.get("snap_to_scale", True)),
                 out_json=out_json,
                 export_midi=export_midi,
                 variation_id=str(payload.get("target_variation_id") or "var_a"),
             )
             print(json.dumps(res))
             return 0 if res.get("ok") else 1
+
+    if sub == "load-audio":
+        if not sub_args:
+            print(json.dumps({"ok": False, "error": "usage: nova-align guide load-audio <wav> [--layer lead] [--start-beat N] [--bpm N] [--source ace_step_demo|tts_psola]"}))
+            return 2
+        payload = {"cmd": "guide.load_audio", "layer_id": "lead", "start_beat": 0.0, "bpm": 0.0, "source": "user_ref"}
+        i = 0
+        while i < len(sub_args):
+            a = sub_args[i]
+            if a == "--layer" and i + 1 < len(sub_args):
+                payload["layer_id"] = sub_args[i + 1]
+                i += 2
+            elif a in ("--start-beat", "--beat") and i + 1 < len(sub_args):
+                payload["start_beat"] = float(sub_args[i + 1])
+                i += 2
+            elif a == "--bpm" and i + 1 < len(sub_args):
+                payload["bpm"] = float(sub_args[i + 1])
+                i += 2
+            elif a == "--source" and i + 1 < len(sub_args):
+                payload["source"] = sub_args[i + 1]
+                i += 2
+            elif not a.startswith("-") and "path" not in payload:
+                payload["path"] = str(Path(a).expanduser().resolve())
+                i += 1
+            else:
+                i += 1
+        if "path" not in payload:
+            print(json.dumps({"ok": False, "error": "missing wav path"}))
+            return 2
+        res = send_app_ipc(payload)
+        print(json.dumps(res or {"ok": False, "error": "nova-align-app not running"}))
+        return 0 if (res and res.get("ok")) else 1
 
     if sub in ("upsert-var", "upsert-variation") and sub_args:
         res = send_clap_or_app({"cmd": "guide.upsert_variation", "variation": normalize_vocal_guide_dict(load_json_arg(sub_args[0]))})

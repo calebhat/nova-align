@@ -7,9 +7,14 @@
 #include <SDL3/SDL.h>
 #include <SDL3_ttf/SDL_ttf.h>
 #include <algorithm>
+#include <atomic>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <set>
 #include <string>
+#include <sys/types.h>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -49,18 +54,22 @@ public:
     std::string get_status() const;
     void set_on_cue_bitwig_loop(std::function<void(double, double)> cb) { on_cue_bitwig_loop_ = std::move(cb); }
     void set_on_toggle_transport(std::function<void()> cb) { on_toggle_transport_ = std::move(cb); }
-    void set_sing_zoom_bars(float bars) { sg_zoom_bars_ = std::clamp(bars, 1.5f, 12.0f); }
+    void set_on_seek_transport(std::function<void(double, bool)> cb) { on_seek_transport_ = std::move(cb); }
+    void set_sing_zoom_bars(float bars) { sg_zoom_bars_ = std::clamp(bars, 0.5f, 12.0f); }
     float sing_zoom_bars() const { return sg_zoom_bars_; }
     void notify_take_captured(const std::string& summary_toast);
 
-    // Load WAV files dropped onto window or passed on CLI
-    void load_audio_files(const std::vector<std::string>& paths);
-    bool load_backing_file(const std::string& path);
+    // Load WAV files dropped onto window or passed on CLI (sync_now=true for CLI/screenshot startup)
+    void load_audio_files(const std::vector<std::string>& paths, bool sync_now = false);
+    bool load_backing_file(const std::string& path, bool sync_now = false);
 
-    // Session persistence & MIDI export
+    // Session persistence, take management & MIDI export
     bool save_session();
     bool reload_session();
     bool export_selected_midi();
+    bool delete_take_at(int idx);
+    int clean_short_or_silent_takes(double min_sec = 2.0, float min_peak = 0.005f);
+    void clear_all_solos();
 
     // Event handling & frame rendering
     bool process_event(const SDL_Event& ev);
@@ -69,6 +78,7 @@ public:
 
     // Capture current OpenGL backbuffer as PNG (for automated visual QA)
     bool save_screenshot_png(const std::string& path);
+    bool run_qa_vocal_walkthrough(const std::string& out_dir);
     void select_chord_note(int chord_idx, int note_idx = -1);
     void set_view_range_sec(double start_sec, double end_sec);
     void set_open_select(const std::string& id);
@@ -77,13 +87,20 @@ public:
 
     SDL_Window* window() const { return window_; }
     bool should_quit() const { return should_quit_; }
-    bool has_active_animations() const { return any_anim_active_; }
+    bool has_active_animations() const {
+        return any_anim_active_ || sg_needs_phrase_resynth_ ||
+               sg_resynth_busy_.load(std::memory_order_relaxed);
+    }
+    bool has_pending_chart_sync() const { return sg_chart_dirty_.load(std::memory_order_acquire); }
+    void flush_pending_chart_sync();
+    double resolve_snap_beats(float px_per_beat) const;
     double last_render_cpu_ms() const { return last_render_cpu_ms_; }
 
 private:
     struct SelectOption {
         std::string label;
         std::string sublabel;
+        bool checked = false;
     };
 
     struct ActiveSelectOverlay {
@@ -123,6 +140,29 @@ private:
     // 60fps UI-thread-only micro-animation helpers
     float animate_scalar(const std::string& key, float target, float speed = 18.0f);
     bool is_select_open() const { return !open_select_id_.empty(); }
+    bool modal_overlay_open() const { return is_select_open() || sg_ctx_menu_open_ || pb_ctx_menu_open_ || take_ctx_menu_open_; }
+
+    // Single-flight managed background job runner (snapshot under <1ms lock -> lock-free worker -> <2ms UI commit)
+    struct AsyncJobState {
+        std::atomic<bool> running{false};
+        std::atomic<bool> cancel_requested{false};
+        std::atomic<float> progress{0.0f};
+        std::atomic<pid_t> active_child_pid{-1};
+        std::mutex mutex;
+        std::string stage_label;
+        std::function<void()> pending_commit;
+        std::thread worker;
+    };
+    bool start_async_job(const std::string& label,
+                         std::function<std::function<void()>(AsyncJobState&)> work);
+    void cancel_async_job();
+    void drain_async_job_commit();
+    void join_async_job();
+    void dispatch_async_a2m(bool pull_first, bool keep_lyrics, bool use_current_take,
+                            const std::string& explicit_audio_file = "");
+    std::string resolve_hosted_or_selected_track_name() const;
+    static int pick_best_lead_take_idx(const Session& sess);
+    static std::string format_variation_source_badge(const VocalVariation& v);
 
     // Reusable UI widgets (immediate mode with hit-testing & smooth animations)
     bool draw_button(const std::string& id, RectF r, const std::string& label,
@@ -143,12 +183,16 @@ private:
     bool draw_slider(const std::string& id, RectF r, const std::string& label,
                      float& val, float vmin, float vmax, const std::string& unit_fmt,
                      Color4 accent = {0.08f, 0.84f, 1.0f, 1.0f}, bool allow_input = true);
+    bool draw_strip_slider(const std::string& id, RectF r, const std::string& label,
+                           float& val, float vmin, float vmax, const std::string& unit_fmt,
+                           Color4 accent, bool allow_input, bool& out_started, bool& out_released);
     void draw_scrollbar(const std::string& id, RectF track, float& scroll_y,
                         float view_h, float content_h);
     void draw_loop_overlay(RectF area);
 
     // Layout & sub-view renderers
     void render_top_bar();
+    void render_mode_strip(RectF area);
     void render_sidebar();
     void render_ruler(RectF area);
     void render_align_lanes(RectF area);
@@ -177,6 +221,9 @@ private:
         float formant_shift_st = 0.0f;
         bool auto_formant_harmony = true;
         int32_t harmony_mode = HARM_UNISON;
+        float transient_snap_pct = 0.0f;
+        bool custom_transient_snap = false;
+        float global_transient_snap_pct = 0.0f;
     };
     UndoEntry capture_undo_entry(int take_idx) const;
     void apply_undo_entry(const UndoEntry& e);
@@ -189,9 +236,12 @@ private:
     static void clear_blob_selection(Take& tk);
     void sync_shm_session_path(const std::string& path);
     static void SDLCALL on_backing_dialog_cb(void* userdata, const char* const* filelist, int filter);
+    static void SDLCALL on_import_takes_dialog_cb(void* userdata, const char* const* filelist, int filter);
+    static void SDLCALL on_guide_audio_dialog_cb(void* userdata, const char* const* filelist, int filter);
 
-    // Coordinate conversions
+    // Coordinate conversions (locked variant expects caller holds *sess_mutex_)
     int64_t total_timeline_samples() const;
+    int64_t total_timeline_samples_locked() const;
     float sample_to_x(int64_t samp, RectF canvas) const;
     int64_t x_to_sample(float x, RectF canvas) const;
     float midi_to_y(float midi, RectF canvas) const;
@@ -226,6 +276,10 @@ private:
     ActiveSelectOverlay pending_select_overlay_{};
     bool has_pending_select_overlay_ = false;
     bool select_just_toggled_ = false;
+    bool suppress_mouse_until_release_ = false;
+    bool comp_swiping_ = false;
+    AsyncJobState async_job_;
+    RectF cancel_job_btn_rect_{};
 
     // Pitch view display mode (0=Ghosts+Rails, 1=Rails Only, 2=Clean Grid)
     int pitch_overlay_mode_ = 0;
@@ -249,6 +303,8 @@ private:
     // Async native file dialog callback handoff (for + BED)
     std::mutex dialog_mutex_;
     std::string pending_backing_file_;
+    std::vector<std::string> pending_import_take_files_;
+    std::string pending_guide_audio_file_;
 
     // Viewport (time in samples, pitch in MIDI notes)
     double view_start_samp_ = 0.0;
@@ -287,8 +343,11 @@ private:
     bool alt_held_ = false;
 
     std::string active_slider_id_;
+    enum class TransientSnapScope { Auto = 0, Track = 1, Global = 2 };
+    TransientSnapScope transient_snap_scope_ = TransientSnapScope::Auto;
     bool slider_dirty_align_ = false;
     bool slider_dirty_pitch_ = false;
+    bool slider_dirty_global_snap_ = false;
 
     // Ruler playhead seek & loop bracket drag
     bool dragging_ruler_ = false;
@@ -297,12 +356,33 @@ private:
 
     bool panning_canvas_ = false;
     float pan_start_x_ = 0.0f;
+    float pan_start_y_ = 0.0f;
     double pan_orig_start_ = 0.0;
     double pan_orig_end_ = 0.0;
+    float pan_orig_pitch_min_ = 45.0f;
+    float pan_orig_pitch_max_ = 79.0f;
+    float pan_orig_scroll_y_ = 0.0f;
+    double pan_orig_sg_beat_left_ = 0.0;
+    float pan_orig_sg_pitch_pan_ = 0.0f;
+    bool sg_manual_pan_ = false;
+    double sg_manual_beat_left_ = 0.0;
+    float sg_pitch_pan_st_ = 0.0f;
+    double sg_last_computed_beat_left_ = 0.0;
+    RectF sg_ruler_rect_{};
+    bool sg_dragging_ruler_ = false;
+    double last_ruler_seek_beat_ = -1e9;
+    bool pending_seek_transport_ = false;
+    double pending_seek_beat_ = 0.0;
+    bool pending_seek_play_ = false;
 
-    // Warp pin drag state (View 1)
+    // Warp pin tool & drag state (View 1)
+    AlignPinTool align_pin_tool_ = AlignPinTool::StretchAudio;
     int drag_pin_take_ = -1;
     int drag_pin_idx_ = -1;
+    int64_t drag_pin_min_dst_ = 0;
+    int64_t drag_pin_max_dst_ = 0;
+    int64_t drag_pin_orig_dst_ = 0;
+    int64_t drag_pin_orig_src_ = 0;
 
     // Pitch / Chord / Breath blob drag & marquee multi-select state (View 2)
     int drag_blob_idx_ = -1;
@@ -313,7 +393,10 @@ private:
     float drag_blob_orig_val_ = 0.0f;
     std::vector<std::pair<int, float>> drag_multi_orig_vals_;
     int last_audition_st_ = -9999;
+    float last_audition_midi_ = -9999.0f;
     uint64_t last_audition_ms_ = 0;
+    int sg_last_audition_st_ = -9999;
+    uint64_t sg_last_audition_ms_ = 0;
     int selected_breath_idx_ = -1;
     bool poly_assign_mode_ = false;
 
@@ -333,6 +416,10 @@ private:
     float pb_ctx_y_ = 0.0f;
     int pb_ctx_blob_idx_ = -1;
     int pb_ctx_frame_ = -1;
+    bool take_ctx_menu_open_ = false;
+    float take_ctx_menu_x_ = 0.0f;
+    float take_ctx_menu_y_ = 0.0f;
+    int take_ctx_menu_idx_ = -1;
 
     // Apple-quality hover tooltip state (~350ms dwell, zero flicker, clamped in viewport)
     struct TooltipSpec {
@@ -349,11 +436,25 @@ private:
 
     // Deferred actions triggered during immediate-mode draw
     std::string pending_action_;
+    std::string pending_switch_var_id_;
+    std::string pending_switch_layer_id_;
+    bool pending_clear_audits_ = false;
     int pending_take_idx_ = -1;
     bool needs_re_render_take_ = false;
     int re_render_take_idx_ = -1;
     int pending_blob_preview_take_ = -1;
     int pending_blob_preview_idx_ = -1;
+    bool pending_sg_preview_ = false;
+    int pending_sg_preview_pi_ = -1;
+    int pending_sg_preview_si_ = -1;
+    float pending_sg_preview_midi_ = 60.0f;
+    float pending_sg_preview_base_midi_ = -1.0f;
+    bool pending_tone_preview_ = false;
+    float pending_tone_preview_midi_ = 60.0f;
+    std::string pending_tone_preview_vowel_ = "AH";
+    int pending_tone_preview_ms_ = 200;
+    void queue_sg_preview(int phrase_idx, int syl_idx, float target_midi, float base_midi_override = -1.0f);
+    void queue_tone_preview(float target_midi, const std::string& vowel_hint = "AH", int duration_ms = 200);
 
     // SingGuide & In-Comp coaching state
     void commit_sg_lyric_edit(bool advance_next = false);
@@ -377,6 +478,7 @@ private:
     std::string active_comp_layer_ = "lead";
     std::function<void(double, double)> on_cue_bitwig_loop_;
     std::function<void()> on_toggle_transport_;
+    std::function<void(double, bool)> on_seek_transport_;
     PhraseAuditOverlay pending_redo_overlay_;
     std::string pending_gen_layer_role_;
     std::string pending_remove_layer_id_;
@@ -387,7 +489,65 @@ private:
     std::string coach_toast_;
     uint64_t coach_toast_until_ms_ = 0;
 
-    // SingGuide Piano-Roll Editor state (Full move/resize/marquee/split/undo + inline lyric edit)
+    // SingGuide Piano-Roll Editor state (Grab/Slice/Range + move/resize/marquee/split/undo + live resynth + BW Sync)
+    void mark_sg_phrase_dirty(int phrase_idx);
+    void mark_sg_selected_phrases_dirty();
+    void poll_sg_background_resynth();
+    bool start_resynth_worker_locked(const std::string& py_bin, const std::string& script_path);
+    void stop_resynth_worker_locked();
+    void stop_resynth_worker();
+    bool run_resynth_request_warm(const std::string& py_bin, const std::string& script_path,
+                                  const std::string& req_json, std::string& resp_out);
+    void queue_bw_section_punch(const std::string& track_name, bool ensure_guide_track,
+                                const std::string& wav_path, double start_beat, double len_beats);
+    void trigger_pb_section_punch_async(const Take& tk, int min_frame, int max_frame);
+
+    PianoRollTool editor_tool_ = PianoRollTool::Grabber;
+    bool inspector_show_advanced_ = false;
+    bool sg_show_audit_hints_ = false;
+    bool sg_range_dragging_ = false;
+    bool sg_has_range_ = false;
+    double sg_range_b0_ = 0.0;
+    double sg_range_b1_ = 0.0;
+    bool pb_range_dragging_ = false;
+    bool pb_has_range_ = false;
+    int64_t pb_range_s0_ = 0;
+    int64_t pb_range_s1_ = 0;
+    int pb_edit_min_frame_ = -1;
+    int pb_edit_max_frame_ = -1;
+    bool pb_glide_drift_dirty_ = false;
+    bool sg_glide_drift_dirty_ = false;
+
+    bool auto_punch_bitwig_ = false;
+    std::set<int> sg_dirty_phrases_;
+    uint64_t sg_dirty_since_ms_ = 0;
+    bool sg_needs_phrase_resynth_ = false;
+    std::atomic<uint64_t> sg_resynth_ticket_{0};
+    std::atomic<bool> sg_resynth_busy_{false};
+    std::atomic<bool> shutting_down_{false};
+    std::atomic<int> resynth_threads_active_{0};
+    std::mutex resynth_pipe_mutex_;
+    pid_t resynth_pid_ = -1;
+    int resynth_in_fd_ = -1;
+    int resynth_out_fd_ = -1;
+    std::string resynth_py_bin_;
+    std::string resynth_script_path_;
+    std::mutex sg_pending_audition_mutex_;
+    GuideNoteRef sg_pending_audition_after_resynth_{-1, -1};
+    bool sg_edit_is_new_note_ = false;
+    bool sg_vib_slider_dirty_ = false;
+    struct PendingBwPunch {
+        bool active = false;
+        std::string track_name;
+        bool ensure_guide_track = false;
+        std::string wav_path;
+        double start_beat = 0.0;
+        double len_beats = 4.0;
+    };
+    std::mutex bw_punch_mutex_;
+    PendingBwPunch pending_bw_punch_;
+    uint64_t bw_punch_retry_ms_ = 0;
+
     SDL_Cursor* cursor_default_ = nullptr;
     SDL_Cursor* cursor_ew_resize_ = nullptr;
     SDL_Cursor* cursor_move_ = nullptr;
@@ -407,6 +567,7 @@ private:
     double sg_drag_orig_dur_ = 0.5;
     float sg_drag_orig_midi_ = 60.0f;
     int sg_drag_axis_lock_ = 0; // 0=free, 1=horiz, 2=vert (Shift lock)
+    bool sg_slicer_pitch_drag_ = false;
     bool sg_drag_changed_ = false;
     VocalGuide sg_drag_base_guide_{};
     std::vector<GuideNoteRef> sg_drag_base_selected_;
@@ -424,9 +585,10 @@ private:
     float sg_ctx_y_ = 0.0f;
     GuideNoteRef sg_ctx_note_{};
     double sg_ctx_beat_ = 0.0;
-    bool sg_a2m_snap_scale_ = false;
+    bool sg_a2m_snap_scale_ = true;
+    bool sg_a2m_fold_range_ = true;
     bool sg_show_demo_tooltip_ = false;
-    bool sg_chart_dirty_ = false;
+    std::atomic<bool> sg_chart_dirty_{false};
     bool sg_edit_lyric_active_ = false;
     int sg_edit_phrase_idx_ = -1;
     int sg_edit_syl_idx_ = -1;
@@ -434,11 +596,12 @@ private:
     RectF sg_edit_rect_{};
 
     mutable std::mutex status_mutex_;
-    std::string status_msg_ = "Drag & drop vocal WAVs (Alt+drop for Backing Bed) or click PULL BITWIG.";
+    std::string status_msg_ = "Import Audio, arm Track Capture, or drop WAV/FLAC onto this window.";
     std::unordered_map<std::string, CachedGlyphText> text_cache_;
 
     std::vector<UndoEntry> undo_stack_;
     std::vector<UndoEntry> redo_stack_;
+    std::vector<Take> deleted_takes_undo_;
 };
 
 } // namespace nova_align

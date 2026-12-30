@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -76,6 +77,7 @@ enum class GuideSynthTimbre : int32_t {
     FormantBright = 1,
     SoftBell = 2,
     WarmHybrid = 3,
+    SungVocal = 4,
 };
 
 enum class HarmonyPreviewMode : int32_t {
@@ -83,6 +85,28 @@ enum class HarmonyPreviewMode : int32_t {
     TargetPlusGhostLead = 1,
     LeadOnly = 2,
     IntervalCue = 3,
+};
+
+enum class PianoRollTool : int32_t {
+    Grabber = 0,
+    Slicer = 1,
+    TimeRange = 2,
+};
+
+enum class CaptureMode : uint8_t {
+    Off = 0,
+    LoopComp = 1,
+    ManualArm = 2,
+};
+
+enum class AlignPinTool : uint8_t {
+    StretchAudio = 0,
+    EditMarkers = 1,
+};
+
+struct WaveformPeakBin {
+    float mn = 0.0f;
+    float mx = 0.0f;
 };
 
 // ---------------------------------------------------------------------------
@@ -141,6 +165,10 @@ struct VocalSyllable {
     std::string display_text;          // Clean orthographic pill label (never raw ARPAbet!)
     std::string phonetic_slice;        // ARPAbet onset/slice for stutter bursts (e.g. "K Y UW1", "S T")
     std::string source_word;           // Full intact English source word (e.g. "queue", "dial")
+    float glide_ms = 75.0f;            // Per-slice portamento glide duration (0=hard step, 0..240 ms)
+    float drift_pct = 100.0f;          // Per-slice pitch drift/scoop/vibrato expressiveness (0..180%)
+    float vibrato_depth_cents = -1.0f; // <0 = auto/legacy default, >=0 = explicit depth (cents)
+    float vibrato_rate_hz = 5.4f;      // 3.5..8.0 Hz vibrato speed
 };
 
 struct VocalPhrase {
@@ -173,6 +201,13 @@ struct VocalLayer {
     bool muted = false;
     bool solo = false;
     bool ghost_overlay = false;
+    std::string guide_vocal_path;
+    std::string guide_vocal_source;       // "" | "tts_psola" | "ace_step_demo" | "user_ref"
+    double guide_vocal_start_beat = 0.0;
+    double guide_vocal_bpm = 0.0;         // 0 => inherit session.bpm
+    std::vector<float> guide_vocal_audio; // 48 kHz mono float32, RAM-only, never serialized
+    float guide_vocal_speed_cached = 1.0f;
+    std::vector<float> guide_vocal_stretched; // RAM-only RubberBand R3 copy when standalone speed != 1.0
     std::vector<VocalPhrase> phrases;
 };
 
@@ -207,7 +242,7 @@ struct VocalGuide {
     std::string active_layer_id = "lead";
     GuideSynthMode guide_synth_mode = GuideSynthMode::AutoDuck;
     GuideSynthMode last_active_guide_mode = GuideSynthMode::AutoDuck;
-    GuideSynthTimbre guide_synth_timbre = GuideSynthTimbre::WarmHybrid;
+    GuideSynthTimbre guide_synth_timbre = GuideSynthTimbre::SungVocal;
     float guide_gain_db = -6.0f;
     bool cue_tone_enabled = true;
     std::string cue_tone_mode = "start_note"; // "start_note" | "root_plus_start" | "off"
@@ -220,7 +255,7 @@ struct VocalGuide {
     float tolerance_cents = 35.0f;
     bool hear_lead_on_harmony = true;
     bool show_lyric_bounce = true;     // Toggle bouncing conductor ball + per-word highlight on teleprompter
-    float piano_roll_snap_beats = 0.5f;// 0.0=Off, 1.0=1/4, 0.5=1/8, 0.25=1/16
+    float piano_roll_snap_beats = -1.0f;// <0=Auto (zoom-adaptive), 0.0=Off, 1.0=1/4, 0.5=1/8, 0.25=1/16, 0.125=1/32, 0.0625=1/64
     MicCoaching default_mic_coaching;
     std::vector<VocalVariation> variations;
     std::vector<PhraseAuditOverlay> active_redo_overlays;
@@ -362,6 +397,8 @@ struct BlobDelta {
     float time_end_offset_ms = 0.0f;
     float transition_pct = 35.0f;
     bool custom_pitch_params = false;
+    float transient_snap_pct = 0.0f;
+    bool custom_transient_snap = false;
 };
 
 struct ChordNote {
@@ -467,6 +504,8 @@ struct PitchBlob {
     int onset_start_frame = -1; // consonant-anchored syllable start (<= start_frame; -1 = same as start_frame)
     int coda_end_frame = -1;    // consonant-anchored phrase coda end (>= end_frame; -1 = same as end_frame)
     bool custom_pitch_params = false; // true => per-blob bidirectional override of take-wide pitch/drift/vib/glide/formant
+    float transient_snap_pct = 0.0f;  // 0..100% per-note override of word start/end transient snap
+    bool custom_transient_snap = false; // true => per-note override of track/global transient snap
 };
 
 struct AlignMetrics {
@@ -494,6 +533,7 @@ struct Take {
     int64_t sample_count = 0;
     std::string variation_id;          // VocalVariation::id (e.g. "var_a")
     std::string layer_id;              // VocalLayer::id (e.g. "lead", "double_l")
+    std::string guide_chart_hash;      // 16-hex hash of active variation chart at capture/audit time
     GuideScore guide_score;
     MicDiag mic_diag;
     VocalAuditMetrics vocal_audit;
@@ -541,6 +581,13 @@ struct Take {
     float breath_gain_db = -6.0f;      // -24..0 dB breath level tamer (-6 dB default on doubles / 0 dB on guide)
     bool match_guide_tail = true;      // smoothly fade backing tails lingering >55 ms after Guide cutoff
     bool align_enabled = true;
+    float transient_snap_pct = 0.0f;   // 0..100% per-track word start/end transient quantize override
+    bool custom_transient_snap = false;// false => inherit Session::global_transient_snap_pct
+    // Synced session grid context (populated automatically before render_take so async copies stay exact!)
+    double grid_bpm = 128.0;
+    double grid_timeline_start_beat = 0.0;
+    float grid_snap_beats = 0.25f;
+    float session_transient_snap_pct = 0.0f;
 
     // Global take pitch / harmony / vibrato overrides (applied to blobs or when batch-editing)
     float pitch_correct_pct = 0.0f;    // 0..100% scale correction
@@ -583,6 +630,13 @@ struct Take {
     std::vector<ChordBlob> chords;
     AlignMetrics metrics;
     bool dirty_render = true;
+
+    // Non-destructive clip window & cached immutable audio/peak snapshots
+    int64_t clip_start_sample = 0;
+    int64_t clip_end_sample = 0; // Backward-compatible: 0 means full sample_count
+    std::vector<WaveformPeakBin> waveform_peaks; // 2048 min/max bins
+    std::shared_ptr<const std::vector<float>> raw_audio_snap;
+    std::shared_ptr<const std::vector<float>> rendered_audio_snap;
 };
 
 struct Session {
@@ -599,14 +653,17 @@ struct Session {
     double timeline_start_beat = 0.0;
     int32_t key_root_pc = 0;           // 0=C .. 11=B
     int32_t scale_kind = SCALE_MINOR;
+    bool follow_daw_key = true;        // Default true: inherit live DAW key automatically unless user sets manual key
     ReturnMode return_mode = ReturnMode::ReplaceInPlace;
     ViewMode view_mode = ViewMode::AlignLanes;
     bool bypass_processed = false;     // Instant A/B raw vs processed
     bool show_ghost_takes = true;      // Overlay other takes' pitch curves in Blob View
+    float global_transient_snap_pct = 0.0f; // 0..100% global word start/end transient snap default across all tracks
 
     // v3 SingGuide Vocal Chart, Profile & Per-Layer Comping
     VocalProfile vocal_profile;
     VocalGuide vocal_guide;
+    uint64_t guide_revision = 0;
     std::vector<LayerCompState> comp_by_layer;
     int grit_takes_count = 0;
     float grit_cumulative_sec = 0.0f;
@@ -641,6 +698,9 @@ struct Session {
     // Song chord progression (bar 1-based -> chord symbol)
     std::vector<std::pair<int, std::string>> chords_by_bar;
     std::vector<std::string> chords;
+
+    // Default Off so NOVA Align never silently captures takes without explicit arming
+    CaptureMode capture_mode = CaptureMode::Off;
 };
 
 inline const char* track_mode_name(TrackMode tm) {
@@ -712,6 +772,7 @@ inline const char* guide_synth_timbre_name(GuideSynthTimbre t) {
         case GuideSynthTimbre::WarmHybrid: return "warm_hybrid";
         case GuideSynthTimbre::FormantBright: return "formant_bright";
         case GuideSynthTimbre::SoftBell: return "soft_bell";
+        case GuideSynthTimbre::SungVocal: return "sung_vocal";
         default: return "formant_warm";
     }
 }
@@ -722,6 +783,14 @@ inline const char* harmony_preview_mode_name(HarmonyPreviewMode m) {
         case HarmonyPreviewMode::LeadOnly: return "lead_only";
         case HarmonyPreviewMode::IntervalCue: return "interval_cue";
         default: return "target_plus_ghost_lead";
+    }
+}
+
+inline const char* capture_mode_name(CaptureMode m) {
+    switch (m) {
+        case CaptureMode::LoopComp: return "loop_comp";
+        case CaptureMode::ManualArm: return "manual_arm";
+        default: return "off";
     }
 }
 

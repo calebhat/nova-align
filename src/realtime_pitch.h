@@ -35,7 +35,9 @@ struct HeadroomSnapshot {
 
 // Lock-free FFT-accelerated MPM (McLeod Pitch Method / NSDF + parabolic interpolation)
 // real-time vocal pitch tracker (<18 ms latency @ 48 kHz, 1024-sample window, 128-sample hop,
-// 80..900 Hz, RMS noise gate, temporal octave-jump guard) + traffic-light headroom meter.
+// 75..950 Hz, analysis-only 60 Hz 2nd-order HPF prefilter, voicing hysteresis + ~21 ms
+// hangover, 3-frame zero-lag median3, streak-confirmed octave-jump guard, vibrato-aware
+// note-center smoothing, and window-center beat timestamps) + traffic-light headroom meter.
 class RealtimePitchTracker {
 public:
     static constexpr int WIN_SIZE = 1024;    // 21.33 ms window @ 48 kHz (~10.7 ms group delay)
@@ -64,15 +66,30 @@ public:
     void reset_peak_hold();
     float live_rms_linear() const { return live_rms_.load(std::memory_order_relaxed); }
     bool is_mic_active() const { return live_rms_.load(std::memory_order_relaxed) > gate_lin_.load(std::memory_order_relaxed); }
+    float latest_center_midi() const { return latest_center_midi_.load(std::memory_order_relaxed); }
+    float pitch_stability_st() const { return latest_stability_st_.load(std::memory_order_relaxed); }
 
     // Copy recent pitch samples (oldest -> newest) for drawing the Guitar Hero pitch ribbon
     size_t read_trail(PitchSample* dst, size_t max_count) const;
 
 private:
+    static constexpr int CENTER_WIN_MAX = 72; // ~192 ms @ 48 kHz / 128 hop (exact ~5.4 Hz vibrato notch)
+
+    void update_prefilter_coeffs();
     void analyze_window(double beat_center);
 
     double sample_rate_ = 48000.0;
     std::atomic<float> gate_lin_{0.004f}; // ~ -48 dBFS default vocal noise gate
+
+    // Analysis-only prefilter: 60 Hz 2nd-order Butterworth HPF (DF2T)
+    // (No aggressive LPF: preserves D4-F4 upper harmonics cleanly without subharmonic penalty)
+    float hpf_b0_ = 1.0f;
+    float hpf_b1_ = 0.0f;
+    float hpf_b2_ = 0.0f;
+    float hpf_a1_ = 0.0f;
+    float hpf_a2_ = 0.0f;
+    float hpf_z1_ = 0.0f;
+    float hpf_z2_ = 0.0f;
 
     // Pre-allocated zero-alloc DSP working buffers
     float ring_[WIN_SIZE]{};
@@ -87,10 +104,26 @@ private:
     fftwf_plan_s* plan_fwd_ = nullptr;
     fftwf_plan_s* plan_inv_ = nullptr;
 
-    // Temporal octave-jump guard & smoothing state
+    // Voicing hysteresis/hangover, 3-frame median3, streak-confirmed octave guard & vibrato-aware smoothing
     float prev_voiced_midi_ = 0.0f;
+    float raw_last_midi_ = 0.0f;
     float smooth_midi_ = 0.0f;
+    float last_voiced_conf_ = 0.0f;
+    int voiced_hold_hops_ = 0;
     int unvoiced_streak_ = 0;
+    int octave_jump_streak_ = 0;
+
+    float med_buf_[3]{};
+    int med_idx_ = 0;
+    bool med_init_ = false;
+
+    float center_win_[CENTER_WIN_MAX]{};
+    int center_head_ = 0;
+    int center_count_ = 0;
+    double center_sum_ = 0.0;
+    float center_midi_ = 0.0f;
+    float pitch_dev_ema_ = 0.0f;
+    int jump_confirm_hops_ = 0;
 
     // Headroom meter state
     float peak_hold_lin_ = 0.0f;
@@ -110,6 +143,8 @@ private:
     std::atomic<float> latest_hz_{0.0f};
     std::atomic<float> latest_conf_{0.0f};
     std::atomic<double> latest_beat_{0.0};
+    std::atomic<float> latest_center_midi_{0.0f};
+    std::atomic<float> latest_stability_st_{0.0f};
 };
 
 // Post-take 8-metric AKG P120 + Behringer UMC404HD mic-technique & vocal-health analyzer:

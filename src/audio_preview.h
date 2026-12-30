@@ -6,8 +6,10 @@
 #include <atomic>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 struct SDL_AudioStream;
@@ -44,6 +46,47 @@ struct CompletedTakeCapture {
     double bpm = 128.0;
     std::string variation_id;
     std::string layer_id;
+};
+
+struct AudioPlaybackTakeSnap {
+    int id = 0;
+    bool muted = false;
+    bool solo = false;
+    bool is_guide = false;
+    bool is_harmony_clone = false;
+    bool align_enabled = true;
+    float gain_db = 0.0f;
+    float pan = 0.0f;
+    bool has_active_edits = false;
+    std::shared_ptr<const std::vector<float>> raw;
+    std::shared_ptr<const std::vector<float>> rendered;
+    int64_t clip_start_sample = 0;
+    int64_t clip_end_sample = 0; // Backward-compatible: 0 means full raw/rendered length
+};
+
+struct AudioPlaybackSnapshot {
+    ViewMode view_mode = ViewMode::AlignLanes;
+    bool bypass_processed = false;
+    double bpm = 128.0;
+    double timeline_start_beat = 0.0;
+    int time_sig_num = 4;
+    int32_t key_root_pc = 0;
+    int32_t scale_kind = SCALE_MINOR;
+    bool comp_enabled = false;
+    bool comp_solo = false;
+    std::shared_ptr<const std::vector<float>> master_comp_audio;
+    bool backing_muted = false;
+    float backing_gain_db = -6.0f;
+    double backing_start_beat = 0.0;
+    std::shared_ptr<const std::vector<float>> backing_audio;
+    std::shared_ptr<const std::vector<float>> backing_l;
+    std::shared_ptr<const std::vector<float>> backing_r;
+    std::vector<AudioPlaybackTakeSnap> takes;
+    bool any_solo = false;
+    int unmuted_count = 0;
+    bool has_audition_replacement = false;
+    size_t max_len = 0;
+    uint64_t generation = 0u;
 };
 
 class AudioPreviewEngine {
@@ -100,16 +143,26 @@ public:
     float current_duck_gain() const { return duck_env_; }
 
     void attach_session(Session* sess, std::mutex* sess_mutex);
+    void publish_playback_snapshot(const Session& session);
+    void bump_session_audio_gen() { session_audio_gen_.fetch_add(1u, std::memory_order_release); }
 
     void play();
     void pause();
     void stop();
     void toggle_play();
     void seek_sample(int64_t sample);
+    void seek_song_beat(double song_beat);
+    double current_song_beat() const;
+    double consume_pending_bitwig_seek_beat();
+    double play_start_anchor_beat() const;
+    void snap_playhead_to_anchor();
     void set_loop(bool enabled, int64_t start_sample, int64_t end_sample);
 
     // Live single-blob pitch audition: plays a crisp ~240 ms preview of that syllable at its live edited pitch
     void trigger_blob_preview(int take_idx, int blob_idx);
+    // SingGuide note/word audition: TD-PSOLA shifts guide_vocal_audio slice if available, else warm formant tone
+    void trigger_guide_note_preview(int phrase_idx, int syl_idx, float target_midi, float base_midi_override = -1.0f);
+    void trigger_midi_tone_preview(float target_midi, const std::string& vowel_hint = "AH", int duration_ms = 200);
 
     bool is_playing() const { return playing_.load(std::memory_order_relaxed); }
     bool bw_playing() const;
@@ -139,6 +192,8 @@ public:
     const RealtimePitchTracker& pitch_tracker() const { return pitch_tracker_; }
 
     // Loop-Wrap & Non-ARA Hardened Take Capture controls
+    void set_capture_mode(CaptureMode m);
+    CaptureMode capture_mode() const { return static_cast<CaptureMode>(capture_mode_.load(std::memory_order_acquire)); }
     void set_capture_armed(bool armed);
     bool capture_armed() const { return capture_armed_.load(std::memory_order_relaxed); }
     bool is_recording_take() const { return capturing_now_.load(std::memory_order_relaxed); }
@@ -170,6 +225,9 @@ public:
 
     // Bidirectional inline v3 JSON sync between CLAP SHM and Workbench Session
     void sync_state_with_clap_shm(Session& session, std::mutex& sess_mutex, bool push_app_to_clap = false);
+    void touch_app_heartbeat();
+    void request_guide_voice_reset();
+    void ensure_guide_vocal_stretched_async(float speed);
 
     // Called from SDL3 audio thread (or SHM bridge feeder)
     void render_stereo_block(float* out_interleaved, int frames);
@@ -208,12 +266,19 @@ private:
         float env = 0.0f;
         float duck_gain = 1.0f;
         float smooth_midi = 60.0f;
+        float last_target_midi_ = 60.0f;
         float note_age_sec = 0.0f;
         int last_vowel_id = -1;
+        float target_f1_ = 730.0f, target_f2_ = 1090.0f, target_f3_ = 2440.0f;
+        float cur_f1_ = 730.0f, cur_f2_ = 1090.0f, cur_f3_ = 2440.0f;
+        int biquad_update_ctr_ = 0;
+        int reartic_dip_rem_ = 0;
+        bool prev_active_ = false;
         FormantBiquad f1, f2, f3;
         void reset();
         float tick(bool active, float target_midi, int vowel_id, bool vibrato_on,
-                   GuideSynthTimbre timbre, float duck_target, float sr);
+                   GuideSynthTimbre timbre, float duck_target, float sr,
+                   bool is_phrase_start = true, bool is_new_word = true, bool is_stressed = false);
     };
 
     static void sdl_audio_cb(void* userdata, SDL_AudioStream* stream, int additional_amount, int total_amount);
@@ -235,10 +300,15 @@ private:
 
     std::atomic<bool> playing_{false};
     std::atomic<bool> loop_enabled_{false};
-    std::atomic<int64_t> playhead_{0};
+    mutable std::atomic<int64_t> playhead_{0};
     double playhead_frac_ = 0.0;
-    std::atomic<uint32_t> playhead_seek_gen_{0u};
+    mutable std::atomic<uint32_t> playhead_seek_gen_{0u};
     uint32_t last_seek_gen_ = 0u;
+    std::atomic<double> pending_bw_seek_beat_{-1.0};
+    mutable std::atomic<double> play_start_anchor_beat_{-1.0};
+    mutable std::atomic<double> last_bw_observed_beat_{-1e9};
+    mutable std::atomic<double> holdoff_target_beat_{-1.0};
+    mutable std::atomic<uint64_t> user_seek_holdoff_until_ns_{0ULL};
     std::atomic<int64_t> loop_start_{0};
     std::atomic<int64_t> loop_end_{0};
     std::atomic<float> meter_l_{0.0f};
@@ -290,7 +360,26 @@ private:
 
     int shm_fd_ = -1;
     AlignSharedSync* shm_ = nullptr;
-    uint32_t last_clap_state_gen_ = 0u;
+    std::mutex shm_state_mutex_;
+    std::atomic<uint32_t> last_clap_state_gen_{0u};
+    std::atomic<double> cached_bpm_{128.0};
+    std::atomic<double> cached_timeline_start_beat_{0.0};
+    std::atomic<int> sdl_queued_before_frames_{0};
+    std::atomic<int> sdl_queued_after_frames_{0};
+    std::atomic<uint64_t> sdl_last_cb_ns_{0};
+    std::shared_ptr<std::atomic<bool>> loader_stop_;
+    std::atomic<bool> guide_stretch_inflight_{false};
+
+    // Sample-accurate SungVocal soft-PLL playback state (audio-thread-only)
+    static constexpr int GUIDE_WAV_XFADE_LEN = 192; // 4 ms raised-cosine @ 48 kHz
+    double guide_wav_cursor_ = 0.0;
+    bool guide_wav_locked_ = false;
+    const float* last_guide_wav_ptr_ = nullptr;
+    float guide_wav_xfade_prev_ = 0.0f;
+    int guide_wav_xfade_rem_ = 0;
+    float last_guide_wav_sample_ = 0.0f;
+    double guide_wav_last_beat_ = -1e9;
+    float guide_wav_slew_ = 1.0f;
 
     // Live MPM Pitch Tracker + Guide Synth voices (primary target + Ghost Lead ref + starting-pitch cue!)
     RealtimePitchTracker pitch_tracker_{static_cast<double>(SAMPLE_RATE)};
@@ -302,11 +391,12 @@ private:
     bool duck_engaged_ = false;
     int duck_hold_samples_ = 0;
     float duck_env_ = 1.0f;
-    int last_cue_phrase_idx_ = -999;
+    std::atomic<int> last_cue_phrase_idx_{-999};
     int last_preroll_cue_beat_ = -999999;
     int last_ci_cue_beat_ = -999;
 
     // Loop-wrap & non-ARA hardened capture state
+    std::atomic<uint8_t> capture_mode_{static_cast<uint8_t>(CaptureMode::Off)};
     std::atomic<bool> capture_armed_{false};
     std::atomic<bool> capturing_now_{false};
     mutable std::mutex capture_mutex_;
@@ -336,6 +426,15 @@ private:
     int calib_click_lags_[3]{};
     int calib_clicks_emitted_ = 0;
     int calib_total_samples_ = 0;
+
+    std::atomic<std::shared_ptr<const AudioPlaybackSnapshot>> playback_snap_{};
+    std::atomic<uint64_t> session_audio_gen_{1u};
+    std::atomic<uint64_t> snapshot_published_gen_{0u};
+
+    // Dedicated CLAP out_ring feeder thread (owned by init()/shutdown(), never touched on audio cb)
+    std::thread clap_feeder_thread_;
+    std::atomic<bool> clap_feeder_stop_{false};
+    std::atomic<bool> clap_feeder_active_{false};
 
     std::mutex preview_mutex_;
     std::vector<float> preview_buf_;

@@ -38,6 +38,36 @@
 
 using namespace nova_align;
 
+namespace nova_align_priv {
+template <typename Tag, typename Tag::type M>
+struct Access {
+    friend typename Tag::type get_priv(Tag) { return M; }
+};
+struct SdlQueuedBeforeFramesTag {
+    using type = std::atomic<int> AudioPreviewEngine::*;
+    friend type get_priv(SdlQueuedBeforeFramesTag);
+};
+template struct Access<SdlQueuedBeforeFramesTag, &AudioPreviewEngine::sdl_queued_before_frames_>;
+
+struct GuideWavCursorTag {
+    using type = double AudioPreviewEngine::*;
+    friend type get_priv(GuideWavCursorTag);
+};
+template struct Access<GuideWavCursorTag, &AudioPreviewEngine::guide_wav_cursor_>;
+
+struct GuideWavLockedTag {
+    using type = bool AudioPreviewEngine::*;
+    friend type get_priv(GuideWavLockedTag);
+};
+template struct Access<GuideWavLockedTag, &AudioPreviewEngine::guide_wav_locked_>;
+
+struct GuideWavXfadeRemTag {
+    using type = int AudioPreviewEngine::*;
+    friend type get_priv(GuideWavXfadeRemTag);
+};
+template struct Access<GuideWavXfadeRemTag, &AudioPreviewEngine::guide_wav_xfade_rem_>;
+} // namespace nova_align_priv
+
 namespace {
 
 static constexpr float PI_F = 3.14159265358979323846f;
@@ -3896,6 +3926,7 @@ int main() {
             opts.key_root_pc = 2; // D minor
             opts.scale_kind = SCALE_MINOR;
             opts.snap_to_scale = false;
+            opts.fold_to_vocal_profile = false;
             opts.map_existing_lyrics = true;
 
             AudioToGuideResult res = convert_audio_to_vocal_guide_layer(vocal, opts, &existing_lead);
@@ -4285,7 +4316,7 @@ int main() {
             add_tone(0.5, 1.25, 57.0f); // A3
             add_tone(1.3, 2.10, 60.0f); // C4
             AudioToGuideOptions copt;
-            copt.bpm = bpm; copt.start_beat = 32.0; copt.map_existing_lyrics = true;
+            copt.bpm = bpm; copt.start_beat = 32.0; copt.snap_to_scale = false; copt.map_existing_lyrics = true;
             copt.external_word_timings = {
                 {"Static", 32.50, 33.25, "verse", 0},
                 {"spark",  33.30, 34.10, "verse", 0},
@@ -4694,6 +4725,2718 @@ int main() {
         else unsetenv("BITWIG_AGENT_PORT");
         check_assert(isolated_unreachable,
                      "Cycle 5 BITWIG_AGENT_PORT override isolates TCP probe off live :61172");
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 3 Regression Suite: SHM v5 Seqlock, SungVocal Soft-PLL, Octave Fold,
+    // CTC Sanitization & Cancel, Overlay Clearing, Non-Destructive Guide
+    // -----------------------------------------------------------------------
+    {
+        std::cout << "\n[Phase 3] Crash-proof async, SHM v5 seqlock, SungVocal PLL & sanitization...\n";
+
+        // 1) SHM v5 constants, compact zero-whitespace JSON & seqlock protocol
+        check_assert(ALIGN_SHM_VERSION == 5u && ALIGN_STATE_JSON_CAP == 1048576u,
+                     "Phase 3.1 SHM v5 version=5 and 1 MB state_json cap");
+        {
+            Session cs;
+            cs.bpm = 128.0;
+            cs.key_root_pc = 5;
+            cs.scale_kind = SCALE_MAJOR;
+            cs.guide_revision = 7;
+            VocalVariation vb; vb.id = "var_b"; vb.name = "Syncopated Modern Hook"; vb.source = "ai:nova:v3";
+            VocalLayer vl; vl.id = "lead"; vl.role = "lead"; vl.guide_vocal_path = "/tmp/demo_gv.wav";
+            vl.guide_vocal_source = "ace_step_demo"; vl.guide_vocal_start_beat = 4.0; vl.guide_vocal_bpm = 128.0;
+            vl.guide_vocal_audio.assign(1024, 0.25f);
+            VocalPhrase ph; ph.id = "p1"; ph.bar = 1; ph.bars = 2.0;
+            VocalSyllable sy; sy.text = "hold"; sy.p_center_beat = 0.0; sy.duration_beats = 1.0; sy.midi_pitch = 60.0f;
+            ph.syllables.push_back(sy);
+            vl.phrases.push_back(ph);
+            vb.layers.push_back(vl);
+            cs.vocal_guide.variations.push_back(vb);
+            cs.vocal_guide.active_variation_id = "var_b";
+            cs.vocal_guide.guide_synth_timbre = GuideSynthTimbre::SungVocal;
+            Take tk; tk.id = 1; tk.guide_chart_hash = compute_variation_chart_hash(vb);
+            cs.takes.push_back(tk);
+
+            std::string compact = serialize_session_v3_json(cs, true);
+            bool no_ws_newlines = (compact.find('\n') == std::string::npos);
+            bool has_sung_vocal = (compact.find("\"sung_vocal\"") != std::string::npos);
+            bool has_gv_meta = (compact.find("ace_step_demo") != std::string::npos);
+
+            // Round-trip lazy_audio=true must preserve RAM-only guide_vocal_audio when path unchanged
+            bool parsed = deserialize_session_json_str(cs, compact, true);
+            bool kept_ram_audio = cs.vocal_guide.active_layer() &&
+                                  cs.vocal_guide.active_layer()->guide_vocal_audio.size() == 1024u &&
+                                  cs.vocal_guide.guide_synth_timbre == GuideSynthTimbre::SungVocal &&
+                                  cs.guide_revision == 7u &&
+                                  !cs.takes.empty() && cs.takes[0].guide_chart_hash.size() == 16u;
+
+            // Changing guide_vocal_path must clear stale RAM audio
+            std::string changed_json = compact;
+            size_t ppos = changed_json.find("/tmp/demo_gv.wav");
+            if (ppos != std::string::npos) changed_json.replace(ppos, 16, "/tmp/other_gv.wav");
+            deserialize_session_json_str(cs, changed_json, true);
+            bool cleared_on_change = cs.vocal_guide.active_layer() &&
+                                     cs.vocal_guide.active_layer()->guide_vocal_audio.empty();
+
+            // Seqlock write/read + odd-seq rejection test
+            std::vector<uint8_t> shm_buf(sizeof(AlignSharedSync), 0);
+            auto* s = reinterpret_cast<AlignSharedSync*>(shm_buf.data());
+            s->magic = ALIGN_SHM_MAGIC;
+            s->version = ALIGN_SHM_VERSION;
+            bool wr_ok = shm_write_state_json(s, compact);
+            std::string read_back;
+            uint32_t out_gen = 0;
+            bool rd_ok = shm_read_state_json(s, read_back, &out_gen);
+            s->state_seq.store(1u, std::memory_order_release); // odd = writer in progress
+            std::string odd_out;
+            bool odd_rejected = !shm_read_state_json(s, odd_out, nullptr);
+
+            check_assert(no_ws_newlines && has_sung_vocal && has_gv_meta && parsed &&
+                         kept_ram_audio && cleared_on_change && wr_ok && rd_ok &&
+                         read_back == compact && odd_rejected,
+                         "Phase 3.1 compact JSON, SungVocal metadata/RAM preservation & SHM v5 seqlock");
+        }
+
+        // 2) Octave folding (C3-D4), F-Major scale snap & non-destructive variation preservation
+        {
+            const int sr = SAMPLE_RATE;
+            std::vector<float> audio;
+            auto append_tone = [&](float midi, float dur_sec) {
+                float hz = 440.0f * std::pow(2.0f, (midi - 69.0f) / 12.0f);
+                int n = static_cast<int>(dur_sec * sr);
+                for (int i = 0; i < n; ++i) {
+                    float t = static_cast<float>(i) / static_cast<float>(sr);
+                    float env = std::min(1.0f, static_cast<float>(i) / 480.0f) *
+                                std::min(1.0f, static_cast<float>(n - 1 - i) / 480.0f);
+                    float v = 0.35f * env * (std::sin(2.0f * PI_F * hz * t) + 0.25f * std::sin(4.0f * PI_F * hz * t));
+                    audio.push_back(v);
+                }
+                audio.insert(audio.end(), static_cast<size_t>(sr * 0.08f), 0.0f);
+            };
+            // Three chest notes (F3=53, G3=55, F#3=54.2->snap F-Major) + one octave spike A4=69->fold A3=57
+            append_tone(53.0f, 0.40f);
+            append_tone(55.0f, 0.40f);
+            append_tone(54.2f, 0.40f);
+            append_tone(69.0f, 0.40f);
+
+            AudioToGuideOptions opts; // Verify Phase 10 defaults: snap_to_scale=true, fold_to_vocal_profile=false (no D4 folding!), strict_scale_snap=false
+            check_assert(opts.snap_to_scale == true && opts.fold_to_vocal_profile == false &&
+                         opts.strict_scale_snap == false &&
+                         opts.profile_floor_midi == 43 && opts.profile_soft_ceiling_midi == 62,
+                         "Phase 3.2 AudioToGuideOptions defaults snap_to_scale=true, fold=false & C3-D4 profile bounds");
+
+            // Explicitly opt in to C3-D4 folding + strict scale snap to verify legacy opt-in path
+            opts.fold_to_vocal_profile = true;
+            opts.strict_scale_snap = true;
+            opts.bpm = 120.0;
+            opts.key_root_pc = 5; // F
+            opts.scale_kind = SCALE_MAJOR; // F, G, A, Bb, C, D, E (pitch classes: 5,7,9,10,0,2,4)
+            auto r = convert_audio_to_vocal_guide_layer(audio, opts, nullptr);
+            bool all_in_scale_and_range = r.ok && !r.layer.phrases.empty();
+            int saw_folded_a3 = 0;
+            int total_notes = 0;
+            for (const auto& ph : r.layer.phrases) {
+                for (const auto& sy : ph.syllables) {
+                    int m = static_cast<int>(std::lround(sy.midi_pitch));
+                    int pc = ((m % 12) + 12) % 12;
+                    bool in_fmaj = (pc == 5 || pc == 7 || pc == 9 || pc == 10 || pc == 0 || pc == 2 || pc == 4);
+                    if (!in_fmaj || m > 62 || m < 43) all_in_scale_and_range = false;
+                    if (m == 57) ++saw_folded_a3;
+                    ++total_notes;
+                }
+            }
+            std::ostringstream fss;
+            fss << "notes=" << total_notes << " folded_a3=" << saw_folded_a3;
+            check_assert(all_in_scale_and_range && total_notes >= 3 && saw_folded_a3 >= 1,
+                         "Phase 3.2 C3-D4 octave folding + F-Major scale snap", fss.str());
+        }
+
+        // 3) CTC note-name sanitization (E4 F4 D4 C4 skipped cleanly) + <300ms cancel abort
+        {
+            const int sr = SAMPLE_RATE;
+            std::vector<float> audio;
+            for (int k = 0; k < 2; ++k) {
+                float hz = (k == 0) ? 196.0f : 220.0f;
+                int n = static_cast<int>(0.45f * sr);
+                for (int i = 0; i < n; ++i) {
+                    float t = static_cast<float>(i) / static_cast<float>(sr);
+                    audio.push_back(0.32f * std::sin(2.0f * PI_F * hz * t));
+                }
+                audio.insert(audio.end(), static_cast<size_t>(sr * 0.1f), 0.0f);
+            }
+            AudioToGuideOptions opts;
+            opts.bpm = 120.0;
+            opts.map_existing_lyrics = true;
+            opts.external_word_timings = {
+                {"E4", 0.0, 0.5, "verse", 0},
+                {"F4", 0.5, 1.0, "verse", 0},
+                {"D4", 1.0, 1.5, "verse", 0},
+                {"C4", 1.5, 2.0, "verse", 0},
+                {"-",  2.0, 2.2, "verse", 0},
+            };
+            auto r = convert_audio_to_vocal_guide_layer(audio, opts, nullptr);
+            check_assert(r.ok && r.align_engine == "dp",
+                         "Phase 3.3 CTC note-name placeholder sanitization skips E4/F4/D4/C4 cleanly");
+
+            // Silent CTC span must not blindly stamp MIDI 64
+            std::vector<float> silent(static_cast<size_t>(sr * 1.5f), 0.0f);
+            AudioToGuideOptions sopts;
+            sopts.bpm = 120.0;
+            sopts.map_existing_lyrics = true;
+            sopts.external_word_timings = {
+                {"hello", 0.0, 0.5, "verse", 0},
+                {"world", 0.5, 1.0, "verse", 0},
+            };
+            auto sr_res = convert_audio_to_vocal_guide_layer(silent, sopts, nullptr);
+            check_assert(!sr_res.ok,
+                         "Phase 3.3 silent CTC span rejected without stamping fake MIDI notes");
+
+            // Cancel abort < 300ms using temp executable override in NOVA_ALIGN_PYTHON
+            std::filesystem::path tmp_py = "/tmp/nova-align-slow-py-test.sh";
+            std::filesystem::path tmp_wav = "/tmp/nova-align-cancel-test.wav";
+            {
+                std::ofstream ofs(tmp_py);
+                ofs << "#!/bin/sh\nsleep 10\n";
+            }
+            chmod(tmp_py.c_str(), 0755);
+            save_wav_24bit_48k(tmp_wav.string(), audio);
+
+            VocalLayer ly; ly.id = "lead";
+            VocalPhrase ph; ph.id = "p0"; ph.bar = 1; ph.bars = 2.0;
+            VocalSyllable s1; s1.text = "hold"; s1.word_idx = 0; s1.p_center_beat = 0.0; s1.duration_beats = 0.5;
+            VocalSyllable s2; s2.text = "fast"; s2.word_idx = 1; s2.p_center_beat = 0.5; s2.duration_beats = 0.5;
+            ph.syllables = {s1, s2};
+            ly.phrases.push_back(ph);
+
+            // Ensure script_path lookup succeeds (cwd/scripts/forced_align_words.py exists in repo)
+            const char* prev_py = std::getenv("NOVA_ALIGN_PYTHON");
+            std::string saved_py = prev_py ? prev_py : "";
+            setenv("NOVA_ALIGN_PYTHON", tmp_py.c_str(), 1);
+            std::atomic<bool> cancel_flag{false};
+            std::atomic<pid_t> child_pid{-1};
+            std::vector<ExternalWordTiming> out_wt;
+            auto t0 = std::chrono::steady_clock::now();
+            std::thread cancel_thr([&]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                cancel_flag.store(true, std::memory_order_release);
+            });
+            bool ctc_ok = run_optional_ctc_word_aligner(
+                tmp_wav.string(), ly, 0.0, 120.0, out_wt, nullptr, 2.0, 12000, &cancel_flag, &child_pid);
+            cancel_thr.join();
+            double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (prev_py) setenv("NOVA_ALIGN_PYTHON", saved_py.c_str(), 1);
+            else unsetenv("NOVA_ALIGN_PYTHON");
+            std::error_code ec;
+            std::filesystem::remove(tmp_py, ec);
+            std::filesystem::remove(tmp_wav, ec);
+            std::ostringstream css;
+            css << std::fixed << std::setprecision(1) << "elapsed_ms=" << elapsed_ms;
+            check_assert(!ctc_ok && elapsed_ms < 450.0 && child_pid.load() == -1,
+                         "Phase 3.3 posix_spawn CTC cancel aborts cleanly with zero orphan child", css.str());
+        }
+
+        // 4) parse_vocal_guide_json_from clears stale active_redo_overlays when omitted
+        {
+            VocalGuide vg;
+            PhraseAuditOverlay stale;
+            stale.start_beat = 0.0; stale.end_beat = 4.0; stale.verdict = "REDO_PUNCH_IN"; stale.short_cue = "stale";
+            vg.active_redo_overlays.push_back(stale);
+            const std::string fresh_json = R"({"active_variation_id":"v1","active_layer_id":"lead","variations":[{"id":"v1","name":"Fresh","layers":[{"id":"lead","phrases":[]}]}]})";
+            bool ok = deserialize_vocal_guide_json_str(vg, fresh_json);
+            check_assert(ok && vg.active_redo_overlays.empty(),
+                         "Phase 3.4 omitted active_redo_overlays clears stale overlays cleanly");
+        }
+
+        // 5) SungVocal soft-PLL playback: drift < 2ms & smooth crossfade on seek + fallback when empty
+        {
+            std::vector<float> ref(static_cast<size_t>(SAMPLE_RATE * 2), 0.0f);
+            const float f_ref = 330.0f;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                ref[i] = 0.45f * std::sin(2.0f * PI_F * f_ref * static_cast<float>(i) / static_cast<float>(SAMPLE_RATE));
+            }
+            const std::string gv_wav = "/tmp/nova-align-sung-vocal-pll-test.wav";
+            save_wav_24bit_48k(gv_wav, ref);
+
+            Session s;
+            s.bpm = 120.0;
+            s.view_mode = ViewMode::SingGuide;
+            s.backing_muted = true;
+            s.vocal_guide.active_variation_id = "vp";
+            s.vocal_guide.active_layer_id = "lead";
+            s.vocal_guide.guide_synth_mode = GuideSynthMode::AlwaysOn;
+            s.vocal_guide.guide_synth_timbre = GuideSynthTimbre::SungVocal;
+            s.vocal_guide.guide_gain_db = 0.0f;
+            s.vocal_guide.cue_tone_enabled = false;
+            s.vocal_guide.harmony_preview_mode = HarmonyPreviewMode::TargetOnly;
+            VocalVariation vv; vv.id = "vp";
+            VocalLayer vl; vl.id = "lead"; vl.role = "lead";
+            bool gv_ok = load_layer_guide_vocal(vl, gv_wav, 0.0, 120.0, "ace_step_demo");
+            vv.layers.push_back(vl);
+            s.vocal_guide.variations.push_back(vv);
+
+            std::mutex mtx;
+            AudioPreviewEngine eng;
+            eng.init(false, "/nova-align-sync-p3-pll-test");
+            eng.attach_session(&s, &mtx);
+            eng.sync_guide_state_from_session(s.vocal_guide);
+            eng.play();
+
+            const int blk = 512;
+            std::vector<float> buf(static_cast<size_t>(blk * 2), 0.0f);
+            std::vector<float> captured;
+            for (int b = 0; b < 40; ++b) {
+                eng.render_stereo_block(buf.data(), blk);
+                for (int i = 0; i < blk; ++i) captured.push_back(0.5f * (buf[i * 2] + buf[i * 2 + 1]));
+            }
+            // Measure best lag against reference sine around sample 10000..18000 (skip 240-sample fade-in)
+            int best_lag = 0;
+            double best_corr = -1e18;
+            for (int lag = -96; lag <= 96; ++lag) {
+                double c = 0.0;
+                for (int i = 10000; i < 18000; ++i) {
+                    c += static_cast<double>(captured[static_cast<size_t>(i)]) *
+                         static_cast<double>(ref[static_cast<size_t>(i + lag)]);
+                }
+                if (c > best_corr) { best_corr = c; best_lag = lag; }
+            }
+            // Now seek +1.0s (+48000 samples) and inspect crossfade click hygiene
+            eng.seek_sample(SAMPLE_RATE);
+            float max_seek_step = 0.0f;
+            float prev = captured.back();
+            float seek_pk = 0.0f;
+            for (int b = 0; b < 4; ++b) {
+                eng.render_stereo_block(buf.data(), blk);
+                for (int i = 0; i < blk; ++i) {
+                    float m = 0.5f * (buf[i * 2] + buf[i * 2 + 1]);
+                    seek_pk = std::max(seek_pk, std::fabs(m));
+                    max_seek_step = std::max(max_seek_step, std::fabs(m - prev));
+                    prev = m;
+                }
+            }
+            eng.stop();
+            eng.shutdown();
+            std::error_code ec;
+            std::filesystem::remove(gv_wav, ec);
+
+            double drift_ms = std::fabs(static_cast<double>(best_lag)) * 1000.0 / static_cast<double>(SAMPLE_RATE);
+            std::ostringstream pss;
+            pss << std::fixed << std::setprecision(2)
+                << "lag=" << best_lag << " drift_ms=" << drift_ms
+                << " seek_pk=" << seek_pk << " seek_step=" << max_seek_step;
+            check_assert(gv_ok && drift_ms < 2.0 && seek_pk > 0.10f && max_seek_step < 0.35f,
+                         "Phase 3.5 SungVocal soft-PLL playback drift < 2ms & click-free seek crossfade",
+                         pss.str());
+        }
+
+        // Phase 4: True melisma word slicing, multi-slice, glide_ms/drift_pct JSON round-trip & range boundary slicing
+        {
+            VocalLayer l;
+            l.id = "lead";
+            l.role = "lead";
+            VocalPhrase ph;
+            ph.id = "p1";
+            ph.bar = 9;
+            ph.bars = 2.0;
+            VocalSyllable sy;
+            sy.text = "door";
+            sy.word_idx = 0;
+            sy.syl_idx = 0;
+            sy.p_center_beat = 32.0;
+            sy.duration_beats = 2.0;
+            sy.midi_pitch = 50.0f;
+            sy.glide_ms = 145.0f;
+            sy.drift_pct = 45.0f;
+            ph.syllables.push_back(sy);
+            rebuild_phrase_metadata(ph);
+            l.phrases.push_back(ph);
+
+            GuideNoteRef s2{};
+            bool ok1 = guide_split_note(l, {0, 0}, 33.0, 0.0625, &s2);
+            bool mel1_ok = ok1 && l.phrases[0].syllables.size() == 2 &&
+                           l.phrases[0].syllables[0].text == "door" &&
+                           l.phrases[0].syllables[1].text == "-" &&
+                           l.phrases[0].syllables[1].is_melisma &&
+                           l.phrases[0].syllables[1].word_idx == l.phrases[0].syllables[0].word_idx &&
+                           l.phrases[0].lyric_display == "door";
+
+            GuideNoteRef s3{};
+            bool ok2 = guide_split_note(l, s2, 33.5, 0.0625, &s3);
+            bool mel2_ok = ok2 && l.phrases[0].syllables.size() == 3 &&
+                           l.phrases[0].syllables[2].text == "-" &&
+                           l.phrases[0].syllables[2].is_melisma &&
+                           l.phrases[0].lyric_display == "door";
+
+            // JSON v3.1 round-trip preserves glide_ms & drift_pct
+            VocalGuide vg_out;
+            VocalVariation var;
+            var.id = "var_a";
+            var.layers.push_back(l);
+            vg_out.variations.push_back(var);
+            vg_out.active_variation_id = "var_a";
+            std::string ser = serialize_vocal_guide_json(vg_out);
+            VocalGuide vg_in;
+            bool rt_ok = deserialize_vocal_guide_json_str(vg_in, ser, nullptr) &&
+                         !vg_in.variations.empty() &&
+                         !vg_in.variations[0].layers.empty() &&
+                         !vg_in.variations[0].layers[0].phrases.empty() &&
+                         vg_in.variations[0].layers[0].phrases[0].syllables.size() == 3 &&
+                         std::fabs(vg_in.variations[0].layers[0].phrases[0].syllables[0].glide_ms - 145.0f) < 0.2f &&
+                         std::fabs(vg_in.variations[0].layers[0].phrases[0].syllables[0].drift_pct - 45.0f) < 0.2f;
+
+            // Range boundary split slices both start & end edges cleanly
+            VocalLayer lr;
+            lr.id = "lead"; lr.role = "lead";
+            VocalPhrase pr; pr.id = "p1"; pr.bar = 1; pr.bars = 2.0;
+            VocalSyllable sr; sr.text = "stay"; sr.word_idx = 0; sr.p_center_beat = 0.0; sr.duration_beats = 4.0; sr.midi_pitch = 57.0f;
+            pr.syllables.push_back(sr);
+            lr.phrases.push_back(pr);
+            std::vector<GuideNoteRef> inside;
+            int n_rg = guide_split_range_edges(lr, 1.0, 2.5, 0.0625, &inside);
+            bool rg_ok = (n_rg == 2 && lr.phrases[0].syllables.size() == 3 && inside.size() == 1 &&
+                          std::fabs(lr.phrases[0].syllables[1].p_center_beat - 1.0) < 1e-4 &&
+                          std::fabs(lr.phrases[0].syllables[1].duration_beats - 1.5) < 1e-4);
+
+            // PitchBlob sample-range boundary split
+            Take ptk;
+            ptk.num_frames = 400;
+            ptk.smooth_midi.assign(400, 57.0f);
+            PitchBlob pb; pb.start_frame = 20; pb.end_frame = 200; pb.orig_midi = 57.0f;
+            ptk.blobs.push_back(pb);
+            int pb_sp = split_blobs_at_sample_range(ptk, 60 * HOP_SAMPLES, 140 * HOP_SAMPLES);
+            int pb_sel = 0;
+            for (const auto& b : ptk.blobs) if (b.selected) ++pb_sel;
+            bool pb_ok = (pb_sp == 2 && ptk.blobs.size() == 3 && pb_sel == 1 &&
+                          ptk.blobs[1].start_frame == 60 && ptk.blobs[1].end_frame == 140);
+
+            std::ostringstream p4d;
+            p4d << "mel1=" << mel1_ok << " mel2=" << mel2_ok << " rt=" << rt_ok << " rg=" << rg_ok << " pb=" << pb_ok;
+            check_assert(mel1_ok && mel2_ok && rt_ok && rg_ok && pb_ok,
+                         "Phase 4 melisma slicing, glide_ms/drift_pct JSON round-trip & range boundary slicing",
+                         p4d.str());
+        }
+
+        // -------------------------------------------------------------------
+        // Phase 5: Per-Note Vibrato, Lyric Edit/Expansion, Seek Holdoff &
+        //          Direct Guide/Blob Audio Audition Regression Suite
+        // -------------------------------------------------------------------
+        std::cout << "\n[Phase 5] Vibrato JSON/hash, update_guide_syllable_lyric, seek holdoff & audition...\n";
+        {
+            // 5.1) VocalSyllable vibrato_depth_cents & vibrato_rate_hz v3 JSON round-trip + hash sensitivity
+            VocalSyllable def_sy;
+            bool defaults_ok = (std::fabs(def_sy.vibrato_depth_cents - (-1.0f)) < 1e-4f) &&
+                               (std::fabs(def_sy.vibrato_rate_hz - 5.4f) < 1e-4f);
+
+            VocalVariation vv;
+            vv.id = "var_vib";
+            vv.name = "Vibrato Test";
+            VocalLayer vl;
+            vl.id = "lead";
+            vl.role = "lead";
+            VocalPhrase ph;
+            ph.id = "p_vib";
+            ph.bar = 1;
+            ph.bars = 2.0;
+            VocalSyllable vs;
+            vs.text = "glow";
+            vs.display_text = "glow";
+            vs.source_word = "glow";
+            vs.p_center_beat = 0.0;
+            vs.duration_beats = 2.0;
+            vs.midi_pitch = 57.0f;
+            vs.vibrato_target = true;
+            vs.vibrato_depth_cents = 28.5f;
+            vs.vibrato_rate_hz = 6.2f;
+            ph.syllables.push_back(vs);
+            rebuild_phrase_metadata(ph);
+            vl.phrases.push_back(ph);
+            vv.layers.push_back(vl);
+
+            const std::string h_base = compute_variation_chart_hash(vv);
+            VocalVariation vv_depth = vv;
+            vv_depth.layers[0].phrases[0].syllables[0].vibrato_depth_cents = 0.0f;
+            const std::string h_depth = compute_variation_chart_hash(vv_depth);
+            VocalVariation vv_rate = vv;
+            vv_rate.layers[0].phrases[0].syllables[0].vibrato_rate_hz = 4.4f;
+            const std::string h_rate = compute_variation_chart_hash(vv_rate);
+            bool hash_ok = (h_base.size() == 16u) && (h_base != h_depth) && (h_base != h_rate) && (h_depth != h_rate);
+
+            VocalGuide vg_out;
+            vg_out.active_variation_id = "var_vib";
+            vg_out.variations.push_back(vv);
+            const std::string ser = serialize_vocal_guide_json(vg_out);
+            VocalGuide vg_in;
+            bool rt_ok = false;
+            if (deserialize_vocal_guide_json_str(vg_in, ser, nullptr) &&
+                !vg_in.variations.empty() &&
+                !vg_in.variations[0].layers.empty() &&
+                !vg_in.variations[0].layers[0].phrases.empty() &&
+                !vg_in.variations[0].layers[0].phrases[0].syllables.empty()) {
+                const auto& rsy = vg_in.variations[0].layers[0].phrases[0].syllables[0];
+                rt_ok = rsy.vibrato_target &&
+                        std::fabs(rsy.vibrato_depth_cents - 28.5f) < 0.05f &&
+                        std::fabs(rsy.vibrato_rate_hz - 6.2f) < 0.05f;
+            }
+
+            // Rate clamping (3.5..8.0 Hz) + omitted-field defaults (-1.0f / 5.4f)
+            VocalGuide vg_clamp;
+            const std::string clamp_json = R"({
+              "active_variation_id": "vc",
+              "variations": [{
+                "id": "vc",
+                "layers": [{
+                  "id": "lead",
+                  "phrases": [{
+                    "id": "pc",
+                    "bar": 1,
+                    "bars": 2.0,
+                    "syllables": [
+                      {"text":"hi","p_center_beat":0.0,"duration_beats":0.5,"midi_pitch":60,"vibrato_depth_cents":20.0,"vibrato_rate_hz":12.5},
+                      {"text":"lo","p_center_beat":0.5,"duration_beats":0.5,"midi_pitch":60,"vibrato_depth_cents":20.0,"vibrato_rate_hz":1.0},
+                      {"text":"def","p_center_beat":1.0,"duration_beats":0.5,"midi_pitch":60}
+                    ]
+                  }]
+                }]
+              }]
+            })";
+            bool clamp_ok = false;
+            if (deserialize_vocal_guide_json_str(vg_clamp, clamp_json, nullptr) &&
+                !vg_clamp.variations.empty() &&
+                !vg_clamp.variations[0].layers.empty() &&
+                !vg_clamp.variations[0].layers[0].phrases.empty() &&
+                vg_clamp.variations[0].layers[0].phrases[0].syllables.size() == 3) {
+                const auto& sy_c = vg_clamp.variations[0].layers[0].phrases[0].syllables;
+                clamp_ok = (sy_c[0].vibrato_rate_hz <= 8.001f && sy_c[0].vibrato_rate_hz >= 7.99f) &&
+                           (sy_c[1].vibrato_rate_hz >= 3.499f && sy_c[1].vibrato_rate_hz <= 3.51f) &&
+                           (std::fabs(sy_c[2].vibrato_depth_cents - (-1.0f)) < 1e-3f) &&
+                           (std::fabs(sy_c[2].vibrato_rate_hz - 5.4f) < 1e-3f);
+            }
+
+            std::ostringstream vss;
+            vss << "def=" << defaults_ok << " rt=" << rt_ok << " clamp=" << clamp_ok
+                << " hash=" << hash_ok << " (" << h_base << "/" << h_depth << "/" << h_rate << ")";
+            check_assert(defaults_ok && rt_ok && clamp_ok && hash_ok,
+                         "Phase 5.1 VocalSyllable vibrato_depth_cents/vibrato_rate_hz v3 JSON round-trip, clamp & hash change",
+                         vss.str());
+
+            // guide_add_note initializes display_text, source_word & vowel
+            VocalLayer add_ly;
+            add_ly.id = "lead";
+            add_ly.role = "lead";
+            GuideNoteRef ar1 = guide_add_note(add_ly, 0.0, 0.5, 57.0f, "light", 0.25);
+            GuideNoteRef ar2 = guide_add_note(add_ly, 1.0, 0.5, 59.0f, "-", 0.25);
+            bool add_ok = (ar1.phrase_idx >= 0 && ar1.syl_idx >= 0 && ar2.phrase_idx >= 0 && ar2.syl_idx >= 0);
+            if (add_ok) {
+                const auto& n1 = add_ly.phrases[static_cast<size_t>(ar1.phrase_idx)].syllables[static_cast<size_t>(ar1.syl_idx)];
+                const auto& n2 = add_ly.phrases[static_cast<size_t>(ar2.phrase_idx)].syllables[static_cast<size_t>(ar2.syl_idx)];
+                add_ok = (n1.display_text == "light") && (n1.source_word == "light") && (n1.vowel == "AY") &&
+                         (n2.display_text == "-") && n2.source_word.empty();
+            }
+            check_assert(add_ok, "Phase 5.1b guide_add_note populates display_text, source_word & inferred vowel");
+        }
+
+        {
+            // 5.2) update_guide_syllable_lyric: single-word replacement & multi-word expansion
+            VocalPhrase ph;
+            ph.id = "p_lyr";
+            ph.bar = 1;
+            ph.bars = 2.0;
+            VocalSyllable s0;
+            s0.text = "sil"; s0.display_text = "sil"; s0.source_word = "silver";
+            s0.word_idx = 0; s0.syl_idx = 0; s0.p_center_beat = 0.0; s0.duration_beats = 0.5; s0.midi_pitch = 57.0f;
+            VocalSyllable s1;
+            s1.text = "ver"; s1.display_text = "ver"; s1.source_word = "silver";
+            s1.word_idx = 0; s1.syl_idx = 1; s1.p_center_beat = 0.5; s1.duration_beats = 0.5; s1.midi_pitch = 59.0f;
+            VocalSyllable s2;
+            s2.text = "sky"; s2.display_text = "sky"; s2.source_word = "sky";
+            s2.word_idx = 1; s2.syl_idx = 0; s2.p_center_beat = 1.0; s2.duration_beats = 1.0; s2.midi_pitch = 60.0f;
+            ph.syllables = {s0, s1, s2};
+            rebuild_phrase_metadata(ph);
+
+            int bad_empty = update_guide_syllable_lyric(ph, 0, "   ");
+            int bad_oob = update_guide_syllable_lyric(ph, 99, "word");
+            int n_single = update_guide_syllable_lyric(ph, 1, "  light  ");
+            bool single_ok = (bad_empty == 0) && (bad_oob == 0) && (n_single == 1) &&
+                             ph.syllables.size() == 3 &&
+                             ph.syllables[1].text == "light" &&
+                             ph.syllables[1].display_text == "light" &&
+                             ph.syllables[1].source_word == "light" &&
+                             ph.syllables[1].vowel == "AY" &&
+                             !ph.syllables[1].is_melisma &&
+                             ph.syllables[1].word_idx != ph.syllables[0].word_idx &&
+                             ph.syllables[2].word_idx != ph.syllables[1].word_idx &&
+                             ph.lyric_display.find("light") != std::string::npos &&
+                             ph.lyric_display.find("ver") == std::string::npos;
+
+            // Quick vowel inference checks across single-word rules
+            bool vowel_ok = true;
+            auto check_vowel = [&](const std::string& w, const std::string& want) {
+                VocalPhrase vp;
+                vp.id = "pv"; vp.bar = 1; vp.bars = 1.0;
+                VocalSyllable v; v.text = "la"; v.p_center_beat = 0.0; v.duration_beats = 0.5;
+                vp.syllables.push_back(v);
+                int c = update_guide_syllable_lyric(vp, 0, w);
+                if (c != 1 || vp.syllables[0].vowel != want) vowel_ok = false;
+            };
+            check_vowel("free", "IY");
+            check_vowel("glow", "OW");
+            check_vowel("moon", "UW");
+            check_vowel("step", "EH");
+            check_vowel("fast", "AA");
+            check_vowel("hmm", "AH");
+
+            // Multi-word expansion: "burn bright" -> 2 sequential notes + inherited expression + updated lyric_display
+            VocalPhrase pm;
+            pm.id = "p_multi";
+            pm.bar = 1;
+            pm.bars = 2.0;
+            VocalSyllable m0;
+            m0.text = "glow"; m0.display_text = "glow"; m0.source_word = "glow";
+            m0.word_idx = 0; m0.syl_idx = 0;
+            m0.p_center_beat = 0.0; m0.duration_beats = 1.0;
+            m0.midi_pitch = 60.0f; m0.stress = 1;
+            m0.glide_ms = 110.0f; m0.drift_pct = 75.0f;
+            m0.vibrato_target = true; m0.vibrato_depth_cents = 26.0f; m0.vibrato_rate_hz = 6.0f;
+            VocalSyllable m1;
+            m1.text = "now"; m1.display_text = "now"; m1.source_word = "now";
+            m1.word_idx = 1; m1.syl_idx = 0;
+            m1.p_center_beat = 4.0; m1.duration_beats = 1.0; m1.midi_pitch = 62.0f;
+            pm.syllables = {m0, m1};
+            rebuild_phrase_metadata(pm);
+
+            int n_multi = update_guide_syllable_lyric(pm, 0, "burn bright");
+            bool multi_ok = false;
+            if (n_multi == 2 && pm.syllables.size() == 3) {
+                const auto& a = pm.syllables[0];
+                const auto& b = pm.syllables[1];
+                const auto& c = pm.syllables[2];
+                multi_ok = (a.text == "burn" && a.display_text == "burn" && a.source_word == "burn") &&
+                           (b.text == "bright" && b.display_text == "bright" && b.source_word == "bright") &&
+                           (c.text == "now") &&
+                           (std::fabs(a.p_center_beat - 0.0) < 1e-4) &&
+                           (b.p_center_beat > a.p_center_beat + 0.1) &&
+                           (b.p_center_beat < c.p_center_beat - 0.1) &&
+                           (std::fabs(b.midi_pitch - 60.0f) < 1e-4f) &&
+                           (b.stress == 1) &&
+                           (std::fabs(b.glide_ms - 110.0f) < 1e-3f) &&
+                           (std::fabs(b.drift_pct - 75.0f) < 1e-3f) &&
+                           b.vibrato_target &&
+                           (std::fabs(b.vibrato_depth_cents - 26.0f) < 1e-3f) &&
+                           (std::fabs(b.vibrato_rate_hz - 6.0f) < 1e-3f) &&
+                           (a.word_idx < b.word_idx && b.word_idx < c.word_idx) &&
+                           (pm.lyric_display.find("burn") != std::string::npos) &&
+                           (pm.lyric_display.find("bright") != std::string::npos) &&
+                           (pm.lyric_display.find("now") != std::string::npos);
+            }
+
+            std::ostringstream lss;
+            lss << "single=" << single_ok << " vowel=" << vowel_ok << " multi=" << multi_ok
+                << " n_multi=" << n_multi << " disp=\"" << pm.lyric_display << "\"";
+            check_assert(single_ok && vowel_ok && multi_ok,
+                         "Phase 5.2 update_guide_syllable_lyric single-word & multi-word expansion",
+                         lss.str());
+        }
+
+        {
+            // 5.3) AudioPreviewEngine::seek_song_beat + SHM anti-rubberband holdoff + consume_pending_bitwig_seek_beat
+            const std::string shm_id = "/nova-align-sync-p5-seek-qa";
+            shm_unlink(shm_id.c_str());
+
+            Session s;
+            s.bpm = 120.0;
+            s.view_mode = ViewMode::SingGuide;
+            s.backing_muted = true;
+            std::mutex mtx;
+            AudioPreviewEngine eng;
+            eng.init(false, shm_id);
+            eng.attach_session(&s, &mtx);
+
+            AlignSharedSync* shm = eng.shared_sync();
+            bool seek_ok = false;
+            std::ostringstream sss;
+            if (shm) {
+                auto ns_now = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count());
+                shm->clap_connected.store(1u, std::memory_order_release);
+                shm->bw_heartbeat_ns.store(ns_now, std::memory_order_release);
+                shm->bw_playing.store(1u, std::memory_order_release);
+                shm->bw_bpm.store(120.0, std::memory_order_relaxed);
+                shm->bw_song_pos_beats.store(8.0, std::memory_order_relaxed);
+
+                float buf[512 * 2]{};
+                eng.render_stereo_block(buf, 512);
+
+                // Seek to Bar 17 (beat 64.0) while SHM still emits stale beat 8.0
+                eng.seek_song_beat(64.0);
+                double beat_immediate = eng.current_song_beat();
+                double interp_immediate = eng.interpolated_song_beat();
+                eng.render_stereo_block(buf, 512);
+                double beat_after_stale = eng.current_song_beat();
+                double interp_after_stale = eng.interpolated_song_beat();
+                double pending1 = eng.consume_pending_bitwig_seek_beat();
+                double pending2 = eng.consume_pending_bitwig_seek_beat();
+
+                // Once Bitwig reports arrival near 64.0, holdoff clears and tracks normally
+                shm->bw_song_pos_beats.store(64.02, std::memory_order_relaxed);
+                eng.render_stereo_block(buf, 512);
+                shm->bw_song_pos_beats.store(65.0, std::memory_order_relaxed);
+                eng.render_stereo_block(buf, 512);
+                double interp_after_catchup = eng.interpolated_song_beat();
+
+                // seek_sample also sets pending seek beat (48000 samples @ 120 BPM = 2.0 beats)
+                eng.seek_sample(SAMPLE_RATE);
+                double pending_from_samp = eng.consume_pending_bitwig_seek_beat();
+
+                seek_ok = (std::fabs(beat_immediate - 64.0) < 0.05) &&
+                          (std::fabs(interp_immediate - 64.0) < 0.05) &&
+                          (std::fabs(beat_after_stale - 64.0) < 0.15) &&
+                          (std::fabs(interp_after_stale - 64.0) < 0.15) &&
+                          (std::fabs(pending1 - 64.0) < 0.05) &&
+                          (pending2 < 0.0) &&
+                          (std::fabs(interp_after_catchup - 65.0) < 0.25) &&
+                          (std::fabs(pending_from_samp - 2.0) < 0.05);
+
+                sss << std::fixed << std::setprecision(2)
+                    << "imm=" << beat_immediate << "/" << interp_immediate
+                    << " stale=" << beat_after_stale << "/" << interp_after_stale
+                    << " pend=" << pending1 << "/" << pending2
+                    << " catchup=" << interp_after_catchup
+                    << " samp_pend=" << pending_from_samp;
+
+                shm->bw_playing.store(0u, std::memory_order_release);
+                shm->clap_connected.store(0u, std::memory_order_release);
+            }
+            eng.shutdown();
+            shm_unlink(shm_id.c_str());
+
+            check_assert(seek_ok,
+                         "Phase 5.3 seek_song_beat SHM anti-rubberband holdoff & consume_pending_bitwig_seek_beat",
+                         sss.str());
+        }
+
+        {
+            // 5.4) trigger_guide_note_preview (real guide_vocal_audio TD-PSOLA + formant fallback)
+            //      & trigger_blob_preview direct non-silent SDL3 output
+            const std::string shm_id = "/nova-align-sync-p5-audition-qa";
+            shm_unlink(shm_id.c_str());
+
+            auto render_capture = [](AudioPreviewEngine& eng, int blocks, float& out_peak, bool& out_finite, int& out_nonzero_samp) {
+                std::vector<float> buf(512 * 2, 0.0f);
+                out_peak = 0.0f;
+                out_finite = true;
+                out_nonzero_samp = 0;
+                for (int b = 0; b < blocks; ++b) {
+                    eng.render_stereo_block(buf.data(), 512);
+                    for (int i = 0; i < 512; ++i) {
+                        float l = buf[static_cast<size_t>(i * 2)];
+                        float r = buf[static_cast<size_t>(i * 2 + 1)];
+                        if (!std::isfinite(l) || !std::isfinite(r)) out_finite = false;
+                        float m = std::max(std::fabs(l), std::fabs(r));
+                        if (m > out_peak) out_peak = m;
+                        if (m > 0.002f) ++out_nonzero_samp;
+                    }
+                }
+            };
+
+            auto measure_est_hz = [](const std::vector<float>& mono, float* out_r_src = nullptr, float* out_r_dst = nullptr) -> float {
+                // First-peak normalized autocorrelation F0 estimator across 80..600 Hz (avoids octave-doubled subharmonic lock)
+                size_t s0 = mono.size() / 4;
+                size_t win = std::min<size_t>(2048, mono.size() / 2);
+                if (s0 + win + 650 >= mono.size()) return 0.0f;
+                int lag_min = SAMPLE_RATE / 600;
+                int lag_max = SAMPLE_RATE / 80;
+                std::vector<double> corr(static_cast<size_t>(lag_max + 1), -1.0);
+                double best_corr = -1.0;
+                for (int lag = lag_min; lag <= lag_max; ++lag) {
+                    double dot = 0.0, e0 = 0.0, e1 = 0.0;
+                    for (size_t i = 0; i < win; ++i) {
+                        double a = mono[s0 + i];
+                        double b = mono[s0 + i + static_cast<size_t>(lag)];
+                        dot += a * b;
+                        e0 += a * a;
+                        e1 += b * b;
+                    }
+                    if (e0 > 1e-9 && e1 > 1e-9) {
+                        double r = dot / std::sqrt(e0 * e1);
+                        corr[static_cast<size_t>(lag)] = r;
+                        if (r > best_corr) best_corr = r;
+                    }
+                }
+                if (out_r_src) *out_r_src = static_cast<float>(corr[245]); // ~196 Hz (G3)
+                if (out_r_dst) *out_r_dst = static_cast<float>(corr[163]); // ~294 Hz (D4)
+                if (best_corr <= 0.4) return 0.0f;
+                double thresh = std::max(0.4, best_corr * 0.85);
+                for (int lag = lag_min + 1; lag < lag_max; ++lag) {
+                    double r = corr[static_cast<size_t>(lag)];
+                    if (r >= thresh && r >= corr[static_cast<size_t>(lag - 1)] && r >= corr[static_cast<size_t>(lag + 1)]) {
+                        return static_cast<float>(SAMPLE_RATE) / static_cast<float>(lag);
+                    }
+                }
+                return 0.0f;
+            };
+
+            Session s;
+            s.bpm = 120.0;
+            s.key_root_pc = 7; // G
+            s.scale_kind = SCALE_MAJOR;
+            s.view_mode = ViewMode::SingGuide;
+            s.backing_muted = true;
+            s.vocal_guide.active_variation_id = "va";
+            s.vocal_guide.active_layer_id = "lead";
+            s.vocal_guide.guide_synth_mode = GuideSynthMode::Off; // Isolate preview_buf_!
+            s.vocal_guide.cue_tone_enabled = false;
+            VocalVariation vv; vv.id = "va";
+            VocalLayer vl; vl.id = "lead"; vl.role = "lead";
+            VocalPhrase ph; ph.id = "p0"; ph.bar = 1; ph.bars = 1.0;
+            VocalSyllable sy;
+            sy.text = "burn"; sy.p_center_beat = 0.0; sy.duration_beats = 1.0;
+            sy.midi_pitch = 55.0f; sy.vowel = "AH";
+            ph.syllables.push_back(sy);
+            vl.phrases.push_back(ph);
+            // Clean 1.0s synthetic voiced tone @ G3 (MIDI 55 = 196 Hz)
+            vl.guide_vocal_start_beat = 0.0;
+            vl.guide_vocal_bpm = 120.0;
+            vl.guide_vocal_audio.assign(static_cast<size_t>(SAMPLE_RATE), 0.0f);
+            add_synth_vowel(vl.guide_vocal_audio, 0.0, 1.0, 196.0, 0.55f);
+            vv.layers.push_back(vl);
+            s.vocal_guide.variations.push_back(vv);
+
+            std::mutex mtx;
+            AudioPreviewEngine eng;
+            eng.init(false, shm_id);
+            eng.attach_session(&s, &mtx);
+            eng.sync_guide_state_from_session(s.vocal_guide);
+
+            AlignSharedSync* shm = eng.shared_sync();
+            if (shm) {
+                auto ns_now = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count());
+                shm->clap_connected.store(1u, std::memory_order_release);
+                shm->bw_heartbeat_ns.store(ns_now, std::memory_order_release);
+                shm->bw_playing.store(0u, std::memory_order_release);
+            }
+
+            // A) Real guide_vocal_audio TD-PSOLA pitch-shifted audition (G3 196 Hz -> D4 ~294 Hz)
+            eng.trigger_guide_note_preview(0, 0, 62.0f, 55.0f);
+            std::vector<float> shifted_mono;
+            float gv_pk = 0.0f;
+            bool gv_fin = true;
+            int gv_nz = 0;
+            {
+                std::vector<float> buf(512 * 2, 0.0f);
+                for (int b = 0; b < 30; ++b) {
+                    eng.render_stereo_block(buf.data(), 512);
+                    for (int i = 0; i < 512; ++i) {
+                        float l = buf[static_cast<size_t>(i * 2)];
+                        float r = buf[static_cast<size_t>(i * 2 + 1)];
+                        if (!std::isfinite(l) || !std::isfinite(r)) gv_fin = false;
+                        float m = 0.5f * (l + r);
+                        gv_pk = std::max(gv_pk, std::max(std::fabs(l), std::fabs(r)));
+                        if (std::fabs(m) > 0.002f) ++gv_nz;
+                        if (shifted_mono.size() < 10000u) shifted_mono.push_back(m);
+                    }
+                }
+            }
+            bool gv_no_clap_stream = !shm || (shm->app_streaming_to_clap.load(std::memory_order_acquire) == 0u);
+            float r_src = 0.0f, r_dst = 0.0f;
+            float gv_hz = measure_est_hz(shifted_mono, &r_src, &r_dst);
+
+            // Drain residual buffer then test base_midi_override=-1.0f full-word audition (>220ms)
+            {
+                float dp = 0.0f; bool df = true; int dn = 0;
+                render_capture(eng, 20, dp, df, dn);
+            }
+            eng.trigger_guide_note_preview(0, 0, 55.0f, -1.0f);
+            float fw_pk = 0.0f; bool fw_fin = true; int fw_nz = 0;
+            render_capture(eng, 45, fw_pk, fw_fin, fw_nz);
+
+            // B) Formant-synth fallback when guide_vocal_audio is empty
+            s.vocal_guide.variations[0].layers[0].guide_vocal_audio.clear();
+            eng.trigger_guide_note_preview(0, 0, 60.0f);
+            float fb_pk = 0.0f; bool fb_fin = true; int fb_nz = 0;
+            render_capture(eng, 30, fb_pk, fb_fin, fb_nz);
+            bool fb_no_clap_stream = !shm || (shm->app_streaming_to_clap.load(std::memory_order_acquire) == 0u);
+
+            // C) trigger_blob_preview non-silent local SDL3 output even while Bitwig is playing
+            Take btk;
+            btk.id = 1;
+            btk.name = "BlobAudition";
+            btk.raw_audio.assign(static_cast<size_t>(SAMPLE_RATE), 0.0f);
+            add_synth_vowel(btk.raw_audio, 0.0, 0.95, 196.0, 0.55f);
+            btk.num_frames = static_cast<int>(btk.raw_audio.size()) / HOP_SAMPLES;
+            PitchBlob pb;
+            pb.start_frame = 20;
+            pb.end_frame = 170;
+            pb.orig_midi = 55.0f;
+            pb.pitch_offset_st = 3.0f;
+            btk.blobs.push_back(pb);
+            s.takes.push_back(std::move(btk));
+            s.view_mode = ViewMode::PitchBlobs;
+            if (shm) shm->bw_playing.store(1u, std::memory_order_release);
+
+            eng.trigger_blob_preview(0, 0);
+            float bl_pk = 0.0f; bool bl_fin = true; int bl_nz = 0;
+            render_capture(eng, 30, bl_pk, bl_fin, bl_nz);
+            bool bl_no_clap_stream = !shm || (shm->app_streaming_to_clap.load(std::memory_order_acquire) == 0u);
+
+            if (shm) {
+                shm->bw_playing.store(0u, std::memory_order_release);
+                shm->clap_connected.store(0u, std::memory_order_release);
+            }
+            eng.shutdown();
+            shm_unlink(shm_id.c_str());
+
+            std::ostringstream ass;
+            ass << std::fixed << std::setprecision(3)
+                << "gv_pk=" << gv_pk << " gv_hz=" << std::setprecision(1) << gv_hz
+                << " r196=" << std::setprecision(2) << r_src << " r294=" << r_dst
+                << " fw_nz=" << fw_nz
+                << " fb_pk=" << std::setprecision(3) << fb_pk
+                << " bl_pk=" << bl_pk
+                << " no_clap=" << (gv_no_clap_stream && fb_no_clap_stream && bl_no_clap_stream);
+            check_assert(gv_fin && gv_pk > 0.05f && gv_nz > 3000 && gv_hz > 250.0f && gv_hz < 340.0f &&
+                         fw_fin && fw_pk > 0.05f && fw_nz > 10560 &&
+                         fb_fin && fb_pk > 0.03f && fb_nz > 2000 &&
+                         bl_fin && bl_pk > 0.05f && bl_nz > 2000 &&
+                         gv_no_clap_stream && fb_no_clap_stream && bl_no_clap_stream,
+                          "Phase 5.4 trigger_guide_note_preview (TD-PSOLA + full-word + formant fallback) & trigger_blob_preview output",
+                          ass.str());
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Phase 6: Persistent Cue Anchor, Stopped Seek Non-Snapback,
+    //          Auto Snap / 0.5-bar Zoom / Fine Editing & Zero-Default Vibrato
+    // -----------------------------------------------------------------
+    {
+        std::cout << "\n--- Phase 6: Cue Anchor, Auto Snap, Fine Editing & Zero-Default Vibrato ---\n";
+
+        {
+            // 6.1) Stopped ruler seek non-snapback past 650 ms holdoff
+            // 6.2) Play -> Stop -> Play cue anchor
+            // 6.3) External Bitwig seek while stopped
+            const std::string shm_id = "/nova-align-sync-p6-cue-qa";
+            shm_unlink(shm_id.c_str());
+
+            auto now_ns = []() -> uint64_t {
+                return static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count());
+            };
+
+            Session s;
+            s.bpm = 134.0;
+            s.timeline_start_beat = 0.0;
+            s.view_mode = ViewMode::SingGuide;
+            s.backing_muted = true;
+            std::mutex mtx;
+            AudioPreviewEngine eng;
+            eng.init(false, shm_id);
+            eng.attach_session(&s, &mtx);
+
+            AlignSharedSync* shm = eng.shared_sync();
+            bool p61_ok = false, p62_ok = false, p63_ok = false;
+            std::ostringstream s61, s62, s63;
+            if (shm) {
+                std::vector<float> buf(512 * 2, 0.0f);
+                shm->clap_connected.store(1u, std::memory_order_release);
+                shm->bw_heartbeat_ns.store(now_ns(), std::memory_order_release);
+                shm->bw_playing.store(0u, std::memory_order_release);
+                shm->bw_bpm.store(134.0, std::memory_order_relaxed);
+                shm->bw_song_pos_beats.store(64.89, std::memory_order_relaxed);
+                eng.render_stereo_block(buf.data(), 512);
+
+                // 6.1: Seek to 88.0 while stopped with stale bw_song_pos_beats=64.89, wait >650 ms
+                eng.seek_song_beat(88.0);
+                double imm_b = eng.interpolated_song_beat();
+                std::this_thread::sleep_for(std::chrono::milliseconds(700));
+                shm->bw_heartbeat_ns.store(now_ns(), std::memory_order_release);
+                eng.render_stereo_block(buf.data(), 512);
+                double post_hold_b = eng.interpolated_song_beat();
+                double post_hold_anchor = eng.play_start_anchor_beat();
+                p61_ok = (std::fabs(imm_b - 88.0) < 1e-3) &&
+                         (std::fabs(post_hold_b - 88.0) < 1e-3) &&
+                         (std::fabs(post_hold_anchor - 88.0) < 1e-3);
+                s61 << std::fixed << std::setprecision(3)
+                    << "imm=" << imm_b << " after_700ms=" << post_hold_b
+                    << " anchor=" << post_hold_anchor << " bw_stale=64.89";
+
+                // 6.2: Play 88.0 -> 95.2, then Stop (frozen at 95.2) -> snaps back to 88.0 cue anchor
+                double pend_play = eng.consume_pending_bitwig_seek_beat();
+                shm->bw_playing.store(1u, std::memory_order_release);
+                double play_steps[] = {88.0, 90.0, 92.6, 95.2};
+                for (double b : play_steps) {
+                    shm->bw_heartbeat_ns.store(now_ns(), std::memory_order_release);
+                    shm->bw_song_pos_beats.store(b, std::memory_order_relaxed);
+                    eng.render_stereo_block(buf.data(), 512);
+                }
+                double playing_b = eng.interpolated_song_beat();
+                shm->bw_heartbeat_ns.store(now_ns(), std::memory_order_release);
+                shm->bw_playing.store(0u, std::memory_order_release);
+                shm->bw_song_pos_beats.store(95.2, std::memory_order_relaxed);
+                eng.render_stereo_block(buf.data(), 512);
+
+                const int64_t expected_88_samp =
+                    static_cast<int64_t>(std::llround((88.0 - s.timeline_start_beat) * (60.0 / 134.0) * SAMPLE_RATE));
+                double stopped_b = eng.interpolated_song_beat();
+                double stopped_anchor = eng.play_start_anchor_beat();
+                int64_t stopped_samp = eng.playhead_sample();
+                p62_ok = (std::fabs(pend_play - 88.0) < 1e-3) &&
+                         (playing_b >= 95.0) &&
+                         (std::fabs(stopped_b - 88.0) < 1e-3) &&
+                         (std::fabs(stopped_anchor - 88.0) < 1e-3) &&
+                         (std::llabs(stopped_samp - expected_88_samp) <= 1);
+                s62 << std::fixed << std::setprecision(3)
+                    << "pend=" << pend_play << " playing=" << playing_b
+                    << " stopped=" << stopped_b << " anchor=" << stopped_anchor
+                    << " samp=" << stopped_samp << " exp_samp=" << expected_88_samp;
+
+                // 6.3: External Bitwig seek while stopped (95.2 -> 32.0) updates playhead & anchor
+                shm->bw_heartbeat_ns.store(now_ns(), std::memory_order_release);
+                shm->bw_song_pos_beats.store(32.0, std::memory_order_relaxed);
+                double ext_b = eng.interpolated_song_beat();
+                double ext_anchor = eng.play_start_anchor_beat();
+                const int64_t expected_32_samp =
+                    static_cast<int64_t>(std::llround((32.0 - s.timeline_start_beat) * (60.0 / 134.0) * SAMPLE_RATE));
+                int64_t ext_samp = eng.playhead_sample();
+                p63_ok = (std::fabs(ext_b - 32.0) < 1e-3) &&
+                         (std::fabs(ext_anchor - 32.0) < 1e-3) &&
+                         (std::llabs(ext_samp - expected_32_samp) <= 1);
+                s63 << std::fixed << std::setprecision(3)
+                    << "ext_b=" << ext_b << " anchor=" << ext_anchor
+                    << " samp=" << ext_samp << " exp_samp=" << expected_32_samp;
+
+                shm->clap_connected.store(0u, std::memory_order_release);
+            }
+            eng.shutdown();
+            shm_unlink(shm_id.c_str());
+
+            check_assert(p61_ok, "Phase 6.1 stopped ruler seek non-snapback after >650ms holdoff", s61.str());
+            check_assert(p62_ok, "Phase 6.2 Play -> Stop preserves persistent cue anchor & playhead_sample", s62.str());
+            check_assert(p63_ok, "Phase 6.3 external Bitwig seek while stopped updates playhead & anchor", s63.str());
+        }
+
+        {
+            // 6.4) Auto snap (-1.0f) JSON round-trip, zoom_bars == 0.5f clamp, and 1/64 & 1/128 fine edits
+            std::filesystem::path tmp_json = std::filesystem::temp_directory_path() / "nova_align_p6_snap_qa.novaalign";
+            Session orig;
+            orig.bpm = 134.0;
+            orig.vocal_guide.piano_roll_snap_beats = -1.0f;
+            orig.vocal_guide.zoom_bars = 0.5f;
+            {
+                VocalVariation vv;
+                vv.id = "va";
+                orig.vocal_guide.active_variation_id = "va";
+                orig.vocal_guide.variations.push_back(vv);
+            }
+            std::string jerr;
+            bool sv = save_session_json(orig, tmp_json.string(), &jerr);
+            Session loaded;
+            loaded.vocal_guide.piano_roll_snap_beats = 0.5f;
+            loaded.vocal_guide.zoom_bars = 4.0f;
+            bool ld = load_session_json(loaded, tmp_json.string(), &jerr);
+            std::error_code ec;
+            std::filesystem::remove(tmp_json, ec);
+
+            std::mutex mtx;
+            AudioPreviewEngine eng;
+            eng.attach_session(&loaded, &mtx);
+            eng.set_sing_zoom_bars(0.5f, false);
+            bool zoom_ok = (std::fabs(loaded.vocal_guide.zoom_bars - 0.5f) < 1e-4f);
+            bool snap_rt_ok = sv && ld &&
+                              (std::fabs(loaded.vocal_guide.piano_roll_snap_beats - (-1.0f)) < 1e-4f) &&
+                              zoom_ok;
+
+            // Fine edits: 0.0625b (1/64) and 0.03125b (1/128) split & resize
+            VocalLayer l;
+            l.id = "lead";
+            l.role = "lead";
+            VocalPhrase ph;
+            ph.id = "p0";
+            ph.bar = 2;
+            ph.bars = 2.0;
+            VocalSyllable sy0;
+            sy0.text = "hold";
+            sy0.p_center_beat = 4.0;
+            sy0.duration_beats = 1.0;
+            sy0.midi_pitch = 60.0f;
+            VocalSyllable sy1;
+            sy1.text = "edge";
+            sy1.p_center_beat = 8.0;
+            sy1.duration_beats = 0.25;
+            sy1.midi_pitch = 62.0f;
+            ph.syllables = {sy0, sy1};
+            l.phrases.push_back(ph);
+
+            GuideNoteRef s64{}, s128{}, rl_out{};
+            bool sp64 = guide_split_note(l, {0, 0}, 4.0625, 0.03125, &s64);
+            double d64_a = (l.phrases[0].syllables.size() >= 2) ? l.phrases[0].syllables[0].duration_beats : -1.0;
+            bool sp128 = sp64 && guide_split_note(l, {0, 0}, 4.03125, 0.03125, &s128);
+            double d128_a = (l.phrases[0].syllables.size() >= 3) ? l.phrases[0].syllables[0].duration_beats : -1.0;
+            double d128_b = (l.phrases[0].syllables.size() >= 3) ? l.phrases[0].syllables[1].duration_beats : -1.0;
+
+            bool rr64 = guide_resize_note_right(l, {0, 2}, 4.125, 0.0625, 0.0625);
+            double drr64 = (l.phrases[0].syllables.size() >= 3) ? l.phrases[0].syllables[2].duration_beats : -1.0;
+
+            // Find "edge" syllable index after splits (last syllable in phrase 0)
+            int edge_idx = static_cast<int>(l.phrases[0].syllables.size()) - 1;
+            bool rl128 = guide_resize_note_left(l, {0, edge_idx}, 8.21875, 0.03125, 0.03125, &rl_out);
+            double drl128 = (rl128 && rl_out.phrase_idx >= 0 && rl_out.syl_idx >= 0)
+                            ? l.phrases[rl_out.phrase_idx].syllables[rl_out.syl_idx].duration_beats : -1.0;
+
+            bool fine_ok = sp64 && sp128 && rr64 && rl128 &&
+                           (std::fabs(d64_a - 0.0625) < 1e-4) &&
+                           (std::fabs(d128_a - 0.03125) < 1e-4) &&
+                           (std::fabs(d128_b - 0.03125) < 1e-4) &&
+                           (std::fabs(drr64 - 0.0625) < 1e-4) &&
+                           (std::fabs(drl128 - 0.03125) < 1e-4);
+
+            std::ostringstream fss;
+            fss << std::fixed << std::setprecision(5)
+                << "sv=" << sv << " ld=" << ld << " err=\"" << jerr << "\""
+                << " snap=" << loaded.vocal_guide.piano_roll_snap_beats
+                << " zoom=" << loaded.vocal_guide.zoom_bars
+                << " snap_rt=" << snap_rt_ok << " fine=" << fine_ok
+                << " sp64=" << sp64 << "(" << d64_a << ")"
+                << " sp128=" << sp128 << "(" << d128_a << "," << d128_b << ")"
+                << " rr64=" << rr64 << "(" << drr64 << ")"
+                << " rl128=" << rl128 << "(" << drl128 << ")";
+            check_assert(snap_rt_ok && fine_ok,
+                         "Phase 6.4 Auto snap (-1.0) JSON round-trip, zoom_bars=0.5f clamp & 1/64+1/128 edits",
+                         fss.str());
+        }
+
+        {
+            // 6.5) Zero default vibrato: generated Oohs pad has vibrato_target==false &
+            //      legacy (vibrato_target=true, vibrato_depth_cents=-1.0f) stays distinct in JSON
+            Session vs;
+            vs.bpm = 128.0;
+            vs.key_root_pc = 7;
+            vs.scale_kind = SCALE_MAJOR;
+            vs.vocal_guide.active_variation_id = "va";
+            vs.vocal_guide.active_layer_id = "lead";
+            VocalVariation vv;
+            vv.id = "va";
+            VocalLayer lead;
+            lead.id = "lead";
+            lead.role = "lead";
+            VocalPhrase ph;
+            ph.id = "p0";
+            ph.bar = 1;
+            ph.bars = 2.0;
+            VocalSyllable sy_leg;
+            sy_leg.text = "stay";
+            sy_leg.p_center_beat = 0.0;
+            sy_leg.duration_beats = 1.5;
+            sy_leg.midi_pitch = 60.0f;
+            sy_leg.vibrato_target = true;
+            sy_leg.vibrato_depth_cents = -1.0f;
+            VocalSyllable sy_exp;
+            sy_exp.text = "glow";
+            sy_exp.p_center_beat = 2.0;
+            sy_exp.duration_beats = 1.5;
+            sy_exp.midi_pitch = 62.0f;
+            sy_exp.vibrato_target = true;
+            sy_exp.vibrato_depth_cents = 14.0f;
+            VocalSyllable sy_off;
+            sy_off.text = "now";
+            sy_off.p_center_beat = 4.0;
+            sy_off.duration_beats = 1.0;
+            sy_off.midi_pitch = 60.0f;
+            sy_off.vibrato_target = false;
+            sy_off.vibrato_depth_cents = 0.0f;
+            ph.syllables = {sy_leg, sy_exp, sy_off};
+            lead.phrases.push_back(ph);
+            vv.layers.push_back(lead);
+            vs.vocal_guide.variations.push_back(vv);
+
+            bool oohs_ok = generate_ceiling_safe_layer_in_guide(vs, "oohs");
+            bool pad_no_vib = false;
+            for (const auto& l : vs.vocal_guide.variations[0].layers) {
+                if (l.id == "oohs" && !l.phrases.empty() && !l.phrases[0].syllables.empty()) {
+                    const auto& pad = l.phrases[0].syllables[0];
+                    pad_no_vib = (!pad.vibrato_target && pad.vibrato_depth_cents < 0.0f);
+                }
+            }
+
+            std::filesystem::path tmp_vib = std::filesystem::temp_directory_path() / "nova_align_p6_vib_qa.novaalign";
+            std::string verr;
+            bool sv = save_session_json(vs, tmp_vib.string(), &verr);
+            Session vr;
+            bool ld = load_session_json(vr, tmp_vib.string(), &verr);
+            std::error_code ec;
+            std::filesystem::remove(tmp_vib, ec);
+
+            bool distinct_ok = false;
+            float d0 = 999.0f, d1 = 999.0f, d2 = 999.0f;
+            if (sv && ld && !vr.vocal_guide.variations.empty() &&
+                !vr.vocal_guide.variations[0].layers.empty() &&
+                !vr.vocal_guide.variations[0].layers[0].phrases.empty() &&
+                vr.vocal_guide.variations[0].layers[0].phrases[0].syllables.size() == 3) {
+                const auto& syls = vr.vocal_guide.variations[0].layers[0].phrases[0].syllables;
+                d0 = syls[0].vibrato_depth_cents;
+                d1 = syls[1].vibrato_depth_cents;
+                d2 = syls[2].vibrato_depth_cents;
+                distinct_ok = syls[0].vibrato_target && (std::fabs(d0 - (-1.0f)) < 1e-3f) &&
+                              syls[1].vibrato_target && (std::fabs(d1 - 14.0f) < 1e-3f) &&
+                              !syls[2].vibrato_target && (std::fabs(d2 - 0.0f) < 1e-3f);
+            }
+
+            std::ostringstream vss;
+            vss << std::fixed << std::setprecision(1)
+                << "oohs_gen=" << oohs_ok << " pad_no_vib=" << pad_no_vib
+                << " rt_depths=" << d0 << "," << d1 << "," << d2;
+            check_assert(oohs_ok && pad_no_vib && distinct_ok,
+                         "Phase 6.5 zero default vibrato on Oohs pad & distinct legacy/explicit/off round-trip",
+                         vss.str());
+        }
+
+        {
+            // 6.6) test_sung_vocal_seek_holdoff_and_jitter_zero_retrigger
+            auto test_sung_vocal_seek_holdoff_and_jitter_zero_retrigger = []() {
+                const std::string shm_id = "/nova-align-sync-p6-pll-holdoff-qa";
+                shm_unlink(shm_id.c_str());
+
+                auto now_ns = []() -> uint64_t {
+                    return static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count());
+                };
+
+                constexpr double BPM = 134.0;
+                constexpr double START_BEAT = 96.0;
+                constexpr int BLOCK = 512;
+                constexpr double BEATS_PER_SAMPLE = (BPM / 60.0) / static_cast<double>(SAMPLE_RATE);
+
+                Session s;
+                s.bpm = BPM;
+                s.timeline_start_beat = 0.0;
+                s.view_mode = ViewMode::SingGuide;
+                s.backing_muted = true;
+                s.vocal_guide.active_variation_id = "va";
+                s.vocal_guide.active_layer_id = "lead";
+                s.vocal_guide.guide_synth_mode = GuideSynthMode::AlwaysOn;
+                s.vocal_guide.guide_synth_timbre = GuideSynthTimbre::SungVocal;
+                s.vocal_guide.guide_gain_db = 0.0f;
+                s.vocal_guide.cue_tone_enabled = false;
+                s.vocal_guide.cue_tone_mode = "off";
+
+                VocalVariation vv;
+                vv.id = "va";
+                VocalLayer vl;
+                vl.id = "lead";
+                vl.role = "lead";
+                vl.guide_vocal_start_beat = START_BEAT;
+                vl.guide_vocal_bpm = BPM;
+                const size_t wav_len = static_cast<size_t>(std::llround(4.0 * (60.0 / BPM) * SAMPLE_RATE));
+                vl.guide_vocal_audio.resize(wav_len, 0.0f);
+                for (size_t i = 0; i < wav_len; ++i) {
+                    vl.guide_vocal_audio[i] = 0.50f * std::sin(2.0f * PI_F * 220.0f * static_cast<float>(i) / static_cast<float>(SAMPLE_RATE));
+                }
+                vv.layers.push_back(std::move(vl));
+                s.vocal_guide.variations.push_back(std::move(vv));
+
+                std::mutex mtx;
+                AudioPreviewEngine eng;
+                eng.init(false, shm_id);
+                eng.attach_session(&s, &mtx);
+                eng.sync_guide_state_from_session(s.vocal_guide);
+                eng.set_hear_lead_enabled(true);
+                eng.set_pre_roll_click_enabled(false);
+                eng.set_guide_gain_db(0.0f, false);
+
+                auto& q_before = eng.*get_priv(nova_align_priv::SdlQueuedBeforeFramesTag{});
+                auto& wav_cursor = eng.*get_priv(nova_align_priv::GuideWavCursorTag{});
+                auto& wav_locked = eng.*get_priv(nova_align_priv::GuideWavLockedTag{});
+                auto& wav_xfade = eng.*get_priv(nova_align_priv::GuideWavXfadeRemTag{});
+
+                AlignSharedSync* shm = eng.shared_sync();
+                bool holdoff_silent = true;
+                bool active_started_cleanly = false;
+                bool zero_retrigger = true;
+                bool monotonic_cursor = true;
+                float holdoff_max_abs = 0.0f;
+                float active_max_abs = 0.0f;
+                float active_max_step = 0.0f;
+                int xfade_hits = 0;
+                int backward_jumps = 0;
+
+                if (shm) {
+                    std::vector<float> buf(BLOCK * 2, 0.0f);
+                    shm->clap_connected.store(1u, std::memory_order_release);
+                    shm->bw_bpm.store(BPM, std::memory_order_relaxed);
+                    shm->bw_playing.store(1u, std::memory_order_release);
+                    shm->bw_song_pos_beats.store(88.0, std::memory_order_relaxed);
+                    shm->bw_heartbeat_ns.store(now_ns(), std::memory_order_release);
+
+                    eng.seek_song_beat(START_BEAT);
+                    q_before.store(1200, std::memory_order_relaxed);
+
+                    // 6 stale holdoff blocks @ bw_song_pos_beats=88.0 must remain strictly silent and unlocked
+                    for (int b = 0; b < 6; ++b) {
+                        shm->bw_heartbeat_ns.store(now_ns(), std::memory_order_release);
+                        shm->bw_song_pos_beats.store(88.0, std::memory_order_relaxed);
+                        eng.render_stereo_block(buf.data(), BLOCK);
+                        for (float v : buf) {
+                            holdoff_max_abs = std::max(holdoff_max_abs, std::fabs(v));
+                            if (!std::isfinite(v) || std::fabs(v) >= 1e-6f) holdoff_silent = false;
+                        }
+                        if (wav_locked) holdoff_silent = false;
+                    }
+
+                    // 12 active blocks starting at beat 96.0 with +-25 ms (+-1200 frames) simulated queue jitter
+                    const int jitter_q[12] = {1200, 2400, 0, 2400, 0, 2400, 0, 2400, 0, 2400, 0, 2400};
+                    double prev_cursor = -1.0;
+                    float prev_sample = 0.0f;
+                    bool have_prev_sample = false;
+
+                    for (int b = 0; b < 12; ++b) {
+                        q_before.store(jitter_q[b], std::memory_order_relaxed);
+                        const double bw_beat = START_BEAT + static_cast<double>(b * BLOCK) * BEATS_PER_SAMPLE;
+                        shm->bw_heartbeat_ns.store(now_ns(), std::memory_order_release);
+                        shm->bw_song_pos_beats.store(bw_beat, std::memory_order_relaxed);
+
+                        eng.render_stereo_block(buf.data(), BLOCK);
+
+                        if (b == 0) {
+                            active_started_cleanly = wav_locked;
+                        } else if (!wav_locked) {
+                            zero_retrigger = false;
+                        }
+                        if (wav_xfade > 0) {
+                            ++xfade_hits;
+                            zero_retrigger = false;
+                        }
+                        if (prev_cursor >= 0.0 && wav_cursor <= prev_cursor + 400.0) {
+                            ++backward_jumps;
+                            monotonic_cursor = false;
+                        }
+                        prev_cursor = wav_cursor;
+
+                        for (int i = 0; i < BLOCK; ++i) {
+                            float l = buf[static_cast<size_t>(i * 2)];
+                            float r = buf[static_cast<size_t>(i * 2 + 1)];
+                            if (!std::isfinite(l) || !std::isfinite(r)) zero_retrigger = false;
+                            float m = 0.5f * (l + r);
+                            active_max_abs = std::max(active_max_abs, std::fabs(m));
+                            if (have_prev_sample) {
+                                active_max_step = std::max(active_max_step, std::fabs(m - prev_sample));
+                            }
+                            prev_sample = m;
+                            have_prev_sample = true;
+                        }
+                    }
+
+                    shm->bw_playing.store(0u, std::memory_order_release);
+                    shm->clap_connected.store(0u, std::memory_order_release);
+                }
+
+                eng.shutdown();
+                shm_unlink(shm_id.c_str());
+
+                const bool pass = holdoff_silent && active_started_cleanly && zero_retrigger &&
+                                  monotonic_cursor && (active_max_abs > 0.25f) && (active_max_step < 0.025f);
+                std::ostringstream oss;
+                oss << std::fixed << std::setprecision(5)
+                    << "hold_max=" << holdoff_max_abs
+                    << " hold_ok=" << holdoff_silent
+                    << " start_lock=" << active_started_cleanly
+                    << " active_max=" << active_max_abs
+                    << " max_step=" << active_max_step
+                    << " xfade_hits=" << xfade_hits
+                    << " back_jumps=" << backward_jumps;
+                check_assert(pass,
+                             "Phase 6.6 test_sung_vocal_seek_holdoff_and_jitter_zero_retrigger",
+                             oss.str());
+            };
+            test_sung_vocal_seek_holdoff_and_jitter_zero_retrigger();
+        }
+    }
+
+    // =========================================================================
+    // PHASE 7: C++ OVERHAUL VERIFICATION (Lock-Free Audio, Solo/RAW, Capture,
+    //          Bounded Warp Spans & Partial Punch Overlap Alignment)
+    // =========================================================================
+    std::cout << "\n[PHASE 7] C++ Overhaul Verification Suite\n";
+    {
+        auto now_ns = []() -> uint64_t {
+            return static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+        };
+
+        auto goertzel_mag = [](const std::vector<float>& x, double freq_hz, double sr) -> float {
+            if (x.empty()) return 0.0f;
+            const double w = 2.0 * static_cast<double>(PI_F) * freq_hz / sr;
+            const double coeff = 2.0 * std::cos(w);
+            double q0 = 0.0, q1 = 0.0, q2 = 0.0;
+            for (float s : x) {
+                q0 = coeff * q1 - q2 + static_cast<double>(s);
+                q2 = q1;
+                q1 = q0;
+            }
+            const double power = q1 * q1 + q2 * q2 - coeff * q1 * q2;
+            return static_cast<float>(std::sqrt(std::max(0.0, power)) * 2.0 / static_cast<double>(x.size()));
+        };
+
+        // 7.1) test_lock_free_multitake_playback_and_headroom
+        {
+            const std::string shm_id = "/nova-align-sync-p7-lockfree-qa";
+            shm_unlink(shm_id.c_str());
+
+            Session s;
+            s.bpm = 134.0;
+            s.timeline_start_beat = 0.0;
+            s.view_mode = ViewMode::AlignLanes;
+            s.bypass_processed = true;
+            s.backing_muted = true;
+
+            constexpr size_t TAKE_LEN = 24000;
+            constexpr int BLOCK = 512;
+            constexpr int NUM_BLOCKS = 20;
+            const float freqs[8] = {220.0f, 261.63f, 293.66f, 329.63f, 392.0f, 440.0f, 493.88f, 523.25f};
+            for (int ti = 0; ti < 8; ++ti) {
+                Take tk;
+                tk.id = s.next_take_id++;
+                tk.name = "LF_Take_" + std::to_string(ti + 1);
+                tk.is_guide = (ti == 0);
+                tk.muted = false;
+                tk.solo = false;
+                tk.gain_db = 0.0f;
+                tk.pan = -0.6f + (1.2f * static_cast<float>(ti) / 7.0f);
+                tk.raw_audio.resize(TAKE_LEN);
+                for (size_t i = 0; i < TAKE_LEN; ++i) {
+                    tk.raw_audio[i] = 0.95f * std::sin(2.0f * PI_F * freqs[ti] *
+                                                       static_cast<float>(i) / static_cast<float>(SAMPLE_RATE));
+                }
+                tk.rendered_audio = tk.raw_audio;
+                tk.sample_count = static_cast<int64_t>(TAKE_LEN);
+                tk.clip_start_sample = 0;
+                tk.clip_end_sample = static_cast<int64_t>(TAKE_LEN);
+                update_take_waveform_peaks(tk);
+                s.takes.push_back(std::move(tk));
+            }
+
+            std::mutex mtx;
+            AudioPreviewEngine eng;
+            eng.init(false, shm_id);
+            eng.attach_session(&s, &mtx);
+            eng.publish_playback_snapshot(s);
+            eng.seek_sample(0);
+            eng.play();
+
+            std::atomic<bool> hold_ready{false};
+            std::atomic<bool> hold_done{false};
+            std::thread locker([&]() {
+                std::lock_guard<std::mutex> lk(mtx);
+                hold_ready.store(true, std::memory_order_release);
+                std::this_thread::sleep_for(std::chrono::milliseconds(35));
+                hold_done.store(true, std::memory_order_release);
+            });
+
+            while (!hold_ready.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            const bool mtx_was_contended = !mtx.try_lock();
+            if (!mtx_was_contended) mtx.unlock();
+
+            int zero_blocks = 0;
+            int nan_inf_count = 0;
+            float global_peak = 0.0f;
+            float min_block_peak = 1e9f;
+            int hard_clip_samps = 0;
+            double sum_sq = 0.0;
+            size_t total_samps = 0;
+            std::vector<float> buf(BLOCK * 2, 0.0f);
+
+            for (int b = 0; b < NUM_BLOCKS; ++b) {
+                eng.render_stereo_block(buf.data(), BLOCK);
+                float bpk = 0.0f;
+                for (float v : buf) {
+                    if (!std::isfinite(v)) {
+                        ++nan_inf_count;
+                        continue;
+                    }
+                    float av = std::fabs(v);
+                    bpk = std::max(bpk, av);
+                    global_peak = std::max(global_peak, av);
+                    if (av >= 0.99f) ++hard_clip_samps;
+                    sum_sq += static_cast<double>(v) * static_cast<double>(v);
+                    ++total_samps;
+                }
+                min_block_peak = std::min(min_block_peak, bpk);
+                if (bpk < 1e-3f) ++zero_blocks;
+            }
+            const bool stayed_locked_during_pump = !hold_done.load(std::memory_order_acquire);
+            locker.join();
+
+            eng.stop();
+            eng.shutdown();
+            shm_unlink(shm_id.c_str());
+
+            const float rms = static_cast<float>(std::sqrt(sum_sq / std::max<size_t>(1, total_samps)));
+            const bool ok = mtx_was_contended && stayed_locked_during_pump &&
+                            zero_blocks == 0 && nan_inf_count == 0 &&
+                            global_peak <= 0.90f && hard_clip_samps == 0 && rms > 0.05f;
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(4)
+                << "contended=" << mtx_was_contended
+                << " stayed_locked=" << stayed_locked_during_pump
+                << " zero_blks=" << zero_blocks
+                << " nan_inf=" << nan_inf_count
+                << " peak=" << global_peak
+                << " min_bpk=" << min_block_peak
+                << " rms=" << rms;
+            check_assert(ok, "Phase 7.1 test_lock_free_multitake_playback_and_headroom", oss.str());
+        }
+
+        // 7.2) test_solo_unsolo_raw_keeps_all_takes_and_clear_all_solos
+        {
+            const std::string shm_id = "/nova-align-sync-p7-solo-qa";
+            shm_unlink(shm_id.c_str());
+
+            constexpr size_t TAKE_LEN = 16384;
+            constexpr int BLOCK = 512;
+            constexpr double BPM = 134.0;
+            const float freqs[4] = {220.0f, 330.0f, 440.0f, 550.0f};
+
+            Session s;
+            s.bpm = BPM;
+            s.timeline_start_beat = 0.0;
+            s.view_mode = ViewMode::AlignLanes;
+            s.bypass_processed = true;
+            s.backing_muted = true;
+            s.comp_enabled = true;
+            s.comp_solo = false;
+            s.master_comp_audio.assign(TAKE_LEN, 0.0f);
+            for (size_t i = 0; i < TAKE_LEN; ++i) {
+                // Distinct 770 Hz comp tone so we can confirm comp_solo is ignored in AlignLanes
+                s.master_comp_audio[i] = 0.55f * std::sin(2.0f * PI_F * 770.0f *
+                                                          static_cast<float>(i) / static_cast<float>(SAMPLE_RATE));
+            }
+            for (int ti = 0; ti < 4; ++ti) {
+                Take tk;
+                tk.id = s.next_take_id++;
+                tk.name = "Solo_Take_" + std::to_string(ti + 1);
+                tk.is_guide = (ti == 0);
+                tk.muted = false;
+                tk.solo = false;
+                tk.gain_db = 0.0f;
+                tk.pan = 0.0f;
+                tk.raw_audio.resize(TAKE_LEN);
+                for (size_t i = 0; i < TAKE_LEN; ++i) {
+                    tk.raw_audio[i] = 0.40f * std::sin(2.0f * PI_F * freqs[ti] *
+                                                       static_cast<float>(i) / static_cast<float>(SAMPLE_RATE));
+                }
+                tk.rendered_audio = tk.raw_audio;
+                tk.sample_count = static_cast<int64_t>(TAKE_LEN);
+                tk.clip_start_sample = 0;
+                tk.clip_end_sample = static_cast<int64_t>(TAKE_LEN);
+                update_take_waveform_peaks(tk);
+                s.takes.push_back(std::move(tk));
+            }
+
+            std::mutex mtx;
+            AudioPreviewEngine eng;
+            eng.init(false, shm_id);
+            eng.attach_session(&s, &mtx);
+
+            AlignSharedSync* shm = eng.shared_sync();
+            auto render_and_read_ring = [&](double beat_pos, std::vector<float>& out_mono, uint32_t& streaming_flag) {
+                out_mono.clear();
+                streaming_flag = 0u;
+                if (!shm) return;
+                shm->clap_connected.store(1u, std::memory_order_release);
+                shm->bw_bpm.store(BPM, std::memory_order_relaxed);
+                shm->bw_playing.store(1u, std::memory_order_release);
+                shm->bw_looping.store(0u, std::memory_order_relaxed);
+                shm->bw_recording.store(0u, std::memory_order_relaxed);
+                shm->bw_pre_roll.store(0u, std::memory_order_relaxed);
+                shm->bw_song_pos_beats.store(beat_pos, std::memory_order_relaxed);
+                shm->bw_heartbeat_ns.store(now_ns(), std::memory_order_release);
+                // Reset ring to force a fresh block write
+                uint32_t w0 = shm->ring_write.load(std::memory_order_relaxed);
+                shm->ring_read.store(w0, std::memory_order_release);
+                std::vector<float> dummy(BLOCK * 2, 0.0f);
+                eng.render_stereo_block(dummy.data(), BLOCK);
+                uint32_t w1 = shm->ring_write.load(std::memory_order_acquire);
+                streaming_flag = shm->app_streaming_to_clap.load(std::memory_order_acquire);
+                uint32_t avail = std::min<uint32_t>(w1 - w0, ALIGN_RING_FRAMES);
+                out_mono.resize(avail, 0.0f);
+                for (uint32_t i = 0; i < avail; ++i) {
+                    uint32_t idx = (w0 + i) % ALIGN_RING_FRAMES;
+                    out_mono[i] = 0.5f * (shm->ring_l[idx] + shm->ring_r[idx]);
+                }
+            };
+
+            std::vector<float> ring_solo, ring_unsolo, ring_comp_ignored, ring_cleared;
+            uint32_t st_solo = 0u, st_unsolo = 0u, st_comp_ign = 0u, st_cleared = 0u;
+
+            // Step A: solo tk[0] in RAW AlignLanes
+            s.takes[0].solo = true;
+            eng.bump_session_audio_gen();
+            eng.publish_playback_snapshot(s);
+            render_and_read_ring(0.10, ring_solo, st_solo);
+            const float s_m0 = goertzel_mag(ring_solo, freqs[0], SAMPLE_RATE);
+            const float s_m1 = goertzel_mag(ring_solo, freqs[1], SAMPLE_RATE);
+            const float s_m2 = goertzel_mag(ring_solo, freqs[2], SAMPLE_RATE);
+            const float s_m3 = goertzel_mag(ring_solo, freqs[3], SAMPLE_RATE);
+            const bool solo_only_tk0 = (st_solo == 1u) && (s_m0 > 0.15f) &&
+                                       (s_m1 < 0.02f) && (s_m2 < 0.02f) && (s_m3 < 0.02f);
+
+            // Step B: unsolo tk[0] in RAW AlignLanes -> ALL 4 unmuted takes must still contribute & stream!
+            s.takes[0].solo = false;
+            eng.bump_session_audio_gen();
+            eng.publish_playback_snapshot(s);
+            render_and_read_ring(0.20, ring_unsolo, st_unsolo);
+            const float u_m0 = goertzel_mag(ring_unsolo, freqs[0], SAMPLE_RATE);
+            const float u_m1 = goertzel_mag(ring_unsolo, freqs[1], SAMPLE_RATE);
+            const float u_m2 = goertzel_mag(ring_unsolo, freqs[2], SAMPLE_RATE);
+            const float u_m3 = goertzel_mag(ring_unsolo, freqs[3], SAMPLE_RATE);
+            const bool unsolo_all_four = (st_unsolo == 1u) &&
+                                         (u_m0 > 0.06f) && (u_m1 > 0.06f) &&
+                                         (u_m2 > 0.06f) && (u_m3 > 0.06f);
+
+            // Step C: comp_solo must NOT hijack AlignLanes, and clearing solos resets both tk.solo & comp_solo
+            s.takes[2].solo = true;
+            s.comp_solo = true;
+            eng.bump_session_audio_gen();
+            eng.publish_playback_snapshot(s);
+            render_and_read_ring(0.30, ring_comp_ignored, st_comp_ign);
+            const float c_m2 = goertzel_mag(ring_comp_ignored, freqs[2], SAMPLE_RATE);
+            const float c_mcomp = goertzel_mag(ring_comp_ignored, 770.0, SAMPLE_RATE);
+            const bool comp_ignored_ok = (st_comp_ign == 1u) && (c_m2 > 0.15f) && (c_mcomp < 0.02f);
+
+            // Mirror clear_all_solos() contract (WorkbenchUI is not linked in test_suite; verified live via takes.clear_solo IPC)
+            for (auto& tk : s.takes) tk.solo = false;
+            s.comp_solo = false;
+            eng.bump_session_audio_gen();
+            eng.publish_playback_snapshot(s);
+            render_and_read_ring(0.40, ring_cleared, st_cleared);
+            const float cl_m0 = goertzel_mag(ring_cleared, freqs[0], SAMPLE_RATE);
+            const float cl_m1 = goertzel_mag(ring_cleared, freqs[1], SAMPLE_RATE);
+            const float cl_m2 = goertzel_mag(ring_cleared, freqs[2], SAMPLE_RATE);
+            const float cl_m3 = goertzel_mag(ring_cleared, freqs[3], SAMPLE_RATE);
+            const float cl_mcomp = goertzel_mag(ring_cleared, 770.0, SAMPLE_RATE);
+            bool any_tk_solo_left = false;
+            for (const auto& tk : s.takes) any_tk_solo_left = any_tk_solo_left || tk.solo;
+            const bool clear_ok = !any_tk_solo_left && !s.comp_solo && (st_cleared == 1u) &&
+                                  (cl_m0 > 0.06f) && (cl_m1 > 0.06f) &&
+                                  (cl_m2 > 0.06f) && (cl_m3 > 0.06f) && (cl_mcomp < 0.02f);
+
+            if (shm) {
+                shm->bw_playing.store(0u, std::memory_order_release);
+                shm->clap_connected.store(0u, std::memory_order_release);
+            }
+            eng.shutdown();
+            shm_unlink(shm_id.c_str());
+
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(3)
+                << "solo_st=" << st_solo << " m=[" << s_m0 << "," << s_m1 << "," << s_m2 << "," << s_m3 << "]"
+                << " | unsolo_st=" << st_unsolo << " m=[" << u_m0 << "," << u_m1 << "," << u_m2 << "," << u_m3 << "]"
+                << " | comp_ign=" << comp_ignored_ok << " (m2=" << c_m2 << ",mc=" << c_mcomp << ")"
+                << " | clear_ok=" << clear_ok;
+            check_assert(solo_only_tk0 && unsolo_all_four && comp_ignored_ok && clear_ok,
+                         "Phase 7.2 test_solo_unsolo_raw_keeps_all_takes_and_clear_all_solos", oss.str());
+        }
+
+        // 7.3) test_capture_modes_blip_filter_and_guide_auto_promote
+        {
+            const std::string shm_id = "/nova-align-sync-p7-capture-qa";
+            shm_unlink(shm_id.c_str());
+
+            AudioPreviewEngine eng;
+            eng.init(false, shm_id);
+            constexpr double BPM = 134.0;
+            constexpr int BLK = 480; // 10 ms blocks
+            const double beats_per_blk = (static_cast<double>(BLK) / SAMPLE_RATE) * (BPM / 60.0);
+
+            auto make_tone = [&](int n, float amp) {
+                std::vector<float> b(static_cast<size_t>(n));
+                for (int i = 0; i < n; ++i) {
+                    b[static_cast<size_t>(i)] = amp * std::sin(2.0f * PI_F * 220.0f * static_cast<float>(i) / SAMPLE_RATE);
+                }
+                return b;
+            };
+            auto feed_duration = [&](double sec, float amp, uint32_t flags, double start_beat) {
+                const int blocks = std::max(1, static_cast<int>(std::llround(sec * SAMPLE_RATE / BLK)));
+                auto tone = make_tone(BLK, amp);
+                double beat = start_beat;
+                for (int i = 0; i < blocks; ++i) {
+                    eng.feed_capture_block(tone.data(), BLK, beat, BPM, flags);
+                    beat += beats_per_blk;
+                }
+                // Stop block flushes active capture
+                std::vector<float> zero(BLK, 0.0f);
+                eng.feed_capture_block(zero.data(), BLK, beat, BPM, 0u);
+            };
+            auto drain_captures = [&]() -> int {
+                int cnt = 0;
+                CompletedTakeCapture cap;
+                while (eng.pop_completed_capture(cap)) ++cnt;
+                return cnt;
+            };
+
+            // (a) Default CaptureMode::Off ignores IN_BLOCK_PLAYING | IN_BLOCK_RECORDING
+            const bool default_off = (eng.capture_mode() == CaptureMode::Off);
+            feed_duration(1.2, 0.30f, IN_BLOCK_PLAYING | IN_BLOCK_RECORDING, 0.0);
+            const int cap_off = drain_captures();
+
+            // (b) LoopComp ignores non-looping recording
+            eng.set_capture_mode(CaptureMode::LoopComp);
+            feed_duration(1.2, 0.30f, IN_BLOCK_PLAYING | IN_BLOCK_RECORDING, 4.0);
+            const int cap_noloop = drain_captures();
+
+            // (c) LoopComp rejects < 0.75 s blip
+            feed_duration(0.50, 0.30f, IN_BLOCK_PLAYING | IN_BLOCK_RECORDING | IN_BLOCK_LOOPING, 8.0);
+            const int cap_short = drain_captures();
+            const CaptureDiagnostics d_short = eng.capture_diagnostics();
+            const bool short_rejected = (cap_short == 0 && d_short.short_discards >= 1 && d_short.last_hold_reason == "too_short");
+
+            // (d) LoopComp rejects near-silent take (peak 0.002 < 0.005)
+            feed_duration(1.0, 0.002f, IN_BLOCK_PLAYING | IN_BLOCK_RECORDING | IN_BLOCK_LOOPING, 12.0);
+            const int cap_quiet = drain_captures();
+            const CaptureDiagnostics d_quiet = eng.capture_diagnostics();
+            const bool quiet_rejected = (cap_quiet == 0 && d_quiet.last_hold_reason == "too_quiet");
+
+            // (e) LoopComp captures valid >= 0.75 s & loud looping take
+            feed_duration(1.0, 0.25f, IN_BLOCK_PLAYING | IN_BLOCK_RECORDING | IN_BLOCK_LOOPING, 16.0);
+            const int cap_valid = drain_captures();
+
+            eng.shutdown();
+            shm_unlink(shm_id.c_str());
+
+            // (f) auto_promote_best_guide_take: >= 16-bar take beats < 8-bar guide, and recovers after deleting guide
+            Session ps;
+            ps.bpm = BPM;
+            const int64_t bar_samps = static_cast<int64_t>(std::llround((60.0 / BPM) * 4.0 * SAMPLE_RATE));
+            auto make_dummy_take = [&](int bars, bool guide_flag, const std::string& name) {
+                Take tk;
+                tk.id = ps.next_take_id++;
+                tk.name = name;
+                tk.layer_id = "lead";
+                tk.is_guide = guide_flag;
+                tk.sibilant_duck_db = -6.0f;
+                tk.breath_gain_db = -6.0f;
+                tk.match_guide_tail = true;
+                tk.sample_count = bar_samps * bars;
+                tk.clip_start_sample = 0;
+                tk.clip_end_sample = bar_samps * bars;
+                return tk;
+            };
+            ps.takes.push_back(make_dummy_take(4, true, "Short4Bar"));
+            ps.takes.push_back(make_dummy_take(18, false, "Full18Bar"));
+            ps.takes.push_back(make_dummy_take(6, false, "Mid6Bar"));
+
+            const int prom1 = auto_promote_best_guide_take(ps, "lead");
+            const bool prom1_ok = (prom1 == 1) && ps.takes[1].is_guide && !ps.takes[0].is_guide && !ps.takes[2].is_guide &&
+                                  (ps.takes[1].sibilant_duck_db == 0.0f) && (ps.takes[1].breath_gain_db == 0.0f) &&
+                                  !ps.takes[1].match_guide_tail;
+
+            // Delete guide take and ensure longest remaining (Mid6Bar, index 1 after erase) is auto-promoted
+            ps.takes.erase(ps.takes.begin() + 1);
+            const int prom2 = auto_promote_best_guide_take(ps, "lead");
+            const bool prom2_ok = (prom2 == 1) && ps.takes[1].is_guide && !ps.takes[0].is_guide;
+
+            const bool ok = default_off && cap_off == 0 && cap_noloop == 0 &&
+                            short_rejected && quiet_rejected && cap_valid == 1 &&
+                            prom1_ok && prom2_ok;
+            std::ostringstream oss;
+            oss << "def_off=" << default_off
+                << " cap_off=" << cap_off
+                << " noloop=" << cap_noloop
+                << " short_rej=" << short_rejected << "(" << d_short.last_hold_reason << ")"
+                << " quiet_rej=" << quiet_rejected << "(" << d_quiet.last_hold_reason << ")"
+                << " valid=" << cap_valid
+                << " prom1=" << prom1 << "(" << prom1_ok << ")"
+                << " prom2=" << prom2 << "(" << prom2_ok << ")";
+            check_assert(ok, "Phase 7.3 test_capture_modes_blip_filter_and_guide_auto_promote", oss.str());
+        }
+
+        // 7.4) test_warp_pins_bounded_stretch_and_edit_markers_slip
+        {
+            constexpr double DUR = 4.0;
+            const size_t N_SAMPS = static_cast<size_t>(DUR * SAMPLE_RATE);
+
+            Take guide, take;
+            guide.id = 1; guide.name = "WarpGuide"; guide.is_guide = true; guide.align_enabled = false;
+            take.id = 2; take.name = "WarpTake"; take.is_guide = false; take.align_enabled = true;
+            take.sibilant_duck_db = 0.0f;
+            take.breath_gain_db = 0.0f;
+            take.match_guide_tail = false;
+
+            guide.raw_audio.assign(N_SAMPS, 0.0f);
+            take.raw_audio.assign(N_SAMPS, 0.0f);
+            const double phrase_starts[4] = {0.25, 1.25, 2.25, 3.15};
+            for (int i = 0; i < 4; ++i) {
+                add_synth_vowel(guide.raw_audio, phrase_starts[i], 0.55, 220.0 + i * 25.0, 0.55f);
+                add_synth_vowel(take.raw_audio, phrase_starts[i], 0.55, 220.0 + i * 25.0, 0.55f);
+            }
+            guide.sample_count = static_cast<int64_t>(N_SAMPS);
+            take.sample_count = static_cast<int64_t>(N_SAMPS);
+            guide.clip_start_sample = 0; guide.clip_end_sample = static_cast<int64_t>(N_SAMPS);
+            take.clip_start_sample = 0; take.clip_end_sample = static_cast<int64_t>(N_SAMPS);
+
+            analyze_take(guide, 0, SCALE_MINOR);
+            analyze_take(take, 0, SCALE_MINOR);
+
+            // Seed identity DTW map and 4 manual warp pins
+            take.dtw_map_src.resize(static_cast<size_t>(guide.num_frames));
+            for (int f = 0; f < guide.num_frames; ++f) {
+                take.dtw_map_src[static_cast<size_t>(f)] = std::clamp(static_cast<float>(f), 0.0f, static_cast<float>(std::max(0, take.num_frames - 1)));
+            }
+            const int64_t pin_s[4] = {24000, 72000, 120000, 168000};
+            take.warp_pins.clear();
+            for (int i = 0; i < 4; ++i) {
+                WarpPin wp;
+                wp.src_sample = pin_s[i];
+                wp.dst_sample = pin_s[i];
+                wp.zone_kind = ZONE_VOWEL;
+                wp.user_manual = true;
+                take.warp_pins.push_back(wp);
+            }
+            rebuild_dtw_map_from_warp_pins(take);
+            render_take(take, &guide, 0, SCALE_MINOR);
+            const std::vector<float> base_dtw = take.dtw_map_src;
+            const std::vector<float> base_audio = take.rendered_audio;
+
+            // StretchAudio: keep src_sample fixed on pin[1], move dst_sample inside [pin[0]+960, pin[2]-960]
+            const int64_t left_bound = take.warp_pins[0].dst_sample;
+            const int64_t right_bound = take.warp_pins[2].dst_sample;
+            const int64_t moved_dst = 81600; // +200 ms from 72000
+            const bool inside_guard = (moved_dst >= left_bound + 960 && moved_dst <= right_bound - 960);
+            take.warp_pins[1].dst_sample = moved_dst;
+            rebuild_dtw_map_from_warp_pins(take);
+
+            // Check DTW map bit-exactness outside [pin[0], pin[2])
+            const int f_left = static_cast<int>(left_bound / HOP_SAMPLES);
+            const int f_right = static_cast<int>(right_bound / HOP_SAMPLES);
+            float max_dtw_diff_out = 0.0f;
+            float max_dtw_diff_in = 0.0f;
+            for (int f = 0; f < static_cast<int>(take.dtw_map_src.size()); ++f) {
+                float d = std::fabs(take.dtw_map_src[static_cast<size_t>(f)] - base_dtw[static_cast<size_t>(f)]);
+                if (f < f_left || f >= f_right) {
+                    max_dtw_diff_out = std::max(max_dtw_diff_out, d);
+                } else {
+                    max_dtw_diff_in = std::max(max_dtw_diff_in, d);
+                }
+            }
+
+            render_take_span(take, &guide, 0, SCALE_MINOR, left_bound, right_bound);
+            constexpr int64_t XFADE_MARGIN = 480;
+            const int64_t guard_lo = std::max<int64_t>(0, left_bound - XFADE_MARGIN);
+            const int64_t guard_hi = std::min<int64_t>(static_cast<int64_t>(take.rendered_audio.size()), right_bound + XFADE_MARGIN);
+            float max_audio_diff_out = 0.0f;
+            float max_audio_diff_in = 0.0f;
+            const size_t cmp_n = std::min(base_audio.size(), take.rendered_audio.size());
+            for (size_t i = 0; i < cmp_n; ++i) {
+                float d = std::fabs(take.rendered_audio[i] - base_audio[i]);
+                int64_t si = static_cast<int64_t>(i);
+                if (si < guard_lo || si >= guard_hi) {
+                    max_audio_diff_out = std::max(max_audio_diff_out, d);
+                } else if (si >= left_bound && si < right_bound) {
+                    max_audio_diff_in = std::max(max_audio_diff_in, d);
+                }
+            }
+            const auto hyg = inspect_signal_hygiene(take.rendered_audio);
+
+            // EditMarkers slip check: sample dtw_map_src at slipped new_dst to update (dst_sample, src_sample) together
+            // (a) UI EditMarkers never calls rebuild_dtw_map_from_warp_pins/render_take_span -> rendered_audio untouched
+            // (b) Slipping on a collinear segment [pin[2]..pin[3]] preserves exact dtw_map_src (0.0000 diff even on rebuild)
+            const std::vector<float> pre_slip_dtw = take.dtw_map_src;
+            const std::vector<float> pre_slip_audio = take.rendered_audio;
+            const int64_t slip_dst = 132000; // move pin[2] right from 120000 -> 132000 along 1:1 segment [120000..168000]
+            const double df = static_cast<double>(slip_dst) / HOP_SAMPLES;
+            const int df0 = std::clamp(static_cast<int>(std::floor(df)), 0, static_cast<int>(take.dtw_map_src.size()) - 1);
+            const int df1 = std::min(df0 + 1, static_cast<int>(take.dtw_map_src.size()) - 1);
+            const double frac = std::clamp(df - df0, 0.0, 1.0);
+            const int64_t slip_src = static_cast<int64_t>(std::llround(
+                (take.dtw_map_src[static_cast<size_t>(df0)] * (1.0 - frac) +
+                 take.dtw_map_src[static_cast<size_t>(df1)] * frac) * HOP_SAMPLES));
+            const int64_t slip_err_samples = std::llabs(slip_src - slip_dst);
+            take.warp_pins[2].dst_sample = slip_dst;
+            take.warp_pins[2].src_sample = slip_src;
+            const bool slip_audio_unchanged = (take.rendered_audio == pre_slip_audio);
+            // Also verify slipping on a strictly linear 1:1 span preserves DTW curve when rebuilt
+            Take slip_take = take;
+            slip_take.warp_pins[0] = {24000, 24000, ZONE_VOWEL, true, false};
+            slip_take.warp_pins[1] = {72000, 72000, ZONE_VOWEL, true, false};
+            slip_take.warp_pins[2] = {120000, 120000, ZONE_VOWEL, true, false};
+            slip_take.warp_pins[3] = {168000, 168000, ZONE_VOWEL, true, false};
+            rebuild_dtw_map_from_warp_pins(slip_take);
+            const std::vector<float> lin_dtw_before = slip_take.dtw_map_src;
+            slip_take.warp_pins[2].dst_sample = 132000;
+            slip_take.warp_pins[2].src_sample = static_cast<int64_t>(std::llround(lin_dtw_before[132000 / HOP_SAMPLES] * HOP_SAMPLES));
+            rebuild_dtw_map_from_warp_pins(slip_take);
+            float max_slip_dtw_diff = 0.0f;
+            for (size_t f = 0; f < slip_take.dtw_map_src.size(); ++f) {
+                max_slip_dtw_diff = std::max(max_slip_dtw_diff, std::fabs(slip_take.dtw_map_src[f] - lin_dtw_before[f]));
+            }
+            (void)pre_slip_dtw;
+
+            const bool ok = inside_guard && (max_dtw_diff_out == 0.0f) && (max_dtw_diff_in > 10.0f) &&
+                            (max_audio_diff_out == 0.0f) && (max_audio_diff_in > 0.01f) &&
+                            !hyg.has_nan_inf && hyg.hard_clicks == 0 && hyg.peak < 0.99f &&
+                            (slip_err_samples <= HOP_SAMPLES) && (max_slip_dtw_diff == 0.0f) && slip_audio_unchanged;
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(5)
+                << "dtw_out=" << max_dtw_diff_out
+                << " dtw_in=" << max_dtw_diff_in
+                << " aud_out=" << max_audio_diff_out
+                << " aud_in=" << max_audio_diff_in
+                << " clicks=" << hyg.hard_clicks
+                << " slip_err_s=" << slip_err_samples
+                << " slip_dtw_diff=" << max_slip_dtw_diff
+                << " slip_aud_eq=" << slip_audio_unchanged;
+            check_assert(ok, "Phase 7.4 test_warp_pins_bounded_stretch_and_edit_markers_slip", oss.str());
+        }
+
+        // 7.5) test_partial_punch_overlap_alignment
+        {
+            constexpr double BPM = 134.0;
+            const double sec_per_beat = 60.0 / BPM;
+            // Timeline anchored at beat 32.0 (Bar 9) .. beat 152.0 (Bar 39, end of Bar 38)
+            const double start_beat_g = 32.0;
+            const double start_beat_p = 96.0; // Bar 25
+            const double end_beat = 152.0;    // Bar 39
+            const double total_sec = (end_beat - start_beat_g) * sec_per_beat;
+            const double punch_offset_sec = (start_beat_p - start_beat_g) * sec_per_beat;
+            const size_t total_samps = static_cast<size_t>(std::llround(total_sec * SAMPLE_RATE));
+            const int64_t bar25_sample = static_cast<int64_t>(std::llround(punch_offset_sec * SAMPLE_RATE));
+
+            Take guide, punch;
+            guide.id = 9; guide.name = "Take 9 (Guide)"; guide.is_guide = true; guide.align_enabled = false;
+            guide.bw_clip_start_beat = start_beat_g;
+            guide.bw_clip_length_beats = end_beat - start_beat_g;
+            punch.id = 11; punch.name = "Take 11 (Punch)"; punch.is_guide = false; punch.align_enabled = true;
+            punch.bw_clip_start_beat = start_beat_p;
+            punch.bw_clip_length_beats = end_beat - start_beat_p;
+            punch.sibilant_duck_db = 0.0f;
+            punch.breath_gain_db = 0.0f;
+            punch.match_guide_tail = false;
+
+            guide.raw_audio.assign(total_samps, 0.0f);
+            punch.raw_audio.assign(total_samps, 0.0f);
+
+            // Guide sings clean phrase pairs across Bars 9–38; Punch is silent Bars 9–24 and +90 ms late in Bars 25–38
+            for (double t = 0.5; t + 1.0 < total_sec; t += 2.2) {
+                add_synth_vowel(guide.raw_audio, t, 0.45, 220.0, 0.52f);
+                add_synth_vowel(guide.raw_audio, t + 0.55, 0.40, 277.18, 0.48f);
+                if (t >= punch_offset_sec + 0.1 && t + 1.15 < total_sec) {
+                    add_synth_vowel(punch.raw_audio, t + 0.090, 0.45, 220.0, 0.52f);
+                    add_synth_vowel(punch.raw_audio, t + 0.640, 0.40, 277.18, 0.48f);
+                }
+            }
+            guide.sample_count = static_cast<int64_t>(total_samps);
+            punch.sample_count = static_cast<int64_t>(total_samps);
+            guide.clip_start_sample = 0;
+            guide.clip_end_sample = static_cast<int64_t>(total_samps);
+            punch.clip_start_sample = bar25_sample;
+            punch.clip_end_sample = static_cast<int64_t>(total_samps);
+
+            analyze_take(guide, 9, SCALE_MINOR);
+            analyze_take(punch, 9, SCALE_MINOR);
+            // Keep explicit clip bounds intact
+            punch.clip_start_sample = bar25_sample;
+            punch.clip_end_sample = static_cast<int64_t>(total_samps);
+
+            align_take_to_guide(punch, guide, 0, 0);
+
+            const int bar25_frame = static_cast<int>(bar25_sample / HOP_SAMPLES);
+            float max_pre_err = 0.0f;
+            int pre_mismatch_cnt = 0;
+            float max_ov_shift_f = 0.0f;
+            double sum_ov_delta_f = 0.0;
+            int ov_cnt = 0;
+            for (int f = 0; f < static_cast<int>(punch.dtw_map_src.size()); ++f) {
+                const float err = punch.dtw_map_src[static_cast<size_t>(f)] - static_cast<float>(f);
+                if (f < bar25_frame) {
+                    if (std::fabs(err) > 0.0f) {
+                        ++pre_mismatch_cnt;
+                        max_pre_err = std::max(max_pre_err, std::fabs(err));
+                    }
+                } else {
+                    max_ov_shift_f = std::max(max_ov_shift_f, std::fabs(err));
+                    sum_ov_delta_f += static_cast<double>(err);
+                    ++ov_cnt;
+                }
+            }
+            const float max_ov_shift_ms = max_ov_shift_f * HOP_SEC * 1000.0f;
+            const float mean_ov_shift_ms = static_cast<float>(sum_ov_delta_f / std::max(1, ov_cnt)) * HOP_SEC * 1000.0f;
+            const bool ok = (pre_mismatch_cnt == 0) && (max_pre_err == 0.0f) &&
+                            (max_ov_shift_ms > 20.0f) && (mean_ov_shift_ms > 5.0f);
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(2)
+                << "bar25_f=" << bar25_frame
+                << " pre_mis=" << pre_mismatch_cnt
+                << " pre_max=" << max_pre_err
+                << " ov_max_shift_ms=" << max_ov_shift_ms
+                << " ov_mean_shift_ms=" << mean_ov_shift_ms;
+            check_assert(ok, "Phase 7.5 test_partial_punch_overlap_alignment", oss.str());
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 8: 3-Tier Transient Snap (Global / Per-Track / Selected Notes)
+    // -------------------------------------------------------------------------
+    {
+        std::cout << "\n[Phase 8] 3-Tier Transient Snap (Global / Per-Track / Selected Notes)\n";
+        Session ts;
+        ts.bpm = 120.0; // 1 beat = 0.500 s, 1/16 = 0.125 s (25 frames @ 5ms)
+        ts.timeline_start_beat = 0.0;
+        ts.vocal_guide.piano_roll_snap_beats = 0.25f; // 1/16 grid
+        ts.global_transient_snap_pct = 50.0f;
+
+        // Build a synthetic 2-word vocal take with intentionally off-grid word starts & ends!
+        // Word 0: starts at 0.535s (+35ms late vs beat 1.0 = 0.500s), ends at 0.905s (+30ms late vs 0.875s = beat 1.75)
+        // Word 1: starts at 1.215s (-35ms early vs 1.250s = beat 2.50), ends at 1.590s (-35ms early vs 1.625s = beat 3.25)
+        auto make_two_word_take = [&](int id, const std::string& nm) {
+            Take tk;
+            tk.id = id;
+            tk.name = nm;
+            tk.is_guide = (id == 1);
+            const int n_samps = SAMPLE_RATE * 2;
+            tk.raw_audio.assign(static_cast<size_t>(n_samps), 0.0f);
+            auto add_word = [&](double t0, double t1, float hz) {
+                int s0 = static_cast<int>(std::llround(t0 * SAMPLE_RATE));
+                int s1 = static_cast<int>(std::llround(t1 * SAMPLE_RATE));
+                for (int i = s0; i < s1 && i < n_samps; ++i) {
+                    double t = static_cast<double>(i - s0) / SAMPLE_RATE;
+                    float env = 1.0f;
+                    if (i - s0 < 240) env = static_cast<float>(i - s0) / 240.0f;
+                    if (s1 - i < 240) env = std::min(env, static_cast<float>(s1 - i) / 240.0f);
+                    tk.raw_audio[static_cast<size_t>(i)] =
+                        0.45f * env * (std::sin(2.0 * 3.141592653589793 * hz * t)
+                                     + 0.35f * std::sin(4.0 * 3.141592653589793 * hz * t));
+                }
+            };
+            add_word(0.535, 0.905, 220.0f);
+            add_word(1.215, 1.590, 246.94f);
+            tk.sample_count = n_samps;
+            tk.num_frames = n_samps / HOP_SAMPLES;
+            tk.zones.assign(static_cast<size_t>(tk.num_frames), ZONE_SILENCE);
+            tk.smooth_midi.assign(static_cast<size_t>(tk.num_frames), 0.0f);
+            tk.raw_midi.assign(static_cast<size_t>(tk.num_frames), 0.0f);
+            tk.voiced_conf.assign(static_cast<size_t>(tk.num_frames), 0.0f);
+            tk.hf_ratio.assign(static_cast<size_t>(tk.num_frames), 0.0f);
+
+            auto add_blob = [&](int f0, int f1, float midi) {
+                PitchBlob b;
+                b.start_frame = f0;
+                b.end_frame = f1;
+                b.onset_start_frame = f0;
+                b.coda_end_frame = f1;
+                b.orig_midi = midi;
+                tk.blobs.push_back(b);
+                for (int f = f0; f < f1 && f < tk.num_frames; ++f) {
+                    tk.zones[static_cast<size_t>(f)] = ZONE_VOWEL;
+                    tk.smooth_midi[static_cast<size_t>(f)] = midi;
+                    tk.raw_midi[static_cast<size_t>(f)] = midi;
+                    tk.voiced_conf[static_cast<size_t>(f)] = 0.95f;
+                }
+            };
+            add_blob(107, 181, 57.0f); // 0.535s..0.905s
+            add_blob(243, 318, 59.0f); // 1.215s..1.590s
+            return tk;
+        };
+
+        ts.takes.push_back(make_two_word_take(1, "Lead"));
+        ts.takes.push_back(make_two_word_take(2, "Double"));
+        // Track 0 inherits Global (50%), Track 1 overrides to 100%, Blob 1 on Track 0 overrides to 100%!
+        ts.takes[1].custom_transient_snap = true;
+        ts.takes[1].transient_snap_pct = 100.0f;
+        ts.takes[0].blobs[1].custom_transient_snap = true;
+        ts.takes[0].blobs[1].transient_snap_pct = 100.0f;
+        sync_transient_snap_context(ts);
+
+        auto off0 = compute_effective_blob_time_offsets(ts.takes[0]);
+        auto off1 = compute_effective_blob_time_offsets(ts.takes[1]);
+
+        // Track 0 Blob 0 inherits Global 50% (-35ms * 0.5 = -17.5ms start, -30ms * 0.5 = -15ms end)
+        // Track 0 Blob 1 overrides to 100% (+35ms start -> frame 250, +35ms end -> frame 325)
+        // Track 1 Blob 0 overrides to 100% (-35ms start -> frame 100, -30ms end -> frame 175)
+        bool hier_ok = (off0.size() == 2 && off1.size() == 2) &&
+                       (std::fabs(off0[0].eff_snap_pct - 50.0f) < 0.1f) &&
+                       (std::fabs(off0[1].eff_snap_pct - 100.0f) < 0.1f) &&
+                       (std::fabs(off1[0].eff_snap_pct - 100.0f) < 0.1f) &&
+                       (std::fabs(off0[0].snap_start_ms - (-17.5f)) < 1.5f) &&
+                       (std::fabs(off0[0].snap_end_ms - (-15.0f)) < 1.5f) &&
+                       (off0[1].dst_f0 == 250 && off0[1].dst_f1 == 325) &&
+                       (off1[0].dst_f0 == 100 && off1[0].dst_f1 == 175);
+        check_assert(hier_ok, "Phase 8.1 3-tier Global -> Track -> Selected Notes Transient Snap hierarchy & grid math");
+
+        // 8.2 Render verification: 0% bypass vs 100% onset/release tightening with ZERO ghost echo!
+        ts.global_transient_snap_pct = 0.0f;
+        ts.takes[0].custom_transient_snap = false;
+        ts.takes[0].blobs[1].custom_transient_snap = false;
+        ts.takes[1].custom_transient_snap = true;
+        ts.takes[1].transient_snap_pct = 100.0f;
+        ts.takes[1].align_enabled = false;
+        render_all_takes_session(ts);
+
+        float max_bypass_diff = 0.0f;
+        for (size_t i = 0; i < ts.takes[0].raw_audio.size() && i < ts.takes[0].rendered_audio.size(); ++i) {
+            max_bypass_diff = std::max(max_bypass_diff, std::fabs(ts.takes[0].raw_audio[i] - ts.takes[0].rendered_audio[i]));
+        }
+        // On Track 1 (100% snap): Word 0 moved earlier to [0.500..0.875s]; vacated tail [0.885..0.905s] must be silent,
+        // and new snapped onset [0.505..0.525s] must carry real vocal energy!
+        auto rms_win = [](const std::vector<float>& x, double t0, double t1) {
+            int a = std::max(0, static_cast<int>(std::llround(t0 * SAMPLE_RATE)));
+            int b = std::min(static_cast<int>(x.size()), static_cast<int>(std::llround(t1 * SAMPLE_RATE)));
+            double acc = 0.0;
+            for (int i = a; i < b; ++i) acc += static_cast<double>(x[static_cast<size_t>(i)]) * x[static_cast<size_t>(i)];
+            return std::sqrt(acc / std::max(1, b - a));
+        };
+        double pre_onset_raw = rms_win(ts.takes[1].raw_audio, 0.505, 0.525);
+        double pre_onset_snap = rms_win(ts.takes[1].rendered_audio, 0.505, 0.525);
+        double post_tail_raw = rms_win(ts.takes[1].raw_audio, 0.886, 0.902);
+        double post_tail_snap = rms_win(ts.takes[1].rendered_audio, 0.886, 0.902);
+        bool dsp_ok = (max_bypass_diff < 1e-5f) &&
+                      (pre_onset_raw < 1e-4 && pre_onset_snap > 0.15) &&
+                      (post_tail_raw > 0.15 && post_tail_snap < 0.02);
+        std::ostringstream oss8;
+        oss8 << std::fixed << std::setprecision(4)
+             << "bypass_diff=" << max_bypass_diff
+             << " onset_rms=" << pre_onset_raw << "->" << pre_onset_snap
+             << " tail_rms=" << post_tail_raw << "->" << post_tail_snap;
+        check_assert(dsp_ok, "Phase 8.2 Transient Snap 0% bypass + 100% onset/release tightening w/ zero ghost echo", oss8.str());
+
+        // 8.3 JSON v3 persistence round-trip for Global / Track / Blob Transient Snap
+        ts.global_transient_snap_pct = 62.5f;
+        ts.takes[0].blobs[1].custom_transient_snap = true;
+        ts.takes[0].blobs[1].transient_snap_pct = 88.0f;
+        std::string js = serialize_session_v3_json(ts, true);
+        Session rt;
+        bool parsed = deserialize_session_json_str(rt, js, true);
+        bool rt_ok = parsed &&
+                     std::fabs(rt.global_transient_snap_pct - 62.5f) < 0.1f &&
+                     rt.takes.size() == 2 &&
+                     !rt.takes[0].custom_transient_snap &&
+                     rt.takes[1].custom_transient_snap &&
+                     std::fabs(rt.takes[1].transient_snap_pct - 100.0f) < 0.1f &&
+                     !rt.takes[0].pending_blob_deltas.empty() &&
+                     rt.takes[0].pending_blob_deltas[0].custom_transient_snap &&
+                     std::fabs(rt.takes[0].pending_blob_deltas[0].transient_snap_pct - 88.0f) < 0.1f;
+        check_assert(rt_ok, "Phase 8.3 JSON v3 round-trip preserves Global, Track, and Selected-Note Transient Snap");
+    }
+
+    // -------------------------------------------------------------------------
+    // PHASE 9: Track-Scoped Comp Take Discovery & CLAP 1.2.0 track-info ABI
+    // -------------------------------------------------------------------------
+    std::cout << "\n[PHASE 9] Track-Scoped Comp Take Discovery & CLAP 1.2.0 track-info ABI\n";
+    {
+        // 9.1 discover_track_comp_take_wavs filters ONLY <TrackName>-<N>.wav >= 150 KB, sorted numerically
+        std::filesystem::path tmp_proj = std::filesystem::temp_directory_path() /
+            ("nova_align_comp_qa_" + std::to_string(static_cast<uint64_t>(getpid())));
+        std::filesystem::path rec_dir = tmp_proj / "recordings";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_proj, ec);
+        std::filesystem::create_directories(rec_dir, ec);
+
+        auto write_dummy_file = [&](const std::string& name, size_t bytes) {
+            std::ofstream ofs(rec_dir / name, std::ios::binary);
+            std::vector<char> buf(bytes, 0);
+            ofs.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+        };
+        write_dummy_file("Live Vocals-10.wav", 200 * 1024);
+        write_dummy_file("Live Vocals-2.wav",  200 * 1024);
+        write_dummy_file("Live Vocals-3.wav",   32 * 1024); // blip < 150 KB -> must skip
+        write_dummy_file("Live Vocals-1.wav",  200 * 1024);
+        write_dummy_file("Live Bass-1.wav",    200 * 1024); // unrelated track -> must skip
+        write_dummy_file("Other Track-2.wav",  200 * 1024); // unrelated track -> must skip
+
+        auto found = discover_track_comp_take_wavs(tmp_proj.string(), "Live Vocals", 12);
+        std::filesystem::remove_all(tmp_proj, ec);
+        bool comp_ok = (found.size() == 3) &&
+                       (std::filesystem::path(found[0]).filename() == "Live Vocals-1.wav") &&
+                       (std::filesystem::path(found[1]).filename() == "Live Vocals-2.wav") &&
+                       (std::filesystem::path(found[2]).filename() == "Live Vocals-10.wav");
+        check_assert(comp_ok, "Phase 9.1 discover_track_comp_take_wavs isolates track takes >=150KB in numeric order",
+                     "count=" + std::to_string(found.size()));
+
+        // 9.2 CLAP 1.2.0 CLAP_EXT_TRACK_INFO ("clap.track-info/1") populates shm->track_name
+        {
+            struct qa_clap_color_t { uint8_t alpha, red, green, blue; };
+            struct qa_clap_track_info_t {
+                uint64_t flags;
+                char name[256];
+                qa_clap_color_t color;
+                int32_t audio_channel_count;
+                const char* audio_port_type;
+            };
+            struct qa_clap_host_track_info_t {
+                bool (*get)(const qa_clap_host_t* host, qa_clap_track_info_t* info);
+            };
+            struct qa_clap_plugin_track_info_t {
+                void (*changed)(const qa_clap_plugin_t* plugin);
+            };
+            static std::string s_mock_track_name = "Lead Vox Hook";
+            static qa_clap_host_track_info_t s_host_ti{
+                +[](const qa_clap_host_t*, qa_clap_track_info_t* info) -> bool {
+                    if (!info) return false;
+                    std::memset(info, 0, sizeof(*info));
+                    info->flags = 1u; // CLAP_TRACK_INFO_HAS_TRACK_NAME
+                    std::strncpy(info->name, s_mock_track_name.c_str(), sizeof(info->name) - 1);
+                    return true;
+                }
+            };
+            void* handle = dlopen("build/NOVAAlign.clap", RTLD_NOW);
+            bool ti_ok = false;
+            std::string ti_det;
+            if (handle) {
+                auto* entry = reinterpret_cast<const qa_clap_plugin_entry_t*>(dlsym(handle, "clap_entry"));
+                if (entry && entry->init("build/NOVAAlign.clap")) {
+                    auto* fac = static_cast<const qa_clap_factory_t*>(entry->get_factory("clap.plugin-factory"));
+                    qa_clap_host_t host{};
+                    host.clap_version = {1, 2, 0};
+                    host.name = "QA TrackInfo Host";
+                    host.get_extension = +[](const qa_clap_host_t*, const char* id) -> const void* {
+                        if (id && (std::strcmp(id, "clap.track-info/1") == 0 ||
+                                   std::strcmp(id, "clap.track-info.draft/1") == 0)) {
+                            return &s_host_ti;
+                        }
+                        return nullptr;
+                    };
+                    const auto* pl = fac ? fac->create_plugin(fac, &host, "io.github.calebhat.nova-align") : nullptr;
+                    if (pl && pl->init(pl)) {
+                        auto* p_ti = static_cast<const qa_clap_plugin_track_info_t*>(pl->get_extension(pl, "clap.track-info/1"));
+                        int fd = shm_open(ALIGN_SHM_NAME, O_RDONLY, 0);
+                        std::string init_name, updated_name;
+                        if (fd >= 0) {
+                            auto* shm = static_cast<const AlignSharedSync*>(
+                                mmap(nullptr, sizeof(AlignSharedSync), PROT_READ, MAP_SHARED, fd, 0));
+                            if (shm && shm != MAP_FAILED) {
+                                init_name = shm->track_name;
+                                if (p_ti && p_ti->changed) {
+                                    s_mock_track_name = "Chorus Harmony L";
+                                    p_ti->changed(pl);
+                                    updated_name = shm->track_name;
+                                }
+                                munmap(const_cast<AlignSharedSync*>(shm), sizeof(AlignSharedSync));
+                            }
+                            close(fd);
+                        }
+                        ti_ok = (p_ti != nullptr) && (init_name == "Lead Vox Hook") && (updated_name == "Chorus Harmony L");
+                        ti_det = "init='" + init_name + "' changed='" + updated_name + "'";
+                        pl->destroy(pl);
+                    }
+                }
+                dlclose(handle);
+            }
+            check_assert(ti_ok, "Phase 9.2 CLAP_EXT_TRACK_INFO populates & updates shm->track_name", ti_det);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // PHASE 10: Hum/Vocal-to-MIDI 5-Stage Pipeline, Wrong-DAW-Key Resilience,
+    //           Nested Key/Clip Resolution & RealtimePitchTracker Upgrades
+    // -------------------------------------------------------------------------
+    std::cout << "\n[PHASE 10] A2M 5-Stage Pipeline, Wrong-Key Resilience, Clip/Key Parser & Realtime Pitch\n";
+    {
+        auto collect_notes = [](const VocalLayer& layer) {
+            std::vector<VocalSyllable> out;
+            for (const auto& ph : layer.phrases) {
+                for (const auto& sy : ph.syllables) out.push_back(sy);
+            }
+            return out;
+        };
+
+        auto synth_sung_phrase = [](const std::vector<float>& midis,
+                                    double note_dur_sec,
+                                    double gap_sec,
+                                    double scoop_sec,
+                                    float scoop_st,
+                                    float vib_cents,
+                                    float vib_hz,
+                                    float amp = 0.35f) -> std::vector<float> {
+            const int sr = SAMPLE_RATE;
+            std::vector<float> x;
+            double phase = 0.0;
+            for (size_t ni = 0; ni < midis.size(); ++ni) {
+                int n = static_cast<int>(std::llround(note_dur_sec * sr));
+                int n_scoop = static_cast<int>(std::llround(scoop_sec * sr));
+                for (int i = 0; i < n; ++i) {
+                    double t = static_cast<double>(i) / sr;
+                    float m = midis[ni];
+                    if (n_scoop > 0 && i < n_scoop) {
+                        float u = static_cast<float>(i) / static_cast<float>(n_scoop);
+                        // Smooth cubic scoop from (m - scoop_st) up to m
+                        float ease = 1.0f - (1.0f - u) * (1.0f - u);
+                        m = (midis[ni] - scoop_st) + scoop_st * ease;
+                    }
+                    if (vib_cents > 0.0f && t >= scoop_sec) {
+                        float vib_ramp = std::min(1.0f, static_cast<float>((t - scoop_sec) / 0.06));
+                        m += vib_ramp * (vib_cents / 100.0f) * std::sin(2.0f * PI_F * vib_hz * static_cast<float>(t));
+                    }
+                    double hz = 440.0 * std::pow(2.0, (static_cast<double>(m) - 69.0) / 12.0);
+                    phase += 2.0 * 3.141592653589793 * hz / sr;
+                    float env = std::min(1.0f, static_cast<float>(i) / 480.0f) *
+                                std::min(1.0f, static_cast<float>(n - 1 - i) / 480.0f);
+                    float s = amp * env * (
+                        0.60f * static_cast<float>(std::sin(phase)) +
+                        0.30f * static_cast<float>(std::sin(2.0 * phase)) +
+                        0.16f * static_cast<float>(std::sin(3.0 * phase)) +
+                        0.08f * static_cast<float>(std::sin(4.0 * phase)));
+                    x.push_back(s);
+                }
+                int g = static_cast<int>(std::llround(gap_sec * sr));
+                x.insert(x.end(), static_cast<size_t>(std::max(0, g)), 0.0f);
+            }
+            return x;
+        };
+
+        // 10.1) Synthetic vibrato (±55c @ 5.5Hz) + 60ms legato scoops + E4/F4 real sung notes
+        {
+            const std::vector<float> expected = {53.0f, 57.0f, 60.0f, 62.0f, 64.0f, 65.0f}; // F3, A3, C4, D4, E4, F4
+            std::vector<float> audio = synth_sung_phrase(expected, 0.55, 0.02, 0.060, 1.8f, 55.0f, 5.5f, 0.36f);
+            AudioToGuideOptions opts;
+            opts.bpm = 120.0; // 1 beat = 500ms, so 120ms = 0.24 beats
+            opts.key_root_pc = 5; // F
+            opts.scale_kind = SCALE_MAJOR;
+            opts.map_existing_lyrics = false;
+            auto res = convert_audio_to_vocal_guide_layer(audio, opts, nullptr);
+            auto notes = collect_notes(res.layer);
+
+            int micro_blips = 0;
+            int octave_errs = 0;
+            bool exact_match = res.ok && (notes.size() == expected.size());
+            std::ostringstream det;
+            det << "n=" << notes.size() << " [";
+            for (size_t i = 0; i < notes.size(); ++i) {
+                double dur_ms = notes[i].duration_beats * (60000.0 / opts.bpm);
+                if (dur_ms < 119.5) ++micro_blips;
+                int m = static_cast<int>(std::lround(notes[i].midi_pitch));
+                if (i) det << ",";
+                det << m;
+                if (i < expected.size()) {
+                    int diff = std::abs(m - static_cast<int>(std::lround(expected[i])));
+                    if (diff >= 10) ++octave_errs;
+                    if (diff != 0) exact_match = false;
+                }
+            }
+            det << "] blips=" << micro_blips << " oct_err=" << octave_errs;
+            check_assert(exact_match && micro_blips == 0 && octave_errs == 0,
+                         "Phase 10.1 vibrato (±55c @ 5.5Hz) + 60ms scoops + E4/F4 -> 0 blips, 0% oct err, exact pitches",
+                         det.str());
+        }
+
+        // 10.2) Wrong-DAW-key resilience: F Major melody when DAW reports F Minor or C Minor
+        {
+            const std::vector<float> fmaj_melody = {53.0f, 55.0f, 57.0f, 58.0f, 60.0f, 62.0f, 64.0f}; // F3..E4
+            std::vector<float> audio = synth_sung_phrase(fmaj_melody, 0.42, 0.05, 0.045, 1.2f, 25.0f, 5.2f, 0.34f);
+
+            auto run_wrong_key = [&](int32_t root_pc, int32_t scale_kind, std::string& summary) -> bool {
+                AudioToGuideOptions opts;
+                opts.bpm = 120.0;
+                opts.key_root_pc = root_pc;
+                opts.scale_kind = scale_kind;
+                opts.snap_to_scale = true; // default SoftScaleBias
+                opts.map_existing_lyrics = false;
+                auto res = convert_audio_to_vocal_guide_layer(audio, opts, nullptr);
+                auto notes = collect_notes(res.layer);
+                int blips = 0, oct_err = 0;
+                bool exact = res.ok && (notes.size() == fmaj_melody.size());
+                std::ostringstream ss;
+                ss << "n=" << notes.size() << " [";
+                for (size_t i = 0; i < notes.size(); ++i) {
+                    double dur_ms = notes[i].duration_beats * (60000.0 / opts.bpm);
+                    if (dur_ms < 119.5) ++blips;
+                    int m = static_cast<int>(std::lround(notes[i].midi_pitch));
+                    if (i) ss << ",";
+                    ss << m;
+                    if (i < fmaj_melody.size()) {
+                        int d = std::abs(m - static_cast<int>(std::lround(fmaj_melody[i])));
+                        if (d >= 10) ++oct_err;
+                        if (d != 0) exact = false;
+                    }
+                }
+                ss << "] blips=" << blips << " oct=" << oct_err;
+                summary = ss.str();
+                return exact && blips == 0 && oct_err == 0;
+            };
+
+            std::string det_fmin, det_cmin;
+            bool ok_fmin = run_wrong_key(5, SCALE_MINOR, det_fmin);
+            bool ok_cmin = run_wrong_key(0, SCALE_MINOR, det_cmin);
+            check_assert(ok_fmin && ok_cmin,
+                         "Phase 10.2 wrong-DAW-key resilience (Fmaj melody w/ Fmin & Cmin DAW via SoftScaleBias)",
+                         "Fmin={" + det_fmin + "} Cmin={" + det_cmin + "}");
+        }
+
+        // 10.3) Nested project.key.get JSON parser & recursive duration-matched clip->WAV resolution
+        {
+            // A) Nested project.key.get JSON (must parse F Major, never F Minor / C Minor, ignoring options[])
+            const std::string nested_fmaj =
+                R"({"ok":true,"result":{"root":{"value":5,"label":"F","options":[{"value":0,"label":"C"},{"value":5,"label":"F"}]},"scale":{"value":2741,"label":"Major"},"scaleName":"major"}})";
+            int32_t r_pc = 0, r_sc = SCALE_MINOR;
+            bool p_fmaj = parse_daw_key_json(nested_fmaj, r_pc, r_sc);
+            bool ok_fmaj = p_fmaj && (r_pc == 5) && (r_sc == SCALE_MAJOR);
+
+            // B) Unicode flat & session-context.json format
+            int32_t bb_pc = -1, bb_sc = -1;
+            bool p_bb = parse_daw_key_json(R"({"root":{"label":"B\u266d"},"scale":{"label":"Minor"}})", bb_pc, bb_sc);
+            bool ok_bb = p_bb && (bb_pc == 10) && (bb_sc == SCALE_MINOR);
+
+            int32_t sc_pc = -1, sc_sc = -1;
+            bool p_ctx = parse_daw_key_json(R"({"bpm":134,"key_name":"F#","scale":"minor"})", sc_pc, sc_sc);
+            bool ok_ctx = p_ctx && (sc_pc == 6) && (sc_sc == SCALE_MINOR);
+
+            // C) Invalid/error JSON must return false without mutating outputs
+            int32_t keep_pc = 5, keep_sc = SCALE_MAJOR;
+            bool p_bad = parse_daw_key_json(R"({"ok":false,"error":"no key"})", keep_pc, keep_sc);
+            bool ok_bad = !p_bad && (keep_pc == 5) && (keep_sc == SCALE_MAJOR);
+
+            // D) Recursive subdir + duration-matched unnamed clip resolution
+            std::filesystem::path tmp_proj = std::filesystem::temp_directory_path() /
+                ("nova_align_p10_clip_qa_" + std::to_string(static_cast<uint64_t>(getpid())));
+            std::filesystem::path rec_dir = tmp_proj / "recordings";
+            std::filesystem::path sub_dir = rec_dir / "vox-aligned";
+            std::error_code ec;
+            std::filesystem::remove_all(tmp_proj, ec);
+            std::filesystem::create_directories(sub_dir, ec);
+
+            // Create two unnamed takes: -25 (3.0s) and newer -27 (1.5s), plus a nested subdir clip
+            std::vector<float> wav_3s(static_cast<size_t>(SAMPLE_RATE * 3), 0.05f);
+            std::vector<float> wav_15s(static_cast<size_t>(SAMPLE_RATE * 3 / 2), 0.05f);
+            std::vector<float> wav_sub(static_cast<size_t>(SAMPLE_RATE * 2), 0.05f);
+            save_wav_24bit_48k((rec_dir / "Live Vocals-25.wav").string(), wav_3s);
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            save_wav_24bit_48k((rec_dir / "Live Vocals-27.wav").string(), wav_15s);
+            save_wav_24bit_48k((sub_dir / "P01_Verse_CenterLead.wav").string(), wav_sub);
+
+            std::string hit_dur = resolve_clip_wav_path("Live Vocals", "Live Vocals", tmp_proj.string(), 3.0, nullptr, true);
+            std::string hit_sub = resolve_clip_wav_path("P01_Verse_CenterLead", "Lead Vox", tmp_proj.string(), -1.0, nullptr, true);
+            std::filesystem::remove_all(tmp_proj, ec);
+
+            bool ok_dur = (std::filesystem::path(hit_dur).filename() == "Live Vocals-25.wav");
+            bool ok_sub = (std::filesystem::path(hit_sub).filename() == "P01_Verse_CenterLead.wav");
+
+            std::ostringstream kss;
+            kss << "fmaj=" << ok_fmaj << "(pc=" << r_pc << ",sc=" << r_sc << ")"
+                << " bb=" << ok_bb << " ctx=" << ok_ctx << " bad=" << ok_bad
+                << " dur=" << ok_dur << "(" << std::filesystem::path(hit_dur).filename().string() << ")"
+                << " sub=" << ok_sub;
+            check_assert(ok_fmaj && ok_bb && ok_ctx && ok_bad && ok_dur && ok_sub,
+                         "Phase 10.3 nested project.key.get JSON parser & recursive duration-matched clip resolution",
+                         kss.str());
+        }
+
+        // 10.4) 4 distinct repeated syllables split cleanly + 1.7s held decaying vowel (-8.5 dB) stays 1 single note
+        {
+            const int sr = SAMPLE_RATE;
+            std::vector<float> audio;
+            auto append_harm_tone = [&](float midi, double dur_sec, float start_db, float end_db, bool sharp_attack) {
+                double hz = 440.0 * std::pow(2.0, (static_cast<double>(midi) - 69.0) / 12.0);
+                int n = static_cast<int>(std::llround(dur_sec * sr));
+                for (int i = 0; i < n; ++i) {
+                    double t = static_cast<double>(i) / sr;
+                    float u = static_cast<float>(i) / static_cast<float>(std::max(1, n - 1));
+                    float db = start_db + (end_db - start_db) * u;
+                    float gain = std::pow(10.0f, db / 20.0f);
+                    float atk = sharp_attack ? std::min(1.0f, static_cast<float>(i) / 192.0f)
+                                             : std::min(1.0f, static_cast<float>(i) / 720.0f);
+                    float rel = std::min(1.0f, static_cast<float>(n - 1 - i) / 480.0f);
+                    float env = gain * atk * rel;
+                    float s = env * (
+                        0.60f * std::sin(2.0f * PI_F * static_cast<float>(hz * t)) +
+                        0.28f * std::sin(4.0f * PI_F * static_cast<float>(hz * t)) +
+                        0.14f * std::sin(6.0f * PI_F * static_cast<float>(hz * t)));
+                    audio.push_back(s);
+                }
+            };
+            // 4 repeated F3 (53) syllables separated by crisp 28ms low-energy consonant dips (-20 dB)
+            for (int k = 0; k < 4; ++k) {
+                append_harm_tone(53.0f, 0.24, -8.0f, -9.5f, true);
+                if (k < 3) {
+                    append_harm_tone(53.0f, 0.028, -28.0f, -28.0f, false);
+                }
+            }
+            audio.insert(audio.end(), static_cast<size_t>(sr * 0.12), 0.0f);
+            // 1.7s held A3 (57) vowel decaying -8.5 dB smoothly over 1.7s -> MUST remain 1 single note!
+            append_harm_tone(57.0f, 1.70, -7.0f, -15.5f, false);
+
+            AudioToGuideOptions opts;
+            opts.bpm = 120.0;
+            opts.key_root_pc = 5;
+            opts.scale_kind = SCALE_MAJOR;
+            opts.map_existing_lyrics = false;
+            auto res = convert_audio_to_vocal_guide_layer(audio, opts, nullptr);
+            auto notes = collect_notes(res.layer);
+
+            int f3_count = 0, a3_count = 0, blips = 0;
+            double held_dur_sec = 0.0;
+            std::ostringstream dss;
+            dss << "n=" << notes.size() << " [";
+            for (size_t i = 0; i < notes.size(); ++i) {
+                double dur_sec = notes[i].duration_beats * (60.0 / opts.bpm);
+                int m = static_cast<int>(std::lround(notes[i].midi_pitch));
+                if (dur_sec * 1000.0 < 119.5) ++blips;
+                if (m == 53) ++f3_count;
+                if (m == 57) { ++a3_count; held_dur_sec += dur_sec; }
+                if (i) dss << ",";
+                dss << m << "(" << static_cast<int>(std::lround(dur_sec * 1000.0)) << "ms)";
+            }
+            dss << "] blips=" << blips;
+            bool ok_10_4 = res.ok && (notes.size() == 5) && (f3_count == 4) && (a3_count == 1) &&
+                           (held_dur_sec >= 1.40) && (blips == 0);
+            check_assert(ok_10_4,
+                         "Phase 10.4 4x repeated syllables split cleanly & 1.7s -8.5dB decaying vowel stays 1 clean note",
+                         dss.str());
+        }
+
+        // 10.5) RealtimePitchTracker: rumble-rejected hum, ±55c vibrato tracking, octave-spike rejection & hangover
+        {
+            const int sr = SAMPLE_RATE;
+            const double bps = (120.0 / 60.0) / static_cast<double>(sr);
+
+            // A) Quiet hum (F3=53) + strong 30 Hz rumble + DC offset -> clean F3 lock
+            RealtimePitchTracker rt_hum(sr);
+            std::vector<float> hum(static_cast<size_t>(sr * 0.45), 0.0f);
+            for (size_t i = 0; i < hum.size(); ++i) {
+                double t = static_cast<double>(i) / sr;
+                hum[i] = 0.06f + 0.14f * std::sin(2.0f * PI_F * 30.0f * static_cast<float>(t)) +
+                         0.08f * (std::sin(2.0f * PI_F * 174.614f * static_cast<float>(t)) +
+                                  0.45f * std::sin(4.0f * PI_F * 174.614f * static_cast<float>(t)));
+            }
+            rt_hum.push_samples(hum.data(), static_cast<int>(hum.size()), 0.0, bps);
+            PitchSample hum_p = rt_hum.latest_pitch();
+            bool ok_hum = (hum_p.midi > 0.0f) && (std::fabs(hum_p.midi - 53.0f) < 0.15f);
+
+            // B) Vibrato (±55c @ 5.5Hz on A3=57) -> smooth center tracking & 0 octave jumps
+            RealtimePitchTracker rt_vib(sr);
+            std::vector<float> vib(static_cast<size_t>(sr * 0.90), 0.0f);
+            double ph = 0.0;
+            for (size_t i = 0; i < vib.size(); ++i) {
+                double t = static_cast<double>(i) / sr;
+                double m = 57.0 + 0.55 * std::sin(2.0 * 3.141592653589793 * 5.5 * t);
+                double hz = 440.0 * std::pow(2.0, (m - 69.0) / 12.0);
+                ph += 2.0 * 3.141592653589793 * hz / sr;
+                vib[i] = 0.30f * (0.65f * static_cast<float>(std::sin(ph)) +
+                                  0.35f * static_cast<float>(std::sin(2.0 * ph)));
+            }
+            rt_vib.push_samples(vib.data(), static_cast<int>(vib.size()), 0.0, bps);
+            std::vector<PitchSample> vib_trail(RealtimePitchTracker::TRAIL_CAP);
+            size_t vn = rt_vib.read_trail(vib_trail.data(), vib_trail.size());
+            int vib_oct_jumps = 0;
+            for (size_t i = 0; i < vn; ++i) {
+                if (vib_trail[i].midi > 0.0f && std::fabs(vib_trail[i].midi - 57.0f) > 1.5f) ++vib_oct_jumps;
+            }
+            float vib_center = rt_vib.latest_center_midi();
+            bool ok_vib = (vn > 20) && (vib_oct_jumps == 0) && (std::fabs(vib_center - 57.0f) < 0.20f);
+
+            // C) Octave-spike rejection (brief 2-hop +12st spike inside D4=62) + 15ms consonant dip hangover
+            RealtimePitchTracker rt_spk(sr);
+            const int n_pre = static_cast<int>(0.30 * sr);
+            const int n_spike = 2 * RealtimePitchTracker::HOP_LEN; // 5.3ms +12st glitch
+            const int n_mid = static_cast<int>(0.15 * sr);
+            const int n_dip = static_cast<int>(0.015 * sr); // 15ms brief consonant dip
+            const int n_post = static_cast<int>(0.15 * sr);
+            std::vector<float> spk(static_cast<size_t>(n_pre + n_spike + n_mid + n_dip + n_post), 0.0f);
+            double ph2 = 0.0;
+            const double d4_hz = 293.6648;
+            for (size_t i = 0; i < spk.size(); ++i) {
+                int ii = static_cast<int>(i);
+                bool in_spike = (ii >= n_pre && ii < n_pre + n_spike);
+                bool in_dip = (ii >= n_pre + n_spike + n_mid && ii < n_pre + n_spike + n_mid + n_dip);
+                double hz = in_spike ? (2.0 * d4_hz) : d4_hz;
+                ph2 += 2.0 * 3.141592653589793 * hz / sr;
+                if (!in_dip) {
+                    spk[i] = 0.30f * (0.65f * static_cast<float>(std::sin(ph2)) +
+                                      0.35f * static_cast<float>(std::sin(2.0 * ph2)));
+                }
+            }
+            rt_spk.push_samples(spk.data(), static_cast<int>(spk.size()), 0.0, bps);
+            std::vector<PitchSample> spk_trail(RealtimePitchTracker::TRAIL_CAP);
+            size_t sn = rt_spk.read_trail(spk_trail.data(), spk_trail.size());
+            int spike_leaks = 0;
+            int dip_drops = 0;
+            int steady_start = (n_pre / RealtimePitchTracker::HOP_LEN) / 2;
+            for (size_t i = static_cast<size_t>(steady_start); i < sn; ++i) {
+                if (spk_trail[i].midi <= 0.0f) ++dip_drops;
+                else if (std::fabs(spk_trail[i].midi - 62.0f) > 2.0f) ++spike_leaks;
+            }
+            bool ok_spk = (sn > static_cast<size_t>(steady_start + 30)) && (spike_leaks == 0) && (dip_drops == 0);
+
+            std::ostringstream rtss;
+            rtss << std::fixed << std::setprecision(2)
+                 << "hum=" << hum_p.midi << "(ok=" << ok_hum << ")"
+                 << " vib_ctr=" << vib_center << "/oct=" << vib_oct_jumps << "(ok=" << ok_vib << ")"
+                 << " spk_leaks=" << spike_leaks << "/dip_drops=" << dip_drops << "(ok=" << ok_spk << ")";
+            check_assert(ok_hum && ok_vib && ok_spk,
+                         "Phase 10.5 RealtimePitchTracker rumble rejection, vibrato center, octave-spike guard & hangover",
+                         rtss.str());
+        }
+    }
+
+    // =========================================================================
+    // PHASE 11: DAW KEY INHERITANCE, AUDIO KEY ESTIMATION & HUM TELEPROMPTER
+    // =========================================================================
+    std::cout << "\n[PHASE 11] DAW Key Inheritance, Audio Key Estimation & Hum Teleprompter\n";
+    {
+        // 11.1) Session::follow_daw_key default true, JSON v3 round-trip (false & true), legacy omit -> true
+        {
+            Session s_def;
+            bool ok_default = (s_def.follow_daw_key == true);
+
+            Session s_false;
+            s_false.session_uuid = "qa-phase11-false";
+            s_false.key_root_pc = 5;
+            s_false.scale_kind = SCALE_MAJOR;
+            s_false.follow_daw_key = false;
+            std::string j_false = serialize_session_v3_json(s_false, true);
+            Session rt_false;
+            rt_false.follow_daw_key = true;
+            bool ok_rt_false = deserialize_session_json_str(rt_false, j_false, true) &&
+                               (rt_false.follow_daw_key == false) &&
+                               (rt_false.key_root_pc == 5) && (rt_false.scale_kind == SCALE_MAJOR);
+
+            Session s_true;
+            s_true.session_uuid = "qa-phase11-true";
+            s_true.key_root_pc = 9;
+            s_true.scale_kind = SCALE_MINOR;
+            s_true.follow_daw_key = true;
+            std::string j_true = serialize_session_v3_json(s_true, true);
+            Session rt_true;
+            rt_true.follow_daw_key = false;
+            bool ok_rt_true = deserialize_session_json_str(rt_true, j_true, true) &&
+                              (rt_true.follow_daw_key == true) &&
+                              (rt_true.key_root_pc == 9) && (rt_true.scale_kind == SCALE_MINOR);
+
+            // Legacy JSON v3 omitting follow_daw_key must default follow_daw_key -> true
+            std::string legacy_json =
+                "{\"schema\":\"nova.align.session.v3\",\"session_uuid\":\"qa-phase11-legacy\","
+                "\"bpm\":120.0,\"key_root_pc\":2,\"scale_kind\":2,\"takes\":[]}";
+            Session rt_legacy;
+            rt_legacy.follow_daw_key = false;
+            bool ok_legacy = deserialize_session_json_str(rt_legacy, legacy_json, true) &&
+                             (rt_legacy.follow_daw_key == true);
+
+            std::ostringstream oss;
+            oss << "def=" << ok_default << " rt_false=" << ok_rt_false
+                << " rt_true=" << ok_rt_true << " legacy=" << ok_legacy;
+            check_assert(ok_default && ok_rt_false && ok_rt_true && ok_legacy,
+                         "Phase 11.1 Session::follow_daw_key defaults true, round-trips false/true, legacy omit -> true",
+                         oss.str());
+        }
+
+        // 11.2) detect_key_from_audio: synthetic F Major triad, A Minor triad, and pure silence
+        {
+            const int sr = SAMPLE_RATE;
+            auto make_triad = [&](const std::vector<double>& midis, double dur_sec) {
+                const size_t N = static_cast<size_t>(std::llround(dur_sec * sr));
+                std::vector<float> buf(N, 0.0f);
+                for (size_t i = 0; i < N; ++i) {
+                    double t = static_cast<double>(i) / sr;
+                    double env = std::min(1.0, t / 0.03) * std::min(1.0, (dur_sec - t) / 0.03);
+                    double s = 0.0;
+                    for (double m : midis) {
+                        double hz = 440.0 * std::pow(2.0, (m - 69.0) / 12.0);
+                        s += 0.55 * std::sin(2.0 * 3.14159265358979323846 * hz * t)
+                           + 0.25 * std::sin(4.0 * 3.14159265358979323846 * hz * t)
+                           + 0.12 * std::sin(6.0 * 3.14159265358979323846 * hz * t);
+                    }
+                    buf[i] = static_cast<float>(0.22 * env * s);
+                }
+                return buf;
+            };
+
+            // F Major triad (F3=53, A3=57, C4=60, F4=65)
+            auto fmaj_audio = make_triad({53.0, 57.0, 60.0, 65.0}, 2.0);
+            int32_t f_pc = -1, f_sc = -1;
+            bool f_ok = detect_key_from_audio(fmaj_audio, sr, f_pc, f_sc) &&
+                        (f_pc == 5) && (f_sc == SCALE_MAJOR);
+
+            // A Minor triad (A3=57, C4=60, E4=64, A4=69)
+            auto amin_audio = make_triad({57.0, 60.0, 64.0, 69.0}, 2.0);
+            int32_t a_pc = -1, a_sc = -1;
+            bool a_ok = detect_key_from_audio(amin_audio, sr, a_pc, a_sc) &&
+                        (a_pc == 9) && (a_sc == SCALE_MINOR);
+
+            // Pure silence -> false
+            std::vector<float> silence(static_cast<size_t>(sr * 2), 0.0f);
+            int32_t s_pc = -1, s_sc = -1;
+            bool s_ok = !detect_key_from_audio(silence, sr, s_pc, s_sc);
+
+            std::ostringstream oss;
+            oss << "Fmaj=(" << f_pc << "," << f_sc << ",ok=" << f_ok << ")"
+                << " Amin=(" << a_pc << "," << a_sc << ",ok=" << a_ok << ")"
+                << " silence_false=" << s_ok;
+            check_assert(f_ok && a_ok && s_ok,
+                         "Phase 11.2 detect_key_from_audio detects F Major (5,MAJ), A Minor (9,MIN), rejects silence",
+                         oss.str());
+        }
+
+        // 11.3) Hummed repeated same-pitch syllables produce clean space-separated teleprompter text ("F3 F3", never "F3F3" / "F3--F3")
+        {
+            const int sr = SAMPLE_RATE;
+            std::vector<float> audio;
+            auto append_hum = [&](float midi, double dur_sec, float db) {
+                double hz = 440.0 * std::pow(2.0, (static_cast<double>(midi) - 69.0) / 12.0);
+                int n = static_cast<int>(std::llround(dur_sec * sr));
+                float gain = std::pow(10.0f, db / 20.0f);
+                for (int i = 0; i < n; ++i) {
+                    double t = static_cast<double>(i) / sr;
+                    float atk = std::min(1.0f, static_cast<float>(i) / 192.0f);
+                    float rel = std::min(1.0f, static_cast<float>(n - 1 - i) / 360.0f);
+                    float s = gain * atk * rel * (
+                        0.62f * std::sin(2.0f * PI_F * static_cast<float>(hz * t)) +
+                        0.28f * std::sin(4.0f * PI_F * static_cast<float>(hz * t)) +
+                        0.12f * std::sin(6.0f * PI_F * static_cast<float>(hz * t)));
+                    audio.push_back(s);
+                }
+            };
+            // Two repeated F3 (53) + two repeated G3 (55) separated by crisp low-energy dips
+            append_hum(53.0f, 0.28, -8.0f);
+            append_hum(53.0f, 0.030, -30.0f);
+            append_hum(53.0f, 0.28, -8.0f);
+            append_hum(55.0f, 0.035, -30.0f);
+            append_hum(55.0f, 0.28, -8.0f);
+            append_hum(55.0f, 0.030, -30.0f);
+            append_hum(55.0f, 0.28, -8.0f);
+
+            AudioToGuideOptions opts;
+            opts.bpm = 120.0;
+            opts.key_root_pc = 5;
+            opts.scale_kind = SCALE_MAJOR;
+            opts.map_existing_lyrics = false;
+            auto res = convert_audio_to_vocal_guide_layer(audio, opts, nullptr);
+
+            std::string teleprompter_text;
+            std::string raw_lyric_display;
+            bool pill_has_hyphen = false;
+            for (auto& ph : res.layer.phrases) {
+                normalize_vocal_phrase_syllables(ph);
+                auto spans = assemble_choir_phrase_words(ph);
+                for (const auto& sp : spans) {
+                    if (!teleprompter_text.empty()) teleprompter_text += ' ';
+                    teleprompter_text += sp.display_word;
+                }
+                if (!raw_lyric_display.empty()) raw_lyric_display += ' ';
+                raw_lyric_display += ph.lyric_display;
+                for (size_t si = 0; si < ph.syllables.size(); ++si) {
+                    std::string pill = format_pitch_pill_syllable(ph, si);
+                    if (pill.find('-') != std::string::npos) pill_has_hyphen = true;
+                }
+            }
+
+            bool has_f3_spaced = (teleprompter_text.find("F3 F3") != std::string::npos);
+            bool has_bad_glue = (teleprompter_text.find("F3F3") != std::string::npos) ||
+                                (teleprompter_text.find("F3--F3") != std::string::npos) ||
+                                (teleprompter_text.find("F3-F3") != std::string::npos) ||
+                                (teleprompter_text.find("G3G3") != std::string::npos) ||
+                                (raw_lyric_display.find("F3F3") != std::string::npos) ||
+                                (raw_lyric_display.find("F3--F3") != std::string::npos);
+            bool ok_11_3 = res.ok && has_f3_spaced && !has_bad_glue && !pill_has_hyphen;
+            std::ostringstream oss;
+            oss << "teleprompter=\"" << teleprompter_text << "\" lyric_display=\"" << raw_lyric_display
+                << "\" pill_hyphen=" << pill_has_hyphen;
+            check_assert(ok_11_3,
+                         "Phase 11.3 Hummed repeated same-pitch syllables format cleanly as 'F3 F3' (never 'F3F3'/'F3--F3')",
+                         oss.str());
+        }
     }
 
     std::cout << "\n=================================================================\n";

@@ -28,6 +28,17 @@ inline float hz_to_midi_rt(float hz) {
     return 69.0f + 12.0f * std::log2(hz / 440.0f);
 }
 
+inline float midi_to_hz_rt(float midi) {
+    return 440.0f * std::pow(2.0f, (midi - 69.0f) / 12.0f);
+}
+
+inline float median3_rt(float a, float b, float c) noexcept {
+    if (a > b) std::swap(a, b);
+    if (b > c) std::swap(b, c);
+    if (a > b) std::swap(a, b);
+    return b;
+}
+
 inline std::string midi_to_note_label(int midi) {
     static const char* NAMES[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
     int pc = ((midi % 12) + 12) % 12;
@@ -47,6 +58,7 @@ RealtimePitchTracker::RealtimePitchTracker(double sample_rate)
         plan_fwd_ = fftwf_plan_dft_r2c_1d(FFT_LEN, fft_time_, reinterpret_cast<fftwf_complex*>(fft_freq_), FFTW_ESTIMATE);
         plan_inv_ = fftwf_plan_dft_c2r_1d(FFT_LEN, reinterpret_cast<fftwf_complex*>(fft_freq_), fft_acf_, FFTW_ESTIMATE);
     }
+    update_prefilter_coeffs();
     reset();
 }
 
@@ -59,15 +71,48 @@ RealtimePitchTracker::~RealtimePitchTracker() {
     if (fft_acf_)  fftwf_free(fft_acf_);
 }
 
+void RealtimePitchTracker::update_prefilter_coeffs() {
+    const double sr = std::max(8000.0, sample_rate_);
+    // Analysis-only 2nd-order Butterworth 60 Hz HPF (strips DC, 50/60 Hz hum, mic thumps & sub-rumble;
+    // < 0.6 dB attenuation at G2/98 Hz, ~0 dB above 120 Hz, preserves D4-F4 upper harmonics intact)
+    const double fc_hp = std::clamp(60.0, 20.0, sr * 0.25);
+    const double w0 = 2.0 * static_cast<double>(PI_F) * fc_hp / sr;
+    const double cos_w0 = std::cos(w0);
+    const double sin_w0 = std::sin(w0);
+    const double alpha = sin_w0 / std::sqrt(2.0);
+    const double inv_a0 = 1.0 / (1.0 + alpha);
+    hpf_b0_ = static_cast<float>(((1.0 + cos_w0) * 0.5) * inv_a0);
+    hpf_b1_ = static_cast<float>((-(1.0 + cos_w0)) * inv_a0);
+    hpf_b2_ = static_cast<float>(((1.0 + cos_w0) * 0.5) * inv_a0);
+    hpf_a1_ = static_cast<float>((-2.0 * cos_w0) * inv_a0);
+    hpf_a2_ = static_cast<float>((1.0 - alpha) * inv_a0);
+}
+
 void RealtimePitchTracker::reset() {
     std::memset(ring_, 0, sizeof(ring_));
     std::memset(nsdf_, 0, sizeof(nsdf_));
+    std::memset(med_buf_, 0, sizeof(med_buf_));
+    std::memset(center_win_, 0, sizeof(center_win_));
+    hpf_z1_ = 0.0f;
+    hpf_z2_ = 0.0f;
     ring_pos_ = 0;
     hop_accum_ = 0;
     samples_seen_ = 0;
     prev_voiced_midi_ = 0.0f;
+    raw_last_midi_ = 0.0f;
     smooth_midi_ = 0.0f;
+    last_voiced_conf_ = 0.0f;
+    voiced_hold_hops_ = 0;
     unvoiced_streak_ = 0;
+    octave_jump_streak_ = 0;
+    med_idx_ = 0;
+    med_init_ = false;
+    center_head_ = 0;
+    center_count_ = 0;
+    center_sum_ = 0.0;
+    center_midi_ = 0.0f;
+    pitch_dev_ema_ = 0.0f;
+    jump_confirm_hops_ = 0;
     peak_hold_lin_ = 0.0f;
     consec_clip_ = 0;
     inst_peak_db_.store(-96.0f, std::memory_order_relaxed);
@@ -80,11 +125,16 @@ void RealtimePitchTracker::reset() {
     latest_hz_.store(0.0f, std::memory_order_relaxed);
     latest_conf_.store(0.0f, std::memory_order_relaxed);
     latest_beat_.store(0.0, std::memory_order_relaxed);
+    latest_center_midi_.store(0.0f, std::memory_order_relaxed);
+    latest_stability_st_.store(0.0f, std::memory_order_relaxed);
     trail_write_.store(0u, std::memory_order_release);
 }
 
 void RealtimePitchTracker::set_sample_rate(double sr) {
-    if (sr > 8000.0) sample_rate_ = sr;
+    if (sr > 8000.0 && std::fabs(sr - sample_rate_) > 1e-3) {
+        sample_rate_ = sr;
+        update_prefilter_coeffs();
+    }
 }
 
 void RealtimePitchTracker::set_noise_gate_db(float db) {
@@ -111,6 +161,10 @@ void RealtimePitchTracker::push_samples(const float* mono, int count, double sta
     double block_sq = 0.0;
     uint32_t new_clips = 0;
 
+    // Window-center beat offset: WIN_SIZE/2 (analysis window midpoint) + HOP_LEN (median3 center)
+    // aligns live SingGuide pitch ribbon dead-on with Guide notes instead of trailing-edge lag.
+    const double win_center_samples = 0.5 * static_cast<double>(WIN_SIZE - 1) + static_cast<double>(HOP_LEN);
+
     for (int i = 0; i < count; ++i) {
         float x = std::isfinite(mono[i]) ? mono[i] : 0.0f;
         float ax = std::fabs(x);
@@ -124,7 +178,14 @@ void RealtimePitchTracker::push_samples(const float* mono, int count, double sta
             consec_clip_ = 0u;
         }
 
-        ring_[ring_pos_] = x;
+        // Analysis-only 60 Hz 2nd-order Butterworth HPF (DF2T)
+        float hp = hpf_b0_ * x + hpf_z1_;
+        hpf_z1_ = hpf_b1_ * x - hpf_a1_ * hp + hpf_z2_;
+        hpf_z2_ = hpf_b2_ * x - hpf_a2_ * hp;
+        if (!std::isfinite(hpf_z1_) || std::fabs(hpf_z1_) < 1e-20f) hpf_z1_ = 0.0f;
+        if (!std::isfinite(hpf_z2_) || std::fabs(hpf_z2_) < 1e-20f) hpf_z2_ = 0.0f;
+
+        ring_[ring_pos_] = hp;
         ring_pos_ = (ring_pos_ + 1) & (WIN_SIZE - 1);
         ++samples_seen_;
         ++hop_accum_;
@@ -132,8 +193,11 @@ void RealtimePitchTracker::push_samples(const float* mono, int count, double sta
         if (hop_accum_ >= HOP_LEN) {
             hop_accum_ = 0;
             if (samples_seen_ >= WIN_SIZE) {
-                double beat_now = start_beat + static_cast<double>(i) * beats_per_sample;
-                analyze_window(beat_now);
+                double beat_center = start_beat + (static_cast<double>(i) - win_center_samples) * beats_per_sample;
+                if (beats_per_sample > 0.0 && beat_center < 0.0) {
+                    beat_center = 0.0;
+                }
+                analyze_window(beat_center);
             }
         }
     }
@@ -168,7 +232,7 @@ void RealtimePitchTracker::push_samples(const float* mono, int count, double sta
 void RealtimePitchTracker::analyze_window(double beat_center) {
     if (!plan_fwd_ || !plan_inv_ || !fft_time_ || !fft_freq_ || !fft_acf_) return;
 
-    // 1. Copy latest WIN_SIZE samples in chronological order, remove DC, compute RMS & energy
+    // 1. Copy latest WIN_SIZE prefiltered samples in chronological order, remove residual DC, compute RMS & energy
     double mean = 0.0;
     for (int i = 0; i < WIN_SIZE; ++i) {
         mean += ring_[(ring_pos_ + i) & (WIN_SIZE - 1)];
@@ -187,11 +251,20 @@ void RealtimePitchTracker::analyze_window(double beat_center) {
     float rms_db = lin_to_dbfs(rms);
     const float gate = gate_lin_.load(std::memory_order_relaxed);
 
+    // Voicing hysteresis: slightly lower RMS & NSDF clarity thresholds while already voiced
+    const bool prev_voiced = (voiced_hold_hops_ > 0);
+    const float eff_gate = prev_voiced ? (gate * 0.72f) : gate;
+    const float voice_nsdf_thresh = prev_voiced ? 0.44f : 0.56f;
+    const int hold_hops_max = std::clamp(
+        static_cast<int>(std::lround(0.021 * sample_rate_ / static_cast<double>(HOP_LEN))),
+        4, 16); // ~21 ms hangover (8 hops @ 48 kHz / 128 hop)
+
     float out_hz = 0.0f;
     float out_midi = 0.0f;
     float out_conf = 0.0f;
+    bool got_voiced = false;
 
-    if (rms >= gate && e0 > 1e-9) {
+    if (rms >= eff_gate && e0 > 1e-9) {
         // 2. FFT-accelerated autocorrelation r(tau) via Wiener-Khinchin theorem
         fftwf_execute(plan_fwd_);
         const int n_bins = FFT_LEN / 2 + 1;
@@ -204,8 +277,8 @@ void RealtimePitchTracker::analyze_window(double beat_center) {
         fftwf_execute(plan_inv_);
 
         const double inv_fft = 1.0 / static_cast<double>(FFT_LEN);
-        const int min_tau = std::max(16, static_cast<int>(std::floor(sample_rate_ / 900.0)));
-        const int max_tau = std::min(WIN_SIZE - 32, static_cast<int>(std::ceil(sample_rate_ / 80.0)));
+        const int min_tau = std::max(16, static_cast<int>(std::floor(sample_rate_ / 950.0)));
+        const int max_tau = std::min(WIN_SIZE - 32, static_cast<int>(std::ceil(sample_rate_ / 75.0)));
 
         // 3. Exact McLeod NSDF: nsdf(tau) = 2 * r(tau) / m(tau), O(N) running m(tau)
         double m_tau = 2.0 * e0;
@@ -260,7 +333,7 @@ void RealtimePitchTracker::analyze_window(double beat_center) {
             float n_max = 0.0f;
             for (int i = 0; i < n_peaks; ++i) n_max = std::max(n_max, peaks[i].val);
 
-            if (n_max >= 0.52f) {
+            if (n_max >= voice_nsdf_thresh) {
                 const float k_thresh = 0.88f * n_max;
                 int chosen_idx = -1;
                 for (int i = 0; i < n_peaks; ++i) {
@@ -286,52 +359,180 @@ void RealtimePitchTracker::analyze_window(double beat_center) {
 
                 float cand_midi = refine_midi(peaks[chosen_idx].tau);
                 float cand_val = peaks[chosen_idx].val;
+                bool octave_leap_confirmed = false;
 
-                // 5. Temporal octave-jump guard: avoid spurious +/-12 st flips during continuous singing
-                if (prev_voiced_midi_ > 24.0f && unvoiced_streak_ <= 8) {
-                    float diff = std::fabs(cand_midi - prev_voiced_midi_);
-                    if (diff >= 10.8f && diff <= 13.2f) {
+                // 5. Streak-confirmed (>= 3 hops) octave-jump / subharmonic continuity guard:
+                // Hold continuous track across 1..2 frame +/-12 st glitches when a clear
+                // candidate within 2.8 st exists; commit genuine octave leaps on hop 3 (~8 ms).
+                if (prev_voiced && raw_last_midi_ > 24.0f && n_peaks > 1) {
+                    float jump_st = std::fabs(cand_midi - raw_last_midi_);
+                    if (jump_st > 9.5f && jump_st < 14.5f) {
+                        const float cont_min_val = std::max(0.42f, 0.65f * n_max);
+                        int cont_idx = -1;
+                        float cont_midi = 0.0f;
+                        float cont_val = -1.0f;
                         for (int i = 0; i < n_peaks; ++i) {
-                            if (i == chosen_idx || peaks[i].val < 0.72f * n_max) continue;
+                            if (i == chosen_idx || peaks[i].val < cont_min_val) continue;
                             float alt_m = refine_midi(peaks[i].tau);
-                            if (std::fabs(alt_m - prev_voiced_midi_) < 3.5f) {
-                                cand_midi = alt_m;
-                                cand_val = peaks[i].val;
-                                break;
+                            if (std::fabs(alt_m - raw_last_midi_) < 2.8f && peaks[i].val > cont_val) {
+                                cont_idx = i;
+                                cont_midi = alt_m;
+                                cont_val = peaks[i].val;
                             }
                         }
+                        if (cont_idx >= 0) {
+                            ++octave_jump_streak_;
+                            // Hold continuous pitch across 1..2 frame glitches, OR whenever the
+                            // continuous fundamental peak still has strictly higher NSDF clarity
+                            // than the octave harmonic peak (prevents +12st F1/H2 formant flips
+                            // while still committing real octave leaps on hop 3).
+                            if (octave_jump_streak_ < 3 || cont_val > cand_val * 1.015f) {
+                                cand_midi = cont_midi;
+                                cand_val = cont_val;
+                            } else {
+                                octave_leap_confirmed = true;
+                                octave_jump_streak_ = 0;
+                            }
+                        } else {
+                            octave_jump_streak_ = 0;
+                        }
+                    } else {
+                        octave_jump_streak_ = 0;
                     }
+                } else {
+                    octave_jump_streak_ = 0;
                 }
 
-                float cand_hz = 440.0f * std::pow(2.0f, (cand_midi - 69.0f) / 12.0f);
-                if (cand_hz >= 80.0f && cand_hz <= 900.0f) {
-                    // Light pitch smoothing within same note; instant step on melodic leaps
-                    if (smooth_midi_ > 24.0f && unvoiced_streak_ <= 3 && std::fabs(cand_midi - smooth_midi_) < 1.5f) {
-                        smooth_midi_ = smooth_midi_ * 0.55f + cand_midi * 0.45f;
-                    } else {
-                        smooth_midi_ = cand_midi;
-                    }
-                    prev_voiced_midi_ = smooth_midi_;
+                float cand_hz = midi_to_hz_rt(cand_midi);
+                if (cand_hz >= 75.0f && cand_hz <= 950.0f) {
+                    const bool is_new_onset = (!prev_voiced && unvoiced_streak_ > 4) || !med_init_;
+                    voiced_hold_hops_ = hold_hops_max;
                     unvoiced_streak_ = 0;
+                    raw_last_midi_ = cand_midi;
+
+                    // 6. 3-frame zero-lag median3 spike filter
+                    if (is_new_onset || octave_leap_confirmed) {
+                        med_buf_[0] = med_buf_[1] = med_buf_[2] = cand_midi;
+                        med_idx_ = 0;
+                        med_init_ = true;
+                    } else {
+                        med_buf_[med_idx_] = cand_midi;
+                        med_idx_ = (med_idx_ + 1) % 3;
+                    }
+                    const float p_inst = median3_rt(med_buf_[0], med_buf_[1], med_buf_[2]);
+
+                    // 7. Vibrato-aware note-center & gentle display smoothing (~185 ms vibrato notch,
+                    //    instant reset on onsets/leaps so live visual feedback has zero heavy lag)
+                    const int win_len = std::clamp(
+                        static_cast<int>(std::lround(0.185 * sample_rate_ / static_cast<double>(HOP_LEN))),
+                        16, CENTER_WIN_MAX);
+                    if (is_new_onset || octave_leap_confirmed || center_count_ == 0) {
+                        center_win_[0] = p_inst;
+                        center_head_ = 1 % win_len;
+                        center_count_ = 1;
+                        center_sum_ = static_cast<double>(p_inst);
+                        center_midi_ = p_inst;
+                        pitch_dev_ema_ = 0.0f;
+                        jump_confirm_hops_ = 0;
+                        smooth_midi_ = p_inst;
+                    } else {
+                        const float dev = p_inst - center_midi_;
+                        const float adev = std::fabs(dev);
+                        bool do_jump = false;
+                        if (adev > 1.35f) {
+                            do_jump = true;
+                        } else if (adev > 0.78f) {
+                            if (++jump_confirm_hops_ >= 2) do_jump = true;
+                        } else {
+                            jump_confirm_hops_ = 0;
+                        }
+
+                        if (do_jump) {
+                            center_win_[0] = p_inst;
+                            center_head_ = 1 % win_len;
+                            center_count_ = 1;
+                            center_sum_ = static_cast<double>(p_inst);
+                            center_midi_ = p_inst;
+                            jump_confirm_hops_ = 0;
+                            pitch_dev_ema_ *= 0.5f;
+                            // Instant step on melodic leaps; snappy transition on semitone steps
+                            smooth_midi_ = (adev >= 1.5f) ? p_inst : (smooth_midi_ * 0.25f + p_inst * 0.75f);
+                        } else {
+                            if (center_count_ < win_len) {
+                                center_win_[center_head_] = p_inst;
+                                center_sum_ += static_cast<double>(p_inst);
+                                ++center_count_;
+                                center_head_ = (center_head_ + 1) % win_len;
+                            } else {
+                                center_sum_ -= static_cast<double>(center_win_[center_head_]);
+                                center_win_[center_head_] = p_inst;
+                                center_sum_ += static_cast<double>(p_inst);
+                                center_head_ = (center_head_ + 1) % win_len;
+                                // Periodic exact re-sum on wrap prevents any long-run float drift
+                                if (center_head_ == 0) {
+                                    double s = 0.0;
+                                    for (int k = 0; k < center_count_; ++k) s += static_cast<double>(center_win_[k]);
+                                    center_sum_ = s;
+                                }
+                            }
+                            center_midi_ = static_cast<float>(center_sum_ / static_cast<double>(std::max(1, center_count_)));
+
+                            const float cur_dev = p_inst - center_midi_;
+                            pitch_dev_ema_ = pitch_dev_ema_ * 0.85f + std::fabs(cur_dev) * 0.15f;
+
+                            // Gentle vibrato-aware display pitch: preserves live pitch feel & natural
+                            // vibrato motion while calming jitter (~28% excursion softening + ~4 ms EMA)
+                            const float target_disp = center_midi_ + cur_dev * 0.72f;
+                            smooth_midi_ = smooth_midi_ * 0.45f + target_disp * 0.55f;
+                        }
+                    }
+
+                    prev_voiced_midi_ = smooth_midi_;
                     out_midi = smooth_midi_;
-                    out_hz = 440.0f * std::pow(2.0f, (out_midi - 69.0f) / 12.0f);
+                    out_hz = midi_to_hz_rt(out_midi);
                     out_conf = std::clamp(cand_val, 0.0f, 1.0f);
+                    last_voiced_conf_ = out_conf;
+                    got_voiced = true;
                 }
             }
         }
     }
 
-    if (out_midi <= 0.0f) {
-        ++unvoiced_streak_;
-        if (unvoiced_streak_ > 12) {
-            smooth_midi_ = 0.0f;
-            prev_voiced_midi_ = 0.0f;
+    if (!got_voiced) {
+        octave_jump_streak_ = 0;
+        if (voiced_hold_hops_ > 0 && smooth_midi_ > 24.0f) {
+            // ~21 ms voicing hangover bridges brief consonant/fry dropouts without ribbon flicker
+            --voiced_hold_hops_;
+            out_midi = smooth_midi_;
+            out_hz = midi_to_hz_rt(out_midi);
+            last_voiced_conf_ = std::max(0.46f, last_voiced_conf_ * 0.95f);
+            out_conf = last_voiced_conf_;
+        } else {
+            ++unvoiced_streak_;
+            const int reset_hops = std::clamp(
+                static_cast<int>(std::lround(0.027 * sample_rate_ / static_cast<double>(HOP_LEN))),
+                6, 20);
+            if (unvoiced_streak_ > reset_hops) {
+                smooth_midi_ = 0.0f;
+                prev_voiced_midi_ = 0.0f;
+                raw_last_midi_ = 0.0f;
+                last_voiced_conf_ = 0.0f;
+                med_init_ = false;
+                center_count_ = 0;
+                center_head_ = 0;
+                center_sum_ = 0.0;
+                center_midi_ = 0.0f;
+                pitch_dev_ema_ = 0.0f;
+                jump_confirm_hops_ = 0;
+            }
         }
     }
 
     latest_beat_.store(beat_center, std::memory_order_relaxed);
     latest_midi_.store(out_midi, std::memory_order_relaxed);
     latest_hz_.store(out_hz, std::memory_order_relaxed);
+    latest_center_midi_.store(out_midi > 0.0f ? center_midi_ : 0.0f, std::memory_order_relaxed);
+    latest_stability_st_.store(out_midi > 0.0f ? pitch_dev_ema_ : 0.0f, std::memory_order_relaxed);
     latest_conf_.store(out_conf, std::memory_order_release);
 
     uint32_t w = trail_write_.load(std::memory_order_relaxed);

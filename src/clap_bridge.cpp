@@ -9,6 +9,7 @@
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -205,6 +206,37 @@ typedef struct {
     bool (*save)(const clap_plugin_t* plugin, const clap_ostream_t* stream);
     bool (*load)(const clap_plugin_t* plugin, const clap_istream_t* stream);
 } clap_plugin_state_t;
+
+// CLAP 1.2.0 track-info extension (DAW-agnostic hosted track name discovery)
+static constexpr const char* CLAP_EXT_TRACK_INFO_ID = "clap.track-info/1";
+static constexpr const char* CLAP_EXT_TRACK_INFO_COMPAT_ID = "clap.track-info.draft/1";
+enum {
+    CLAP_TRACK_INFO_HAS_TRACK_NAME = 1u << 0,
+    CLAP_TRACK_INFO_HAS_TRACK_COLOR = 1u << 1,
+    CLAP_TRACK_INFO_HAS_AUDIO_CHANNEL = 1u << 2,
+    CLAP_TRACK_INFO_IS_FOR_RETURN_TRACK = 1u << 3,
+    CLAP_TRACK_INFO_IS_FOR_BUS = 1u << 4,
+    CLAP_TRACK_INFO_IS_FOR_MASTER = 1u << 5,
+};
+typedef struct {
+    uint8_t alpha;
+    uint8_t red;
+    uint8_t green;
+    uint8_t blue;
+} clap_color_t;
+typedef struct {
+    uint64_t flags;
+    char name[256];
+    clap_color_t color;
+    int32_t audio_channel_count;
+    const char* audio_port_type;
+} clap_track_info_t;
+typedef struct {
+    bool (*get)(const clap_host_t* host, clap_track_info_t* info);
+} clap_host_track_info_t;
+typedef struct {
+    void (*changed)(const clap_plugin_t* plugin);
+} clap_plugin_track_info_t;
 
 typedef struct {
     bool can_resize_horizontally;
@@ -510,7 +542,7 @@ JVal make_default_v3_state(const std::string& uuid) {
     vg.set("active_variation_id", JVal::make_str(""));
     vg.set("active_layer_id", JVal::make_str("lead"));
     vg.set("guide_synth_mode", JVal::make_str("auto_duck"));
-    vg.set("guide_synth_timbre", JVal::make_str("warm_hybrid"));
+    vg.set("guide_synth_timbre", JVal::make_str("sung_vocal"));
     vg.set("guide_gain_db", JVal::make_num(-6.0));
     vg.set("cue_tone_enabled", JVal::make_bool(true));
     vg.set("cue_tone_mode", JVal::make_str("start_note"));
@@ -540,6 +572,7 @@ struct NovaAlignClap {
     clap_plugin_t plugin{};
     const clap_host_t* host = nullptr;
     const clap_host_gui_t* host_gui = nullptr;
+    const clap_host_track_info_t* host_track_info = nullptr;
     uint32_t pid = 0;
     uint32_t instance_idx = 0;
 
@@ -609,6 +642,43 @@ bool is_uuid_owned_by_other_live_instance(NovaAlignClap* self, const std::string
     return false;
 }
 
+std::string write_shm_overflow_sidecar(const std::string& uuid, const std::string& json) {
+    const char* home = std::getenv("HOME");
+    std::string dir;
+    if (home && home[0] != '\0') {
+        std::string local_dir = std::string(home) + "/.local";
+        mkdir(local_dir.c_str(), 0755);
+        std::string state_dir = local_dir + "/state";
+        mkdir(state_dir.c_str(), 0755);
+        dir = state_dir + "/nova-align";
+    } else {
+        dir = "/tmp/nova-align-state";
+    }
+    mkdir(dir.c_str(), 0755);
+    std::string tag = uuid.empty() ? "default" : uuid;
+    std::string out_path = dir + "/shm-overflow-" + tag + ".novaalign";
+    std::string tmp_path = out_path + ".tmp";
+    int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return "";
+    size_t written = 0;
+    while (written < json.size()) {
+        ssize_t w = ::write(fd, json.data() + written, json.size() - written);
+        if (w <= 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            ::unlink(tmp_path.c_str());
+            return "";
+        }
+        written += static_cast<size_t>(w);
+    }
+    ::close(fd);
+    if (::rename(tmp_path.c_str(), out_path.c_str()) != 0) {
+        ::unlink(tmp_path.c_str());
+        return "";
+    }
+    return out_path;
+}
+
 void push_state_to_one_shm(NovaAlignClap* p, AlignSharedSync* target, bool mark_clap_dirty, bool update_gen) {
     if (!p || !target) return;
     copy_cstr(target->session_uuid, sizeof(target->session_uuid),
@@ -617,14 +687,20 @@ void push_state_to_one_shm(NovaAlignClap* p, AlignSharedSync* target, bool mark_
         copy_cstr(target->session_path, sizeof(target->session_path),
                   p->saved_session_path, sizeof(p->saved_session_path));
     }
-    if (!p->inline_state_json.empty() && p->inline_state_json.size() < ALIGN_STATE_JSON_CAP) {
-        std::memcpy(target->state_json, p->inline_state_json.data(), p->inline_state_json.size());
-        target->state_json[p->inline_state_json.size()] = '\0';
-        target->state_json_len.store(static_cast<uint32_t>(p->inline_state_json.size()), std::memory_order_release);
+    if (p->inline_state_json.empty()) return;
+    if (shm_write_state_json(target, p->inline_state_json)) {
         uint32_t g = target->state_generation.fetch_add(1u, std::memory_order_acq_rel) + 1u;
         if (update_gen) p->last_seen_gen = g;
         if (mark_clap_dirty) {
             target->clap_state_dirty.store(1u, std::memory_order_release);
+        }
+    } else if (p->inline_state_json.size() >= ALIGN_STATE_JSON_CAP) {
+        std::string sidecar = write_shm_overflow_sidecar(p->session_uuid, p->inline_state_json);
+        std::fprintf(stderr, "[nova-align-clap] SHM state overflow (%zu >= %u bytes); wrote sidecar: %s\n",
+                     p->inline_state_json.size(), ALIGN_STATE_JSON_CAP, sidecar.c_str());
+        if (!sidecar.empty()) {
+            copy_cstr(target->session_path, sizeof(target->session_path), sidecar.c_str(), sidecar.size());
+            copy_cstr(p->saved_session_path, sizeof(p->saved_session_path), sidecar.c_str(), sidecar.size());
         }
     }
 }
@@ -635,31 +711,38 @@ void push_state_to_shm_locked(NovaAlignClap* p, bool mark_clap_dirty) {
     push_state_to_one_shm(p, p->legacy_shm, mark_clap_dirty, p->shm == nullptr);
 }
 
-void pull_state_from_one_shm(NovaAlignClap* p, AlignSharedSync* src) {
-    if (!p || !src) return;
+bool pull_state_from_one_shm(NovaAlignClap* p, AlignSharedSync* src) {
+    if (!p || !src) return false;
     if (src->session_path[0] != '\0') {
         copy_cstr(p->saved_session_path, sizeof(p->saved_session_path),
                   src->session_path, sizeof(src->session_path));
     }
-    uint32_t gen = src->state_generation.load(std::memory_order_acquire);
     uint32_t app_dirty = src->app_state_dirty.load(std::memory_order_acquire);
-    if (app_dirty != 0u) {
-        uint32_t len = src->state_json_len.load(std::memory_order_acquire);
-        if (len > 0 && len < ALIGN_STATE_JSON_CAP) {
-            p->inline_state_json.assign(src->state_json, len);
-            p->last_seen_gen = gen;
-            if (src->session_uuid[0] != '\0') {
-                p->session_uuid.assign(src->session_uuid, ::strnlen(src->session_uuid, sizeof(src->session_uuid)));
-            }
+    if (app_dirty == 0u) return false;
+    std::string body;
+    uint32_t gen = 0u;
+    if (shm_read_state_json(src, body, &gen) && !body.empty()) {
+        p->inline_state_json = std::move(body);
+        p->last_seen_gen = gen;
+        if (src->session_uuid[0] != '\0') {
+            p->session_uuid.assign(src->session_uuid, ::strnlen(src->session_uuid, sizeof(src->session_uuid)));
         }
         src->app_state_dirty.store(0u, std::memory_order_release);
+        return true;
     }
+    return false;
 }
 
 void pull_state_from_shm_locked(NovaAlignClap* p) {
     if (!p || p->dormant_passthrough.load(std::memory_order_acquire)) return;
-    pull_state_from_one_shm(p, p->legacy_shm);
-    pull_state_from_one_shm(p, p->shm);
+    bool from_legacy = pull_state_from_one_shm(p, p->legacy_shm);
+    if (from_legacy && p->shm) {
+        push_state_to_one_shm(p, p->shm, false, true);
+    }
+    bool from_shm = pull_state_from_one_shm(p, p->shm);
+    if (from_shm && p->legacy_shm) {
+        push_state_to_one_shm(p, p->legacy_shm, false, false);
+    }
 }
 
 AlignSharedSync* map_and_init_shm(const std::string& name, int& out_fd, NovaAlignClap* p) {
@@ -774,6 +857,7 @@ void spawn_detached_workbench(const std::string& bin,
                               const std::string& shm_name,
                               const std::string& session_path) {
     std::vector<std::string> args;
+    args.reserve(5);
     args.push_back(bin);
     if (!shm_name.empty()) {
         args.push_back("--shm");
@@ -783,6 +867,15 @@ void spawn_detached_workbench(const std::string& bin,
         args.push_back("--session");
         args.push_back(session_path);
     }
+
+    // Pre-build argv BEFORE fork() so zero heap allocations occur in the child!
+    char* argv[6];
+    size_t argc = 0;
+    for (auto& a : args) {
+        if (argc < 5) argv[argc++] = a.data();
+    }
+    argv[argc] = nullptr;
+    const char* bin_c = bin.c_str();
 
     const pid_t pid = ::fork();
     if (pid < 0) return;
@@ -800,11 +893,7 @@ void spawn_detached_workbench(const std::string& bin,
             if (null_fd > STDERR_FILENO) ::close(null_fd);
         }
 
-        std::vector<char*> argv;
-        argv.reserve(args.size() + 1);
-        for (auto& a : args) argv.push_back(a.data());
-        argv.push_back(nullptr);
-        ::execvp(bin.c_str(), argv.data());
+        ::execvp(bin_c, argv);
         _exit(127);
     }
     int status = 0;
@@ -1181,8 +1270,26 @@ std::string handle_ipc_request(NovaAlignClap* p, const std::string& raw_req) {
         }
         std::lock_guard<std::mutex> slk(p->state_mutex);
         JVal root = ensure_state_dom_locked(p);
+        std::string prev_vg_json;
+        if (const JVal* old_vg = root.get("vocal_guide")) {
+            prev_vg_json = j_stringify(*old_vg);
+        }
+        JVal vg_copy = *vg;
+        if (!vg_copy.get("active_redo_overlays")) {
+            vg_copy.set("active_redo_overlays", JVal::make_arr());
+        }
+        const bool chart_changed = (j_stringify(vg_copy) != prev_vg_json);
         root.set("schema", JVal::make_str("nova.align.session.v3"));
-        root.set("vocal_guide", *vg);
+        root.set("vocal_guide", vg_copy);
+        if (chart_changed) {
+            if (JVal* takes = root.get("takes"); takes && takes->type == JVal::Array) {
+                for (auto& tk : takes->arr) {
+                    if (tk.type == JVal::Object) {
+                        tk.set("phrase_audits", JVal::make_arr());
+                    }
+                }
+            }
+        }
         // Inherit metadata from wrapper first, then let explicit top-level arg fields override
         auto inherit_meta = [&](const JVal* src) {
             if (!src || src->type != JVal::Object) return;
@@ -1192,11 +1299,16 @@ std::string handle_ipc_request(NovaAlignClap* p, const std::string& raw_req) {
             if (const JVal* kv = src->get("key"); kv && kv->type == JVal::String && !kv->sval.empty()) {
                 root.set("key", *kv);
             }
-            for (const char* k : {"key_root_pc", "scale_kind", "vocal_profile", "chords_by_bar", "chords",
-                                  "backing_path", "backing_start_beat", "backing_gain_db"}) {
+            for (const char* k : {"key_root_pc", "scale_kind", "vocal_profile", "chords_by_bar", "chords"}) {
                 if (const JVal* fv = src->get(k)) {
                     root.set(k, *fv);
                 }
+            }
+            // Protect existing backing bed: never blank backing_path when incoming string is empty
+            if (const JVal* bp = src->get("backing_path"); bp && bp->type == JVal::String && !bp->sval.empty()) {
+                root.set("backing_path", *bp);
+                if (const JVal* bsb = src->get("backing_start_beat")) root.set("backing_start_beat", *bsb);
+                if (const JVal* bgd = src->get("backing_gain_db")) root.set("backing_gain_db", *bgd);
             }
         };
         if (wrapper) inherit_meta(wrapper);
@@ -1417,7 +1529,11 @@ std::string handle_ipc_request(NovaAlignClap* p, const std::string& raw_req) {
                 vg->set("guide_synth_mode", JVal::make_str("auto_duck"));
             }
         }
-        if (!gst.empty()) vg->set("guide_synth_timbre", JVal::make_str(gst));
+        if (!gst.empty() &&
+            (gst == "warm_hybrid" || gst == "formant_warm" || gst == "formant_bright" ||
+             gst == "soft_bell" || gst == "sung_vocal")) {
+            vg->set("guide_synth_timbre", JVal::make_str(gst));
+        }
         if (const JVal* hpm = arg.get("harmony_preview_mode"); hpm && hpm->type == JVal::String && !hpm->sval.empty()) {
             vg->set("harmony_preview_mode", *hpm);
         }
@@ -1460,6 +1576,12 @@ void ipc_thread_loop(NovaAlignClap* p) {
         pfd.fd = p->ipc_fd;
         pfd.events = POLLIN;
         int rc = poll(&pfd, 1, 50);
+
+        // Poll app_state_dirty every 50ms & mirror cleanly across SHMs without bouncing clap_state_dirty!
+        if (!p->dormant_passthrough.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> slk(p->state_mutex);
+            pull_state_from_shm_locked(p);
+        }
 
         // Keep Bitwig's floating window toggle button synchronized if the user closes
         // nova-align-app directly (via OS window close / Super+W) instead of Bitwig's button.
@@ -1778,9 +1900,12 @@ bool gui_set_size(const clap_plugin_t*, uint32_t, uint32_t) { return true; }
 bool gui_set_parent(const clap_plugin_t*, const clap_window_t*) { return false; }
 bool gui_set_transient(const clap_plugin_t*, const clap_window_t*) { return true; }
 void gui_suggest_title(const clap_plugin_t*, const char*) {}
+void refresh_host_track_info(NovaAlignClap* p);
+
 bool gui_show(const clap_plugin_t* plugin) {
     auto* p = plugin ? static_cast<NovaAlignClap*>(plugin->plugin_data) : nullptr;
     if (!p) return false;
+    refresh_host_track_info(p);
     launch_or_focus_workbench(p);
     return true;
 }
@@ -1797,6 +1922,25 @@ static const clap_plugin_gui_t g_ext_gui = {
     gui_suggest_title, gui_show, gui_hide
 };
 
+void refresh_host_track_info(NovaAlignClap* p) {
+    if (!p || !p->host || !p->host_track_info || !p->host_track_info->get) return;
+    clap_track_info_t info{};
+    if (!p->host_track_info->get(p->host, &info)) return;
+    if ((info.flags & CLAP_TRACK_INFO_HAS_TRACK_NAME) != 0u && info.name[0] != '\0') {
+        std::lock_guard<std::mutex> slk(p->state_mutex);
+        p->track_name = info.name;
+        if (p->shm) copy_cstr(p->shm->track_name, sizeof(p->shm->track_name), info.name, sizeof(info.name));
+        if (p->legacy_shm) copy_cstr(p->legacy_shm->track_name, sizeof(p->legacy_shm->track_name), info.name, sizeof(info.name));
+    }
+}
+
+void ti_changed(const clap_plugin_t* plugin) {
+    auto* p = plugin ? static_cast<NovaAlignClap*>(plugin->plugin_data) : nullptr;
+    refresh_host_track_info(p);
+}
+
+static const clap_plugin_track_info_t g_ext_track_info = { ti_changed };
+
 // --- Core Plugin Lifecycle ---
 bool pl_init(const clap_plugin_t* plugin) {
     auto* p = static_cast<NovaAlignClap*>(plugin->plugin_data);
@@ -1805,6 +1949,10 @@ bool pl_init(const clap_plugin_t* plugin) {
     p->instance_idx = g_next_instance_idx.fetch_add(1u, std::memory_order_relaxed);
     if (p->host && p->host->get_extension) {
         p->host_gui = static_cast<const clap_host_gui_t*>(p->host->get_extension(p->host, "clap.gui"));
+        p->host_track_info = static_cast<const clap_host_track_info_t*>(p->host->get_extension(p->host, CLAP_EXT_TRACK_INFO_ID));
+        if (!p->host_track_info) {
+            p->host_track_info = static_cast<const clap_host_track_info_t*>(p->host->get_extension(p->host, CLAP_EXT_TRACK_INFO_COMPAT_ID));
+        }
     }
     {
         std::lock_guard<std::mutex> slk(p->state_mutex);
@@ -1812,6 +1960,7 @@ bool pl_init(const clap_plugin_t* plugin) {
     }
     start_ipc_server(p);
     open_shm(p);
+    refresh_host_track_info(p);
     {
         std::lock_guard<std::mutex> lk(g_reg_mutex);
         g_live_instances.push_back(p);
@@ -2048,6 +2197,7 @@ const void* pl_get_extension(const clap_plugin_t*, const char* id) {
     if (std::strcmp(id, "clap.audio-ports") == 0) return &g_ext_audio_ports;
     if (std::strcmp(id, "clap.state") == 0) return &g_ext_state;
     if (std::strcmp(id, "clap.gui") == 0) return &g_ext_gui;
+    if (std::strcmp(id, CLAP_EXT_TRACK_INFO_ID) == 0 || std::strcmp(id, CLAP_EXT_TRACK_INFO_COMPAT_ID) == 0) return &g_ext_track_info;
     return nullptr;
 }
 void pl_on_main_thread(const clap_plugin_t* plugin) {
